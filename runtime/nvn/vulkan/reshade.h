@@ -1,12 +1,15 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#ifndef RESHADE_UI_ONLY
 #include "vk.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#ifndef RESHADE_UI_ONLY
 // Lifecycle & frame execution (called from exec.c / device.c)
 void vk_reshade_init(void);
 void vk_reshade_shutdown(void);
@@ -18,6 +21,7 @@ bool vk_reshade_needs_depth(void);
 // On failure or if no passes are active, returns VK_NULL_HANDLE.
 VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend *depth_in,
                            uint32_t w, uint32_t h, TexBackend **out_tex);
+#endif
 
 // Preset management (called from ui/menu.mm & platform/android.c)
 int vk_reshade_preset_count(void);

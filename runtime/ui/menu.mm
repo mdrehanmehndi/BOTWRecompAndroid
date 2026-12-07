@@ -29,6 +29,7 @@ extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.c
 extern "C" bool vk_rendering_active(void);    // runtime/nvn/vulkan/rpcompat.c
 extern "C" bool vk_low_ram(void);                // runtime/nvn/vulkan/exec.c: RAM saving as the app started
 extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on this device)
+#define RESHADE_UI_ONLY
 #include "../nvn/vulkan/reshade.h"
 #endif
 
