@@ -116,7 +116,7 @@ static _Atomic uintptr_t g_persp_vtables[PERSP_VTABLES];
 static uint64_t log_seen[256];
 static int log_nseen, log_vert_n, log_wide_n;
 
-static _Atomic uint64_t minimap_frame, talk_frame, band_frame, scope_frame, map_frame, menu_last;
+static _Atomic uint64_t minimap_frame, talk_frame, band_frame, fade_load_frame, scope_frame, map_frame, menu_last;
 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
@@ -127,6 +127,7 @@ RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&minimap_frame, 0, memory_order_release);
     atomic_store_explicit(&talk_frame, 0, memory_order_release);
     atomic_store_explicit(&band_frame, 0, memory_order_release);
+    atomic_store_explicit(&fade_load_frame, 0, memory_order_release);
     atomic_store_explicit(&scope_frame, 0, memory_order_release);
     atomic_store_explicit(&map_frame, 0, memory_order_release);
     atomic_store_explicit(&menu_last, 0, memory_order_release);
@@ -435,14 +436,16 @@ void widescreen_talk_seen(void) {
 float widescreen_hud_top(float x, float y) {
     extern bool touch_hud_top(void);
     extern uint64_t renderer_present_count(void);
+    extern uint64_t vk_scene_frame(void);
+    extern bool framepace_paused(void);
     if (x < 290.0f || y > -140.0f || y < -315.0f || !touch_hud_top()) return 0;
-    // Not before 1.8.2: the menus (pause, map) are told apart only on 1.8.2 and 1.9.0 (framepace.c PAUSE_STATE,
-    // UI_SCREENS; tools/port_addrs.py finds no 1.6.0 counterpart), and on 1.6.0 the group stayed up over the map and
-    // the menus, then didn't come back (#273)
     if (g_game_version < 182) return 0;
     uint64_t now = renderer_present_count();
     uint64_t mf = atomic_load_explicit(&minimap_frame, memory_order_acquire);
-    int why = !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) ? 3 : 0;
+    // Keep the minimap locked to top-right across open/close fades until the map/pause menu actually draws over the scene.
+    bool menu_covering = framepace_paused() && (frame_recent(now, atomic_load_explicit(&map_frame, memory_order_acquire), 3) ||
+                                                (int64_t)now - (int64_t)vk_scene_frame() > 2);
+    int why = !in_world() ? 1 : menu_covering ? 2 : !frame_recent(now, mf, 5) ? 3 : 0;
     if (ENV("LARECOMP_LOG_HUDTOP")) {  // (a test: each change of the group's place, and why)
         static int last = -1;
         if (why != last) {
@@ -462,6 +465,29 @@ float widescreen_hud_top(float x, float y) {
 void widescreen_band_seen(void) {
     extern uint64_t renderer_present_count(void);
     atomic_store_explicit(&band_frame, renderer_present_count(), memory_order_release);
+}
+
+void widescreen_loading_or_fade_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&fade_load_frame, renderer_present_count(), memory_order_release);
+}
+
+bool widescreen_hud_suppressed(void) {
+    extern uint64_t vk_scene_frame(void);
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    extern bool widescreen_is_title_active(void);
+    extern bool widescreen_is_map_active(void);
+    extern bool widescreen_is_pause_menu_active(void);
+    if (g_game_version == 0) return true;
+    uint64_t now = renderer_present_count();
+    uint64_t scene = vk_scene_frame();
+    if (!scene && !framepace_on_title()) return true;
+    uint64_t fl = atomic_load_explicit(&fade_load_frame, memory_order_acquire);
+    if (!framepace_paused() && frame_recent(now, fl, 4)) return true;
+    if (!in_world() && !widescreen_is_title_active() && !widescreen_is_map_active() && !widescreen_is_pause_menu_active())
+        return true;
+    return false;
 }
 
 // Vertical edge anchor for narrow landscape screens (g < 1): fitted 16:9 UI edge groups sit 360*(1/g - 1) layout
@@ -561,14 +587,14 @@ void widescreen_map_seen(void) {
 bool widescreen_map_open(float wide) {
     extern uint64_t renderer_present_count(void);
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 15) && widescreen_in_menu();
+    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 3) && widescreen_in_menu();
 }
 
 bool widescreen_is_map_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_paused(void);
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return framepace_paused() && frame_recent(renderer_present_count(), seen, 15) && widescreen_in_menu();
+    return framepace_paused() && frame_recent(renderer_present_count(), seen, 3) && widescreen_in_menu();
 }
 
 bool widescreen_is_title_active(void) {
@@ -577,7 +603,11 @@ bool widescreen_is_title_active(void) {
 
 bool widescreen_is_pause_menu_active(void) {
     extern bool framepace_paused(void);
-    return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !framepace_on_title();
+    extern uint64_t renderer_present_count(void);
+    extern uint64_t vk_scene_frame(void);
+    uint64_t now = renderer_present_count();
+    return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !framepace_on_title() &&
+           (int64_t)now - (int64_t)vk_scene_frame() > 2;
 }
 
 void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh) {
@@ -629,7 +659,7 @@ bool widescreen_cropped(void) {
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
-    bool r = scope || framepace_on_title() || (widescreen_center_map() && widescreen_map_open(wide));
+    bool r = scope || (framepace_on_title() && wide > 1.001f) || (widescreen_center_map() && widescreen_map_open(wide));
     log_map_inputs(wide, r);
     return r;
 }

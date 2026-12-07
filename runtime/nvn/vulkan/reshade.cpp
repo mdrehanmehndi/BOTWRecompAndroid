@@ -361,8 +361,74 @@ struct PresetState {
     std::vector<TechEntry> techniques;
     std::unordered_map<std::string, std::string> preproc_defs;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> ini_values;
+    std::unordered_map<std::string, std::string> tech_index;  // lower(technique name) -> relative .fx path
     std::unordered_map<std::string, std::unique_ptr<CompiledEffect>> compiled;
 } g_preset;
+
+static void build_technique_index() {
+    g_preset.tech_index.clear();
+    std::error_code ec;
+    fs::path root(kDirShaders);
+    if (!fs::exists(root, ec)) return;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         it != end && !ec; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        if (lower_ascii(it->path().extension().string()) != ".fx") continue;
+        std::string content;
+        if (!read_file_bytes(it->path(), content)) continue;
+        std::error_code rec;
+        fs::path rel = fs::relative(it->path(), root, rec);
+        std::string rel_str = rec ? it->path().filename().string() : rel.generic_string();
+        std::replace(rel_str.begin(), rel_str.end(), '\\', '/');
+
+        bool in_block = false;
+        size_t i = 0, n = content.size();
+        while (i < n) {
+            if (in_block) {
+                if (i + 1 < n && content[i] == '*' && content[i + 1] == '/') { in_block = false; i += 2; }
+                else i++;
+                continue;
+            }
+            if (i + 1 < n && content[i] == '/' && content[i + 1] == '*') { in_block = true; i += 2; continue; }
+            if (i + 1 < n && content[i] == '/' && content[i + 1] == '/') {
+                while (i < n && content[i] != '\n') i++;
+                continue;
+            }
+            if (i + 10 <= n && std::memcmp(content.data() + i, "technique", 9) == 0 &&
+                (i == 0 || (!std::isalnum((unsigned char)content[i - 1]) && content[i - 1] != '_')) &&
+                (content[i + 9] == ' ' || content[i + 9] == '\t' || content[i + 9] == '\r' || content[i + 9] == '\n')) {
+                size_t j = i + 9;
+                while (j < n && (content[j] == ' ' || content[j] == '\t' || content[j] == '\r' || content[j] == '\n')) j++;
+                size_t k = j;
+                while (k < n && (std::isalnum((unsigned char)content[k]) || content[k] == '_')) k++;
+                if (k > j) {
+                    std::string tname = lower_ascii(content.substr(j, k - j));
+                    if (g_preset.tech_index.find(tname) == g_preset.tech_index.end()) {
+                        g_preset.tech_index[tname] = rel_str;
+                    }
+                }
+                i = k;
+                continue;
+            }
+            i++;
+        }
+    }
+    LOG("[reshade] indexed %zu technique(s) across %s\n", g_preset.tech_index.size(), kDirShaders);
+}
+
+static const std::unordered_map<std::string, std::string> *find_ini_section(const std::string &fx_file,
+                                                                            const std::string &tech_name) {
+    std::string low_full = lower_ascii(fx_file);
+    std::string low_base = lower_ascii(fs::path(fx_file).filename().string());
+    std::string low_tech = lower_ascii(tech_name);
+    for (const auto &kv : g_preset.ini_values) {
+        std::string sec = lower_ascii(kv.first);
+        std::replace(sec.begin(), sec.end(), '\\', '/');
+        std::string sec_base = lower_ascii(fs::path(sec).filename().string());
+        if (sec == low_full || sec_base == low_base || (!low_tech.empty() && sec == low_tech)) return &kv.second;
+    }
+    return nullptr;
+}
 
 static void destroy_vk_cache() {
     for (auto &kv : g_vk_rs.pipes) {
@@ -1036,13 +1102,29 @@ static CompiledEffect *get_or_compile_effect(const std::string &fx_file, uint32_
     fx->ubo_size = mod.total_uniform_size;
     fx->ubo_data.assign(fx->ubo_size, 0);
 
-    auto ini_it = g_preset.ini_values.find(fx_file);
+    auto ini_sec = find_ini_section(fx_file, "");
+    int logged_u = 0;
     for (const auto &u : mod.uniforms) {
         UniformItem item;
         apply_uniform_default(u, item, fx->ubo_data);
-        if (ini_it != g_preset.ini_values.end()) {
-            auto vit = ini_it->second.find(item.name);
-            if (vit != ini_it->second.end()) apply_ini_override(item, vit->second, fx->ubo_data);
+        if (ini_sec) {
+            std::string val_str;
+            bool matched = false;
+            auto vit = ini_sec->find(item.name);
+            if (vit != ini_sec->end()) { val_str = vit->second; matched = true; }
+            else {
+                std::string low_u = lower_ascii(item.name);
+                for (const auto &kv : *ini_sec) {
+                    if (lower_ascii(kv.first) == low_u) { val_str = kv.second; matched = true; break; }
+                }
+            }
+            if (matched) {
+                apply_ini_override(item, val_str, fx->ubo_data);
+                if (logged_u < 3) {
+                    LOG("[reshade] active uniform %s: %s=%s\n", fx_file.c_str(), item.name.c_str(), val_str.c_str());
+                    logged_u++;
+                }
+            }
         }
         fx->uniforms.push_back(std::move(item));
     }
@@ -1224,15 +1306,19 @@ static void load_active_preset() {
         }
     }
 
-    auto parse_tech = [](const std::string &spec) -> TechEntry {
+    if (g_preset.tech_index.empty()) build_technique_index();
+
+    auto parse_tech = [&](const std::string &spec) -> TechEntry {
         TechEntry e;
         size_t at = spec.find('@');
         if (at != std::string::npos) {
             e.tech_name = trim(spec.substr(0, at));
             e.effect_file = trim(spec.substr(at + 1));
+            std::replace(e.effect_file.begin(), e.effect_file.end(), '\\', '/');
         } else {
             e.tech_name = spec;
-            e.effect_file = spec + ".fx";
+            auto it = g_preset.tech_index.find(lower_ascii(spec));
+            e.effect_file = (it != g_preset.tech_index.end()) ? it->second : (spec + ".fx");
         }
         return e;
     };
@@ -1470,7 +1556,7 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
         if (tech_idx == (size_t)-1) continue;
 
         update_runtime_uniforms(fx);
-        VkSpan ubo_span = fx->ubo_size ? vk_transient_copy(fx->ubo_data.data(), fx->ubo_size, 16) : VkSpan{};
+        VkSpan ubo_span = fx->ubo_size ? vk_transient_copy(fx->ubo_data.data(), fx->ubo_size, 256) : VkSpan{};
 
         const CompiledTechnique &tech = fx->techniques[tech_idx];
         for (size_t pass_idx = 0; pass_idx < tech.passes.size(); pass_idx++) {
@@ -1509,12 +1595,30 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
 
             vk_full_barrier(cb);
 
+            bool need_blend_load = false;
+            for (uint32_t r = 0; r < n_rt; r++) need_blend_load |= (pass.blend_enable[r] && !pass.clear_render_targets);
+            if (writes_backbuffer && need_blend_load) {
+                TexBackend *src_tex = cur_dst_tex ? cur_dst_tex : color_in;
+                if (src_tex && src_tex->image && rt_tex[0] && rt_tex[0]->image &&
+                    src_tex->width == rt_tex[0]->width && src_tex->height == rt_tex[0]->height) {
+                    VkImageCopy ic = {};
+                    ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    ic.extent = {pw, ph, 1};
+                    vkCmdCopyImage(cb, src_tex->image, VK_IMAGE_LAYOUT_GENERAL, rt_tex[0]->image,
+                                   VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+                    vk_full_barrier(cb);
+                }
+            }
+
             VkRenderingAttachmentInfo ca[8] = {};
             for (uint32_t r = 0; r < n_rt; r++) {
                 ca[r].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 ca[r].imageView = rt_views[r];
                 ca[r].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-                ca[r].loadOp = pass.clear_render_targets ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                ca[r].loadOp = pass.clear_render_targets ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                             : pass.blend_enable[r] ? VK_ATTACHMENT_LOAD_OP_LOAD
+                             : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                 ca[r].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             }
 
@@ -1534,7 +1638,7 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
             VkDescriptorBufferInfo bi = {ubo_span.buf, ubo_span.off, fx->ubo_size ? fx->ubo_size : 16};
             if (!ubo_span.buf) {
                 static const uint32_t zero_ubo[4] = {};
-                VkSpan z = vk_transient_copy(zero_ubo, sizeof zero_ubo, 16);
+                VkSpan z = vk_transient_copy(zero_ubo, sizeof zero_ubo, 256);
                 bi = {z.buf, z.off, sizeof zero_ubo};
             }
             VkWriteDescriptorSet uw = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1660,6 +1764,7 @@ void vk_reshade_save_preset(void) {
 
 void vk_reshade_reload(void) {
     std::lock_guard<std::mutex> lk(g_mtx);
+    build_technique_index();
     scan_presets();
     load_active_preset();
 }

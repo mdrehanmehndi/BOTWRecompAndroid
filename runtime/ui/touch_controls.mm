@@ -49,6 +49,7 @@ bool widescreen_world_play(void);                       // hle/widescreen.c
 bool widescreen_is_map_active(void);                     // hle/widescreen.c
 bool widescreen_is_title_active(void);                   // hle/widescreen.c
 bool widescreen_is_pause_menu_active(void);              // hle/widescreen.c
+bool widescreen_hud_suppressed(void);                    // hle/widescreen.c
 void widescreen_ui_rect(float w, float h, float *rx, float *ry, float *rw, float *rh);
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r);
 bool widescreen_talk(void);
@@ -322,6 +323,12 @@ static int ui_wanted(void) {
     return 0;
 }
 
+static float ui_header_y(void) {
+    float rx, ry, rw, rh;
+    widescreen_ui_rect(disp_w, disp_h, &rx, &ry, &rw, &rh);
+    float y = ry + 0.15f * rh;
+    return y < disp_h * 0.14f ? disp_h * 0.14f : y;
+}
 static void ui_queue_step(int bit, uint64_t delay_ms) {
     if (ui_step_n >= 16) return;
     uint64_t now = SDL_GetTicks();
@@ -808,8 +815,6 @@ extern "C" void touch_layout_reset(void) {
 }
 
 extern "C" bool touch_controls_visible(void) {
-    // a controller connected before the game started (its ADDED event went to the start screen): checked here too,
-    // a few times a second
     static _Atomic uint64_t checked_ms;
     uint64_t now = SDL_GetTicks();
     if (now - checked_ms > 250) {
@@ -818,7 +823,9 @@ extern "C" bool touch_controls_visible(void) {
         if (pad && !hide_auto) release_all();
         hide_auto = pad;
     }
-    return editing || (!hide_auto && !menu_input_captured() && g_settings.touch_controls);
+    if (editing) return true;
+    if (widescreen_hud_suppressed()) return false;
+    return !hide_auto && !menu_input_captured() && g_settings.touch_controls;
 }
 
 // ---- the performance overlay (ui/perf_overlay.mm), dragged with a finger anywhere on the screen - with or without the
@@ -989,7 +996,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 fingers[f].sx = x, fingers[f].sy = y;
             }
         }
-        if (ui_touch_mode && fingers[f].ctl == C_UI_AREA && fingers[f].sy >= disp_h * 0.12f && !ui_two_tap) {
+        if (ui_touch_mode && fingers[f].ctl == C_UI_AREA && fingers[f].sy >= ui_header_y() && !ui_two_tap) {
             const float step = 55.0f;
             ui_acc_x += x - px;
             ui_acc_y += y - py;
@@ -1018,7 +1025,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                     if (map_two_active) map_pinch_delta += d - map_prev_pinch_d;
                     map_prev_pinch_d = d;
                     map_two_active = true;
-                } else if (n_pan == 1 && !map_two_active && fingers[f].sy >= disp_h * 0.12f) {
+                } else if (n_pan == 1 && !map_two_active && fingers[f].sy >= ui_header_y()) {
                     map_pan_dx += x - px;
                     map_pan_dy += y - py;
                 }
@@ -1048,12 +1055,13 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (ui_touch_mode && e->type == SDL_EVENT_FINGER_UP) {
             uint64_t now = SDL_GetTicks();
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            float hy = ui_header_y();
             if (fingers[f].ctl == C_UI_AREA) {
                 if (ui_two_tap) {
                     if (now - fingers[f].t0 < 260 && dx * dx + dy * dy < 20.0f * 20.0f)
                         pulse_until[TB_B] = now + PULSE_MS;
                     ui_two_tap = false;
-                } else if (fingers[f].sy < disp_h * 0.12f && ui_touch_mode == 2) {
+                } else if (fingers[f].sy < hy && ui_touch_mode == 2) {
                     if (fabsf(dx) > 45.0f && fabsf(dx) > fabsf(dy) * 1.4f) {
                         pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
                     } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f &&
@@ -1070,12 +1078,13 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (map_touch_on && e->type == SDL_EVENT_FINGER_UP) {
             uint64_t now = SDL_GetTicks();
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            float hy = ui_header_y();
             if (fingers[f].ctl == C_MAP_PAN) {
                 if (map_two_active) {
                     map_two_active = false;
                     map_pinch_delta = 0;
                     g_touch_ry = 0;
-                } else if (fingers[f].sy < disp_h * 0.12f) {
+                } else if (fingers[f].sy < hy) {
                     if (fabsf(dx) > 45.0f && fabsf(dx) > fabsf(dy) * 1.4f) {
                         pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
                     } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f &&
@@ -1398,11 +1407,13 @@ static void draw_ghost_vector_icon(ImDrawList *dl, ImFont *font, int k, ImVec2 c
         dl->AddCircleFilled(ImVec2(x + r * 0.32f, y - r * 0.12f), fmaxf(2.0f, r * 0.10f), col, 12);
         break;
     }
-    case I_INVENTORY: {  // Minimal 2x2 grid
-        float g = r * 0.16f, s = r * 0.14f;
-        for (int ry = -1; ry <= 1; ry += 2)
-            for (int rx = -1; rx <= 1; rx += 2)
-                dl->AddRect(ImVec2(x + rx * g - s, y + ry * g - s), ImVec2(x + rx * g + s, y + ry * g + s), col, 0, 0, st);
+    case I_INVENTORY: {  // Minimalist pouch/satchel bag outline
+        float w = r * 0.34f, h = r * 0.30f;
+        dl->AddRect(ImVec2(x - w, y - h * 0.55f), ImVec2(x + w, y + h * 1.05f), col, r * 0.14f, 0, st);
+        dl->AddLine(ImVec2(x - w * 0.92f, y - h * 0.20f), ImVec2(x, y + h * 0.25f), col, st);
+        dl->AddLine(ImVec2(x, y + h * 0.25f), ImVec2(x + w * 0.92f, y - h * 0.20f), col, st);
+        dl->PathArcTo(ImVec2(x, y - h * 0.55f), w * 0.45f, -3.14159f, 0.0f, 12);
+        dl->PathStroke(col, 0, st);
         break;
     }
     case I_SLATE: spyglass(dl, c, r, col); break;
@@ -1530,7 +1541,17 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     recompute();  // (the power held into the rune wheel, the taps' pulses ending)
     map_button_frame();
     pthread_mutex_unlock(&t_lock);
-    if (!touch_controls_visible()) return;
+    static float hud_fade_alpha = 0.0f;
+    static uint64_t fade_prev_ms = 0;
+    uint64_t now_draw = SDL_GetTicks();
+    float dt_fade = fade_prev_ms ? fminf(0.1f, (float)(now_draw - fade_prev_ms) / 1000.0f) : (1.0f / 60.0f);
+    fade_prev_ms = now_draw;
+    if (!touch_controls_visible()) {
+        hud_fade_alpha = 0.0f;
+        return;
+    }
+    if (icons_on && !editing) hud_fade_alpha = fminf(1.0f, hud_fade_alpha + dt_fade / 0.35f);
+    else hud_fade_alpha = editing ? 1.0f : 0.0f;
     load_touch_skin();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     Ctl c[32];
@@ -1540,7 +1561,8 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     float op = g_settings.touch_opacity > 0.05f ? g_settings.touch_opacity : 1.0f;
     uint64_t idle_ms = SDL_GetTicks() - last_touch_ms;
     float idle_fade = (!used || (!editing && !nfingers && idle_ms > 2500)) ? 0.45f : 1.0f;
-    float alpha = (editing ? 1.0f : idle_fade) * op;
+    float alpha = (editing ? 1.0f : idle_fade) * op * (icons_on ? hud_fade_alpha : 1.0f);
+    float op_eff = op * (icons_on ? hud_fade_alpha : 1.0f);
     // Alpha values and idle fading are unchanged from the original touch controls.
     ImU32 fill = IM_COL32(20, 30, 33, (int)(40 * alpha)), fill_on = IM_COL32(45, 205, 235, (int)(120 * op));
     ImU32 line = IM_COL32(255, 255, 255, (int)(110 * alpha)), text = IM_COL32(240, 235, 219, (int)(200 * alpha));
@@ -1551,7 +1573,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, tip);
         dl->AddText(font, fs, ImVec2(disp_w / 2 - ts.x / 2, 20 * u), IM_COL32(255, 255, 255, 230), tip);
     }
-    if (icons_on) draw_icons(dl, font, alpha, op, fill, fill_on, line, text);
+    if (icons_on) draw_icons(dl, font, alpha, op_eff, fill, fill_on, line, text);
     // Ghost pill styling for map_touch_on and ui_touch_mode corner pills
     if (map_touch_on || ui_touch_mode) {
         ImU32 m_ivory = IM_COL32(239, 233, 213, (int)(185 * alpha));
