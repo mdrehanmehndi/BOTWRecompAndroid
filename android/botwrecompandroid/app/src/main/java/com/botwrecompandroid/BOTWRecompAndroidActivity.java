@@ -277,8 +277,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 for (String dep : optDeps) {
                     try { System.loadLibrary(dep); } catch (Throwable ignored) {}
                 }
-                org.libsdl.app.SDL.loadLibrary("SDL3", this);
-                org.libsdl.app.SDL.loadLibrary("shaderc_shared", this);
+                org.libsdl.app.SDL.loadLibrary("SDL3");
+                org.libsdl.app.SDL.loadLibrary("shaderc_shared");
                 hotfixSo.setReadOnly();
                 Os.chmod(hotfixSo.getAbsolutePath(), 0444);
                 writeTextFile(marker, "1");
