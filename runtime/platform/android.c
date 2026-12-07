@@ -66,9 +66,6 @@ static void log_file_line(const char *line) {
         g_early[g_early_n++] = '\n';
     }
     pthread_mutex_unlock(&g_logf_lock);
-    static bool s_atexit;
-    if (!s_atexit) { s_atexit = true; atexit(android_mirror_logs_to_hotfix); }
-    android_mirror_logs_to_hotfix();
 }
 
 // The phone's own vibration motor (BOTWRecompAndroidActivity.vibrateDevice): amplitude 1-255 for ms, 0 stops it.
