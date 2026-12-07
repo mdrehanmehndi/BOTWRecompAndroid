@@ -736,6 +736,50 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return true;
     }
 
+    private static boolean isHeavyMobileTech(String spec) {
+        String low = spec.toLowerCase(java.util.Locale.ROOT);
+        return low.contains("rtglobalillumination") || low.contains("quint_rtgi") || low.contains("immerse_rtgi") ||
+               low.contains("quint_ssr") || low.contains("ssr@") || low.contains("mxao") || low.contains("ppfx_ssdo");
+    }
+
+    private static boolean writePresetFile(File presetsDir, String base, InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        String text = bos.toString("UTF-8");
+        String[] lines = text.split("\\r?\\n");
+        StringBuilder out = new StringBuilder();
+        String sortingLine = null;
+        for (String line : lines) {
+            if (line.startsWith("TechniqueSorting=")) sortingLine = line;
+        }
+        StringBuilder filteredTechs = new StringBuilder();
+        StringBuilder allTechs = new StringBuilder();
+        for (String line : lines) {
+            if (line.startsWith("Techniques=")) {
+                String val = line.substring("Techniques=".length());
+                for (String tok : val.split(",")) {
+                    String t = tok.trim();
+                    if (t.isEmpty()) continue;
+                    if (allTechs.length() > 0) allTechs.append(",");
+                    allTechs.append(t);
+                    if (!isHeavyMobileTech(t)) {
+                        if (filteredTechs.length() > 0) filteredTechs.append(",");
+                        filteredTechs.append(t);
+                    }
+                }
+                out.append("Techniques=").append(filteredTechs).append("\n");
+                if (sortingLine == null && allTechs.length() > 0) {
+                    out.append("TechniqueSorting=").append(allTechs).append("\n");
+                }
+            } else {
+                out.append(line).append("\n");
+            }
+        }
+        return writeSafeFile(presetsDir, base, new java.io.ByteArrayInputStream(out.toString().getBytes("UTF-8")));
+    }
+
     private void importGraphicsMod(Uri u) {
         String rootStr = nativeReshadeDir();
         File root = (rootStr != null && !rootStr.isEmpty())
@@ -777,7 +821,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                         } else if (low.endsWith(".ini")) {
                             String base = new File(name).getName();
                             if (base.equalsIgnoreCase("ReShade.ini")) continue;
-                            if (writeSafeFile(presetsDir, base, z)) {
+                            if (writePresetFile(presetsDir, base, z)) {
                                 nIni++;
                                 if (firstPreset.isEmpty() || base.equalsIgnoreCase("DefaultPreset.ini")) firstPreset = base;
                             }
@@ -790,7 +834,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 }
             } else if (lowName.endsWith(".ini")) {
                 try (InputStream in = getContentResolver().openInputStream(u)) {
-                    if (in != null && writeSafeFile(presetsDir, fname, in)) {
+                    if (in != null && writePresetFile(presetsDir, fname, in)) {
                         nIni++;
                         firstPreset = fname;
                     }

@@ -6,7 +6,8 @@ enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, 
 #include <stdbool.h>
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
-enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
+enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12,
+       RES_125 = 13, RES_150 = 14, RES_175 = 15 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* AMD FSR 1 */,
@@ -113,6 +114,7 @@ typedef struct {
     // and touch_cam_aim of both while aiming (the bow, a throw, the scope)
     bool touch_cam_direct;
     float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
+    float map_pan_sens;
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
     int vibration;         // a controller's rumble from the game's vibration (hle/input.c), % (0: off; 100 by default)

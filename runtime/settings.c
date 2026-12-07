@@ -69,6 +69,7 @@ Settings g_settings = {
     .touch_cam_sens = 1.0f,
     .touch_cam_sens_y = 0.75f,
     .touch_cam_aim = 0.7f,
+    .map_pan_sens = 1.0f,
     .touch_aim_sens = 1.0f,
     .touch_talk = true,
     .touch_minimap_top = true,
@@ -356,6 +357,7 @@ void settings_load(void) {
         else if (!strcmp(key, "touch_cam_sens")) g_settings.touch_cam_sens = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "touch_cam_aim")) g_settings.touch_cam_aim = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "touch_cam_sens_y")) g_settings.touch_cam_sens_y = fminf(fmaxf((float)atof(val), 0.1f), 5);
+        else if (!strcmp(key, "map_pan_sens")) g_settings.map_pan_sens = fminf(fmaxf((float)atof(val), 0.25f), 4.0f);
         else if (!strcmp(key, "stick_deadzone")) g_settings.stick_deadzone = fminf(fmaxf((float)atof(val), 0), 0.4f);
         else if (!strcmp(key, "vibration")) g_settings.vibration = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "vibration_phone")) g_settings.vibration_phone = atoi(val) != 0;
@@ -394,6 +396,7 @@ void settings_load(void) {
             int n = atoi(val);
             g_settings.res_mode = !strcmp(val, "dynamic") ? RES_DYNAMIC : (!strcmp(val, "75%") || !strcmp(val, "67%")) ? RES_Q75 :
                                   !strcmp(val, "50%") ? RES_Q50 : !strcmp(val, "25%") ? RES_Q25 :
+                                  !strcmp(val, "1.25x") ? RES_125 : !strcmp(val, "1.5x") ? RES_150 : !strcmp(val, "1.75x") ? RES_175 :
                                   (n >= 1 && n <= 4) ? n : n > 4 ? 4 : RES_MATCH;  // (5x-8x were removed)
         }
         else if (!strcmp(key, "upscaler"))  // (metalfx / fsr1: this OS's sharp one)
@@ -506,6 +509,7 @@ static void settings_save_locked(void) {
             g_settings.touch_half_areas);
     fprintf(f, "touch_cam_direct = %d\ntouch_cam_sens = %.2f\ntouch_cam_sens_y = %.2f\ntouch_cam_aim = %.2f\n",
             g_settings.touch_cam_direct, g_settings.touch_cam_sens, g_settings.touch_cam_sens_y, g_settings.touch_cam_aim);
+    fprintf(f, "map_pan_sens = %.2f\n", g_settings.map_pan_sens);
     fprintf(f, "touch_minimap_top = %d\n", g_settings.touch_minimap_top ? 1 : 0);
     fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
     fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
@@ -532,6 +536,9 @@ static void settings_save_locked(void) {
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
     else if (g_settings.res_mode == RES_Q25) fprintf(f, "resolution = 25%%\n");
     else if (g_settings.res_mode == RES_Q50) fprintf(f, "resolution = 50%%\n");
+    else if (g_settings.res_mode == RES_125) fprintf(f, "resolution = 1.25x\n");
+    else if (g_settings.res_mode == RES_150) fprintf(f, "resolution = 1.5x\n");
+    else if (g_settings.res_mode == RES_175) fprintf(f, "resolution = 1.75x\n");
     else if (g_settings.res_mode >= 1 && g_settings.res_mode <= 8) fprintf(f, "resolution = %dx\n", g_settings.res_mode);
     else fprintf(f, "resolution = match\n");
     fprintf(f, "language = %s\n", g_language_codes[g_settings.language > LANG_AUTO && g_settings.language < N_LANGUAGES

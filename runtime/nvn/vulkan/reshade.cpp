@@ -47,7 +47,7 @@ constexpr const char *kDirCache = "reshade/Cache";
 constexpr int kMaxDrsSlots = 4;
 constexpr uint32_t kMaxSamplerBindings = 16;
 constexpr uint32_t kCacheMagic = 0x52534658;  // "RSFX"
-constexpr uint32_t kCacheVersion = 2;
+constexpr uint32_t kCacheVersion = 3;         // v3: flip_vert_y = true for Vulkan NDC
 
 std::mutex g_mtx;
 bool g_initialized = false;
@@ -119,11 +119,13 @@ static void collect_dirs_recursive(const char *root_dir, std::vector<fs::path> &
 
 static fs::path resolve_asset_path(const char *root_dir, const std::string &name, const std::vector<fs::path> &dirs) {
     std::error_code ec;
-    fs::path direct = fs::path(root_dir) / name;
+    std::string norm = name;
+    std::replace(norm.begin(), norm.end(), '\\', '/');
+    fs::path direct = fs::path(root_dir) / norm;
     if (fs::is_regular_file(direct, ec)) return direct;
-    std::string want_low = lower_ascii(fs::path(name).filename().string());
+    std::string want_low = lower_ascii(fs::path(norm).filename().string());
     for (const auto &d : dirs) {
-        fs::path cand = d / name;
+        fs::path cand = d / norm;
         if (fs::is_regular_file(cand, ec)) return cand;
         for (fs::directory_iterator it(d, fs::directory_options::skip_permission_denied, ec), end;
              it != end && !ec; it.increment(ec)) {
@@ -1018,7 +1020,9 @@ static CompiledEffect *get_or_compile_effect(const std::string &fx_file, uint32_
         return nullptr;
     }
 
-    std::unique_ptr<reshadefx::codegen> codegen(reshadefx::create_codegen_spirv(true, false, false, false, false));
+    // flip_vert_y = true: ReShade PostProcessVS uses DirectX NDC (+1 top, -1 bottom); Vulkan needs -1 top so
+    // RS_SCENE and DepthTex stay right-side up regardless of pass count (0, 1, odd, or even).
+    std::unique_ptr<reshadefx::codegen> codegen(reshadefx::create_codegen_spirv(true, false, false, false, true));
     reshadefx::parser parser;
     if (!parser.parse(std::move(pp.output()), codegen.get())) {
         fx->failed = true;
@@ -1043,7 +1047,8 @@ static CompiledEffect *get_or_compile_effect(const std::string &fx_file, uint32_
         fx->uniforms.push_back(std::move(item));
     }
 
-    if (!read_spirv_cache(cache_path, *fx)) {
+    bool from_cache = read_spirv_cache(cache_path, *fx);
+    if (!from_cache) {
         std::unordered_map<std::string, std::string> tex_sem;
         for (const auto &t : mod.textures) {
             tex_sem[t.unique_name] = t.semantic;
@@ -1122,6 +1127,10 @@ static CompiledEffect *get_or_compile_effect(const std::string &fx_file, uint32_
     }
 
     fx->valid = !fx->techniques.empty();
+    LOG("[reshade] %s '%s' (%ux%u): %zu technique(s), %zu uniform(s), %zu texture(s)%s\n",
+        from_cache ? "cached" : "compiled", fx_file.c_str(), w, h,
+        fx->techniques.size(), fx->uniforms.size(), fx->textures.size(),
+        fx->valid ? "" : " [no valid techniques]");
     CompiledEffect *ret = fx->valid ? fx.get() : nullptr;
     g_preset.compiled[key_buf] = std::move(fx);
     return ret;
@@ -1245,6 +1254,10 @@ static void load_active_preset() {
             g_preset.techniques.push_back(std::move(e));
         }
     }
+    int n_en = 0;
+    for (const auto &t : g_preset.techniques) if (t.enabled) n_en++;
+    LOG("[reshade] preset '%s': %zu techniques (%d enabled), %zu INI sections\n",
+        p.filename().string().c_str(), g_preset.techniques.size(), n_en, g_preset.ini_values.size());
 }
 
 static void save_active_preset_locked() {
@@ -1434,6 +1447,7 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
     TexBackend *cur_dst_tex = nullptr;
     int ping_idx = 0;
     bool ran_any = false;
+    int active_passes = 0;
 
     std::vector<TechEntry> run_list;
     if (g_settings.gfx_depth_debug) {
@@ -1574,6 +1588,7 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
                 cur_dst_tex = rt_tex[0];
                 ping_idx ^= 1;
                 ran_any = true;
+                active_passes++;
             } else if (pass.generate_mipmaps) {
                 for (uint32_t r = 0; r < n_rt; r++) {
                     if (rt_tex[r]->levels > 1) generate_mipmaps(cb, rt_tex[r]);
@@ -1584,6 +1599,15 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
 
     g_last_frame_ns = t_now;
     if (!ran_any || !cur_dst_tex) return VK_NULL_HANDLE;
+    {
+        static uint32_t log_w, log_h;
+        static int log_p = -1;
+        if (w != log_w || h != log_h || active_passes != log_p) {
+            LOG("[reshade] active output: %dx%u, %d pass(es), view=%p\n",
+                (int)w, h, active_passes, (void *)cur_src_view);
+            log_w = w; log_h = h; log_p = active_passes;
+        }
+    }
     vk_full_barrier(cb);
     if (out_tex) *out_tex = cur_dst_tex;
     return cur_src_view;

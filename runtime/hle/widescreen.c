@@ -399,8 +399,10 @@ bool widescreen_in_menu(void) {
     }
     uint64_t last = atomic_load_explicit(&menu_last, memory_order_acquire);
     if (!last || now >= last + 15) return false;
-    // Hold ~15-frame transition hysteresis when PAUSE_STATE == 2 or during open/close slides
-    if (!framepace_paused() && !ENV("LARECOMP_MENU_WAIT_FULL") && vk_scene_frame() >= last + 15) return false;
+    // Asymmetric hysteresis: hold ~15 frames while paused/sliding, but release with 0-frame lag once PAUSE_STATE == 0 and world renders.
+    if (!framepace_paused() && (!framepace_in_menu() || popup) && !ENV("LARECOMP_MENU_WAIT_FULL") &&
+        vk_scene_frame() + 1 >= last)
+        return false;
     return true;
 }
 
@@ -564,8 +566,9 @@ bool widescreen_map_open(float wide) {
 
 bool widescreen_is_map_active(void) {
     extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return frame_recent(renderer_present_count(), seen, 15) && widescreen_in_menu();
+    return framepace_paused() && frame_recent(renderer_present_count(), seen, 15) && widescreen_in_menu();
 }
 
 bool widescreen_is_title_active(void) {

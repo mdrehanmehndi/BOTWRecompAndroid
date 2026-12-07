@@ -141,6 +141,8 @@ static void touch_layout_draw(void) {
         }
     }
     if (drags && !direct) pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
+    pct_row("Map pan sensitivity", &g_settings.map_pan_sens, 25, 400,
+            "How fast dragging pans the Sheikah Slate Map.");
     if (opt_toggle("Sticks only while touched", &g_settings.touch_sticks_hidden, false,
                    "The sticks are drawn only while a finger holds them, for a cleaner screen."))
         settings_save();

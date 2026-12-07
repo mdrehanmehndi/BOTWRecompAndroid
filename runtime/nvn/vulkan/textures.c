@@ -649,6 +649,10 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
     if (b->scalable) {
         tw = (uint32_t)lroundf(tw * b->sx); th = (uint32_t)lroundf(th * b->sy);
+        if (b->rs_group == RS_SCENE) {
+            if (tw >= 4) tw = (tw + 2) & ~3u;
+            if (th >= 4) th = (th + 2) & ~3u;
+        }
         if (tw < 1) tw = 1;
         if (th < 1) th = 1;
     }

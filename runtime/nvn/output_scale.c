@@ -130,6 +130,9 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     int mode = g_settings.res_mode;
     if (forced > 0) hs = forced;
     else if (mode >= 1 && mode <= 8) hs = mode;
+    else if (mode == RES_125) hs = 1.25;
+    else if (mode == RES_150) hs = 1.50;
+    else if (mode == RES_175) hs = 1.75;
     else {
         hs = h * 1080.0 / SCENE_LINES;  // Match display
         // (Auto output: the shares below are of the screen's lines, as they were before it - only the final image is

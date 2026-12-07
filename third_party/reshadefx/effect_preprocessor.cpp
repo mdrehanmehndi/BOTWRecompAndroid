@@ -66,7 +66,21 @@ static bool read_file(const std::filesystem::path &path, std::string &file_data)
 {
 	// Read file contents into memory
 #ifndef _WIN32
-	FILE *const file = fopen(path.c_str(), "rb");
+	FILE *file = fopen(path.c_str(), "rb");
+	if (file == nullptr && path.has_parent_path() && path.has_filename())
+	{
+		std::error_code ec;
+		std::string want = path.filename().string();
+		for (char &c : want) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		for (std::filesystem::directory_iterator it(path.parent_path(), std::filesystem::directory_options::skip_permission_denied, ec), end;
+		     it != end && !ec; it.increment(ec))
+		{
+			if (!it->is_regular_file(ec)) continue;
+			std::string cand = it->path().filename().string();
+			for (char &c : cand) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			if (cand == want) { file = fopen(it->path().c_str(), "rb"); break; }
+		}
+	}
 #else
 	FILE *const file = _wfsopen(path.c_str(), L"rb", SH_DENYWR);
 #endif

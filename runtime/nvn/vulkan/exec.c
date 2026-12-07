@@ -5654,10 +5654,25 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         float *m = (float *)c.ptr;
                         if (pane) {
                             tall_fit_proj(m, g, vert_plus, fixed);
+                            float my_lo = f[23] + f[21] * (f[135] - f[133]);
+                            float my_hi = f[23] + f[21] * f[135];
+                            bool hbar = fabsf(f[20]) < 0.01f && f[21] > 0.01f && fabsf(f[22]) < 0.01f &&
+                                        f[132] >= 600.0f && f[133] >= 16.0f && f[133] <= 300.0f &&
+                                        isfinite(my_lo) && isfinite(my_hi);
+                            bool map_top_bar = hbar && my_hi >= 340.0f && my_lo > -340.0f && my_lo < 359.5f;
+                            bool map_bot_bar = hbar && my_lo <= -340.0f && my_hi < 340.0f && my_hi > -359.5f;
                             bool stretch_y = full_width_pane(f) ||
                                              (fabsf(f[23]) < 1.0f &&
                                               (f[133] >= 607.5f || f[135] - f[133] < -360.5f || f[135] > 360.5f));
-                            if (stretch_y) {
+                            if (map_top_bar || map_bot_bar) {
+                                float me_need = 360.0f / g - (map_top_bar ? my_hi : -my_lo);
+                                if (me_need > 0.5f) {
+                                    float s = 1.0f + me_need / (f[21] * f[133]);
+                                    float pivot = map_top_bar ? (f[135] - f[133]) : f[135];
+                                    m[21] = f[21] * s;
+                                    m[23] = f[23] - (pivot / f[133]) * me_need;
+                                }
+                            } else if (stretch_y) {
                                 for (int i = 20; i < 24; i++) m[i] /= g;
                             } else if (vert_plus) {
                                 m[19] = f[19] / g;

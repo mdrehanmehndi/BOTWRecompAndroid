@@ -123,6 +123,12 @@ static int ui_sel_col, ui_sel_row, title_sel_row;
 static struct { int bit; uint64_t at, until; } ui_step_q[16];
 static int ui_step_n;
 static float map_pan_dx, map_pan_dy, map_pinch_delta;
+static float map_pan_vx, map_pan_vy;
+static uint64_t map_inertia_until;
+static bool map_popup_open;
+static float map_pop_acc_x, map_pop_acc_y;
+static float ui_acc_x, ui_acc_y;
+static bool ui_two_tap;
 static float map_prev_pinch_d, map_two_avg_x0;
 static bool map_two_active;
 static int nfingers;
@@ -287,9 +293,9 @@ static int map_layout(Ctl *c) {
     float u = disp_h / 100.0f;
     float pw = 12.0f * u, ph = 5.5f * u;
     c[0] = (Ctl){8.5f * u, 6.0f * u, 0, C_PAD_FALLBACK, "PAD", true, 9.0f * u, ph, -1};
-    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, "CLOSE", true, pw, ph, -1};
-    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 6.5f * u, 0, TB_Y, "LINK", true, pw, ph, -1};
-    c[3] = (Ctl){disp_w - 23.0f * u, disp_h - 6.5f * u, 0, TB_X, "PATH", true, pw, ph, -1};
+    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, map_popup_open ? "BACK" : "CLOSE", true, pw, ph, -1};
+    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 15.0f * u, 0, TB_Y, "LINK", true, pw, ph, -1};
+    c[3] = (Ctl){disp_w - 23.0f * u, disp_h - 15.0f * u, 0, TB_X, "PATH", true, pw, ph, -1};
     return 4;
 }
 
@@ -302,10 +308,10 @@ static int ui_layout(Ctl *c) {
     float u = disp_h / 100.0f;
     float pw = 11.5f * u, ph = 5.5f * u;
     c[0] = (Ctl){8.5f * u, 6.0f * u, 0, C_PAD_FALLBACK, "PAD", true, 9.0f * u, ph, -1};
-    if (ui_touch_mode == 1) return 1;  // Title screen: only tiny fallback pill
-    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, "CLOSE", true, pw, ph, -1};
-    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 6.5f * u, 0, TB_Y, "SORT", true, pw, ph, -1};
-    c[3] = (Ctl){disp_w - 22.0f * u, disp_h - 6.5f * u, 0, TB_X, "ACT", true, pw, ph, -1};
+    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, ui_touch_mode == 1 ? "BACK" : "CLOSE", true, pw, ph, -1};
+    if (ui_touch_mode == 1) return 2;  // Title screen: fallback pill + BACK pill
+    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 15.0f * u, 0, TB_Y, "SORT", true, pw, ph, -1};
+    c[3] = (Ctl){disp_w - 22.0f * u, disp_h - 15.0f * u, 0, TB_X, "ACT", true, pw, ph, -1};
     return 4;
 }
 
@@ -322,55 +328,6 @@ static void ui_queue_step(int bit, uint64_t delay_ms) {
     ui_step_q[ui_step_n++] = {bit, now + delay_ms, now + delay_ms + 45};
 }
 
-static void ui_handle_tap(float x, float y) {
-    float rx, ry, rw, rh;
-    widescreen_ui_rect(disp_w, disp_h, &rx, &ry, &rw, &rh);
-    float nx = (x - rx) / (rw > 1 ? rw : 1), ny = (y - ry) / (rh > 1 ? rh : 1);
-    if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) return;
-
-    if (ui_touch_mode == 1) {  // Title screen: Continue / New Game / Options / DLC / amiibo
-        if (nx >= 0.05f && nx <= 0.36f && ny >= 0.48f && ny <= 0.88f) {
-            int row = (int)((ny - 0.48f) / 0.08f);
-            if (row < 0) row = 0; if (row > 4) row = 4;
-            int dy = row - title_sel_row;
-            uint64_t d = 0;
-            for (int i = 0; i < (dy < 0 ? -dy : dy); i++, d += 85)
-                ui_queue_step(dy > 0 ? TB_DOWN : TB_UP, d);
-            title_sel_row = row;
-            ui_queue_step(TB_A, d + 40);
-        } else {
-            ui_queue_step(TB_A, 0);
-        }
-        return;
-    }
-
-    // Pause / Backpack / Quests / Compendium / Album / Settings
-    if (ny < 0.14f && nx >= 0.18f && nx <= 0.82f) {
-        ui_queue_step(nx < 0.5f ? TB_L : TB_R, 0);
-        ui_sel_col = 0; ui_sel_row = 0;
-        return;
-    }
-    if (nx >= 0.05f && nx <= 0.55f && ny >= 0.18f && ny <= 0.85f) {
-        int col = (int)((nx - 0.05f) / 0.10f);
-        int row = (int)((ny - 0.18f) / 0.1675f);
-        if (col < 0) col = 0; if (col > 4) col = 4;
-        if (row < 0) row = 0; if (row > 3) row = 3;
-        if (col == ui_sel_col && row == ui_sel_row) {
-            ui_queue_step(TB_A, 0);  // second tap on selected slot fires A
-        } else {
-            int dx = col - ui_sel_col, dy = row - ui_sel_row;
-            uint64_t d = 0;
-            for (int i = 0; i < (dx < 0 ? -dx : dx); i++, d += 75)
-                ui_queue_step(dx > 0 ? TB_RIGHT : TB_LEFT, d);
-            for (int i = 0; i < (dy < 0 ? -dy : dy); i++, d += 75)
-                ui_queue_step(dy > 0 ? TB_DOWN : TB_UP, d);
-            ui_sel_col = col; ui_sel_row = row;
-        }
-        return;
-    }
-    ui_queue_step(TB_A, 0);
-}
-
 static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its layout entry)
     if (ui_touch_mode) {
         *k = -1;
@@ -384,7 +341,6 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
         Ctl c[8];
         int n = map_layout(c);
         for (int i = 0; i < n; i++) if (in_ctl(&c[i], x, y)) return c[i].bit;
-        if (x < disp_w * 0.05f || x > disp_w * 0.95f) return C_MAP_EDGE;
         return C_MAP_PAN;
     }
     if (icons_on) return hit2(x, y, k);
@@ -448,16 +404,43 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
     drag_last_ns = now;
     if (map_touch_on) {
         if (dt <= 0 || dt > 0.25) dt = 1.0 / 30;
-        if (map_pan_dx == 0 && map_pan_dy == 0) {
+        if (map_popup_open) {
             g_touch_lx = g_touch_ly = 0;
+            g_touch_ry = 0;
+            return;
+        }
+        float sens = g_settings.map_pan_sens > 0.1f ? g_settings.map_pan_sens : 1.0f;
+        if (map_pan_dx == 0 && map_pan_dy == 0) {
+            uint64_t now_ms = SDL_GetTicks();
+            if (now_ms < map_inertia_until) {
+                float decay = expf(-(float)dt * 10.0f);
+                map_pan_vx *= decay;
+                map_pan_vy *= decay;
+                float m = hypotf(map_pan_vx, map_pan_vy);
+                if (m < 0.02f) {
+                    map_pan_vx = map_pan_vy = 0;
+                    map_inertia_until = 0;
+                    g_touch_lx = g_touch_ly = 0;
+                } else {
+                    float out = fminf(1.0f, 0.45f + 0.55f * m);
+                    float k = out / m;
+                    g_touch_lx = (int32_t)(map_pan_vx * k * 32767);
+                    g_touch_ly = (int32_t)(map_pan_vy * k * 32767);
+                }
+            } else {
+                map_pan_vx = map_pan_vy = 0;
+                g_touch_lx = g_touch_ly = 0;
+            }
         } else {
             // Inverted Google-Maps-style panning: drag right -> map moves right -> cursor moves left
-            float full = disp_h * 0.45f;
+            float full = (disp_h * 0.13f) / sens;
             float vx = (float)(-map_pan_dx / dt) / full;
             float vy = (float)(map_pan_dy / dt) / full;
             map_pan_dx = map_pan_dy = 0;
-            float m = sqrtf(vx * vx + vy * vy);
-            float out = m < 0.01f ? 0 : fminf(1.0f, 0.24f + 0.76f * m);
+            map_pan_vx = vx;
+            map_pan_vy = vy;
+            float m = hypotf(vx, vy);
+            float out = m < 0.005f ? 0 : fminf(1.0f, 0.45f + 0.55f * m);
             float k = m > 0 ? out / m : 0;
             g_touch_lx = (int32_t)(vx * k * 32767);
             g_touch_ly = (int32_t)(vy * k * 32767);
@@ -556,8 +539,7 @@ static void map_button_frame(void) {  // once a presented frame
 static bool shown2(int k) {
     if (IC[k].r == 0) return false;
     if (talk_on()) return k == I_A || k == I_SPRINT || k == I_MENU;  // (a talk: A, B, the app's menu - and the stick)
-    if (k >= I_PUSH && k <= I_MRIGHT) return editing || rune_now == 2 ||
-                                             (rune_now == 5 && (k == I_PUSH || k == I_PULL));  // (the camera's zoom, #202)
+    if (k >= I_PUSH && k <= I_MRIGHT) return editing;
     if (k == I_CANCEL) return editing || bow_held;
     if (k == I_ARROWS) return editing || bow_drawn;
     if (k == I_ALBUM) return editing || rune_now == 5;
@@ -737,17 +719,20 @@ static void release_all(void) {
 // pickers held open from the icon layout (weapon, shield, the rune wheel) count as its menus: the icon layout stays
 // while a finger is on one of its controls, and after a picker's is lifted until the game is back in the world (icon_release)
 static void mode_check(void) {
+    static uint64_t icon_latch_until;
+    uint64_t now = SDL_GetTicks();
     bool m = icons_wanted();
     bool mp = map_wanted();
     int um = mp ? 0 : ui_wanted();
     if (!mp && !um && !widescreen_is_map_active() && !widescreen_is_title_active() && !widescreen_is_pause_menu_active())
         pad_fallback_on = false;
+    if (m) icon_latch_until = now + 350;
     if (icons_on && !m && !mp && !um && !editing) {
         bool held = false;
         pthread_mutex_lock(&t_lock);
         for (int i = 0; i < nfingers; i++) held |= fingers[i].ctl >= C_ICON && fingers[i].ctl < C_ICON + I_N;
         pthread_mutex_unlock(&t_lock);
-        if (held || rune_goal >= 0 || SDL_GetTicks() < keep_icons_until) return;  // (also the fan stepping the wheel)
+        if (held || rune_goal >= 0 || now < keep_icons_until || now < icon_latch_until) return;
     }
     if (m && rune_goal < 0) keep_icons_until = 0;  // (back in the world: the picker has closed)
     if (m != icons_on || mp != map_touch_on || um != ui_touch_mode) {
@@ -757,6 +742,12 @@ static void mode_check(void) {
         ui_touch_mode = um;
         ui_sel_col = ui_sel_row = title_sel_row = ui_step_n = 0;
         map_pan_dx = map_pan_dy = map_pinch_delta = 0;
+        map_pan_vx = map_pan_vy = 0;
+        map_inertia_until = 0;
+        map_popup_open = false;
+        map_pop_acc_x = map_pop_acc_y = 0;
+        ui_acc_x = ui_acc_y = 0;
+        ui_two_tap = false;
         map_two_active = false;
     }
 }
@@ -948,12 +939,22 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             pad_fallback_on = true;
             fingers[nfingers - 1].ctl = C_NONE;
         }
+        if (ui_touch_mode && ctl == C_UI_AREA) {
+            int n_ui = 0;
+            for (int i = 0; i < nfingers; i++) if (fingers[i].ctl == C_UI_AREA) n_ui++;
+            if (n_ui == 1) { ui_acc_x = ui_acc_y = 0; ui_two_tap = false; }
+            else if (n_ui == 2) ui_two_tap = true;
+        }
         if (map_touch_on) {
+            map_inertia_until = 0;
+            map_pan_vx = map_pan_vy = 0;
+            g_touch_lx = g_touch_ly = 0;
+            map_pop_acc_x = map_pop_acc_y = 0;
             int n_pan = 0, p_idx[2] = {-1, -1};
             for (int i = 0; i < nfingers; i++) {
                 if (fingers[i].ctl == C_MAP_PAN && n_pan < 2) p_idx[n_pan++] = i;
             }
-            if (n_pan == 2) {
+            if (n_pan == 2 && !map_popup_open) {
                 map_two_active = true;
                 map_prev_pinch_d = hypotf(fingers[p_idx[1]].x - fingers[p_idx[0]].x,
                                           fingers[p_idx[1]].y - fingers[p_idx[0]].y);
@@ -988,20 +989,39 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 fingers[f].sx = x, fingers[f].sy = y;
             }
         }
+        if (ui_touch_mode && fingers[f].ctl == C_UI_AREA && fingers[f].sy >= disp_h * 0.12f && !ui_two_tap) {
+            const float step = 55.0f;
+            ui_acc_x += x - px;
+            ui_acc_y += y - py;
+            while (ui_acc_x >= step) { ui_queue_step(TB_RIGHT, 0); ui_acc_x -= step; }
+            while (ui_acc_x <= -step) { ui_queue_step(TB_LEFT, 0); ui_acc_x += step; }
+            while (ui_acc_y >= step) { ui_queue_step(TB_DOWN, 0); ui_acc_y -= step; }
+            while (ui_acc_y <= -step) { ui_queue_step(TB_UP, 0); ui_acc_y += step; }
+        }
         if (map_touch_on && fingers[f].ctl == C_MAP_PAN) {
-            int n_pan = 0, p_idx[2] = {-1, -1};
-            for (int i = 0; i < nfingers; i++) {
-                if (fingers[i].ctl == C_MAP_PAN && n_pan < 2) p_idx[n_pan++] = i;
-            }
-            if (n_pan == 2) {
-                float d = hypotf(fingers[p_idx[1]].x - fingers[p_idx[0]].x,
-                                 fingers[p_idx[1]].y - fingers[p_idx[0]].y);
-                if (map_two_active) map_pinch_delta += d - map_prev_pinch_d;
-                map_prev_pinch_d = d;
-                map_two_active = true;
-            } else if (n_pan == 1 && !map_two_active) {
-                map_pan_dx += x - px;
-                map_pan_dy += y - py;
+            if (map_popup_open) {
+                const float step = 55.0f;
+                map_pop_acc_x += x - px;
+                map_pop_acc_y += y - py;
+                while (map_pop_acc_x >= step) { ui_queue_step(TB_RIGHT, 0); map_pop_acc_x -= step; }
+                while (map_pop_acc_x <= -step) { ui_queue_step(TB_LEFT, 0); map_pop_acc_x += step; }
+                while (map_pop_acc_y >= step) { ui_queue_step(TB_DOWN, 0); map_pop_acc_y -= step; }
+                while (map_pop_acc_y <= -step) { ui_queue_step(TB_UP, 0); map_pop_acc_y += step; }
+            } else {
+                int n_pan = 0, p_idx[2] = {-1, -1};
+                for (int i = 0; i < nfingers; i++) {
+                    if (fingers[i].ctl == C_MAP_PAN && n_pan < 2) p_idx[n_pan++] = i;
+                }
+                if (n_pan == 2) {
+                    float d = hypotf(fingers[p_idx[1]].x - fingers[p_idx[0]].x,
+                                     fingers[p_idx[1]].y - fingers[p_idx[0]].y);
+                    if (map_two_active) map_pinch_delta += d - map_prev_pinch_d;
+                    map_prev_pinch_d = d;
+                    map_two_active = true;
+                } else if (n_pan == 1 && !map_two_active && fingers[f].sy >= disp_h * 0.12f) {
+                    map_pan_dx += x - px;
+                    map_pan_dy += y - py;
+                }
             }
         }
         if (fingers[f].cam && !editing && !cam_busy) {  // (its travel turns the camera: cam_drag)
@@ -1029,13 +1049,19 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             uint64_t now = SDL_GetTicks();
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
             if (fingers[f].ctl == C_UI_AREA) {
-                if (fabsf(dx) > 55.0f && fabsf(dx) > fabsf(dy) * 1.4f && ui_touch_mode == 2) {
-                    pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
-                    ui_sel_col = 0; ui_sel_row = 0;
-                } else if (fabsf(dy) > 45.0f && fabsf(dy) > fabsf(dx) * 1.4f) {
-                    pulse_until[dy > 0 ? TB_UP : TB_DOWN] = now + PULSE_MS;
-                } else if (now - fingers[f].t0 < 260 && dx * dx + dy * dy < 18.0f * 18.0f) {
-                    ui_handle_tap(x, y);
+                if (ui_two_tap) {
+                    if (now - fingers[f].t0 < 260 && dx * dx + dy * dy < 20.0f * 20.0f)
+                        pulse_until[TB_B] = now + PULSE_MS;
+                    ui_two_tap = false;
+                } else if (fingers[f].sy < disp_h * 0.12f && ui_touch_mode == 2) {
+                    if (fabsf(dx) > 45.0f && fabsf(dx) > fabsf(dy) * 1.4f) {
+                        pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
+                    } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f &&
+                               x > disp_w * 0.16f && x < disp_w * 0.84f) {
+                        pulse_until[x < disp_w * 0.5f ? TB_L : TB_R] = now + PULSE_MS;
+                    }
+                } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
+                    pulse_until[TB_A] = now + PULSE_MS;
                 }
             } else if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS) {
                 pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
@@ -1044,34 +1070,34 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (map_touch_on && e->type == SDL_EVENT_FINGER_UP) {
             uint64_t now = SDL_GetTicks();
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
-            if (fingers[f].ctl == C_MAP_EDGE) {
-                if (fingers[f].sx < disp_w * 0.05f && dx > 40.0f) pulse_until[TB_L] = now + PULSE_MS;
-                else if (fingers[f].sx > disp_w * 0.95f && dx < -40.0f) pulse_until[TB_R] = now + PULSE_MS;
-            } else if (fingers[f].ctl == C_MAP_PAN) {
+            if (fingers[f].ctl == C_MAP_PAN) {
                 if (map_two_active) {
-                    int n_pan = 0, p_idx[2] = {-1, -1};
-                    for (int i = 0; i < nfingers; i++) {
-                        if (fingers[i].ctl == C_MAP_PAN && n_pan < 2) p_idx[n_pan++] = i;
-                    }
-                    if (n_pan == 2) {
-                        float avg_x = 0.5f * (fingers[p_idx[0]].x + fingers[p_idx[1]].x);
-                        float hdx = avg_x - map_two_avg_x0;
-                        if (fabsf(hdx) > 50.0f) pulse_until[hdx > 0 ? TB_L : TB_R] = now + PULSE_MS;
-                    }
                     map_two_active = false;
                     map_pinch_delta = 0;
                     g_touch_ry = 0;
-                } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
-                    if (y < disp_h * 0.11f && x > disp_w * 0.25f && x < disp_w * 0.75f) {
+                } else if (fingers[f].sy < disp_h * 0.12f) {
+                    if (fabsf(dx) > 45.0f && fabsf(dx) > fabsf(dy) * 1.4f) {
+                        pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
+                    } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f &&
+                               x > disp_w * 0.16f && x < disp_w * 0.84f) {
                         pulse_until[x < disp_w * 0.5f ? TB_L : TB_R] = now + PULSE_MS;
-                    } else {
-                        pulse_until[TB_A] = now + PULSE_MS;
                     }
+                } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
+                    pulse_until[TB_A] = now + PULSE_MS;
+                    map_popup_open = !map_popup_open;
+                    map_inertia_until = 0;
+                    map_pan_vx = map_pan_vy = 0;
+                } else if (!map_popup_open && hypotf(map_pan_vx, map_pan_vy) > 0.25f) {
+                    map_inertia_until = now + 200;
+                } else {
+                    map_pan_vx = map_pan_vy = 0;
+                    g_touch_lx = g_touch_ly = 0;
                 }
                 map_pan_dx = map_pan_dy = 0;
-                g_touch_lx = g_touch_ly = 0;
-            } else if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS) {
-                pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
+            } else {
+                if (fingers[f].ctl == TB_B && map_popup_open) map_popup_open = false;
+                if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS)
+                    pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
             }
         }
         if (e->type == SDL_EVENT_FINGER_UP && fingers[f].minimap_cand) {
