@@ -49,17 +49,29 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-      - name: Upload APK artifact
+      - name: Stage standalone arm64-v8a libmain.so
+        run: |
+          mkdir -p dist
+          cp android/botwrecompandroid/app/build/outputs/apk/release/*.apk dist/
+          SO=$(find android/botwrecompandroid/app/build -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
+          echo "Found standalone libmain.so: $SO"
+          cp "$SO" dist/libmain.so
+
+      - name: Upload APK and libmain.so artifacts
         uses: actions/upload-artifact@v4
         with:
           name: BOTWRecompAndroid-arm64-v8a
-          path: android/botwrecompandroid/app/build/outputs/apk/release/*.apk
+          path: |
+            dist/*.apk
+            dist/libmain.so
 
-      - name: Create GitHub Release with APK
+      - name: Create GitHub Release with APK and libmain.so
         uses: softprops/action-gh-release@v2
         with:
           tag_name: reshade-clarity-${{ github.run_number }}
           name: BOTWRecompAndroid ReShade & Clarity (Build #${{ github.run_number }})
           body: |
-            Automated Android arm64-v8a build with unified Graphics Mods (ReShade & BOTW Clarity) support.
-          files: android/botwrecompandroid/app/build/outputs/apk/release/*.apk
+            Automated Android arm64-v8a build with unified Graphics Mods (ReShade & BOTW Clarity) and standalone hotfix `libmain.so`.
+          files: |
+            dist/*.apk
+            dist/libmain.so

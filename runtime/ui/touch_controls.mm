@@ -49,6 +49,8 @@ _Atomic int32_t g_touch_rx, g_touch_ry;  // right stick
 bool widescreen_world_play(void);                       // hle/widescreen.c
 bool widescreen_is_map_active(void);                     // hle/widescreen.c
 bool widescreen_is_title_active(void);                   // hle/widescreen.c
+bool widescreen_is_title_subscreen_active(void);         // hle/widescreen.c
+bool widescreen_is_loading_tip_active(void);             // hle/widescreen.c
 bool widescreen_is_pause_menu_active(void);              // hle/widescreen.c
 bool widescreen_hud_suppressed(void);                    // hle/widescreen.c
 void widescreen_ui_rect(float w, float h, float *rx, float *ry, float *rw, float *rh);
@@ -319,7 +321,7 @@ static int ui_layout(Ctl *c) {
     float py = disp_h - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
     int n = 0;
     if (ui_touch_mode == 1) {
-        if (hc->show_title_back_pill) {
+        if (hc->show_title_back_pill && widescreen_is_title_subscreen_active()) {
             c[n++] = (Ctl){disp_w - 6.0f * u, 6.0f * u, cr, TB_B, "BACK", false, 0, 0, -1};
         }
         return n;
@@ -354,6 +356,10 @@ static void ui_queue_step(int bit, uint64_t delay_ms) {
 }
 
 static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its layout entry)
+    if (!editing && widescreen_is_loading_tip_active()) {
+        *k = -1;
+        return C_NONE;
+    }
     if (ui_touch_mode) {
         *k = -1;
         Ctl c[8];
@@ -845,7 +851,7 @@ extern "C" bool touch_controls_visible(void) {
         hide_auto = pad;
     }
     if (editing) return true;
-    if (widescreen_hud_suppressed()) return false;
+    if (widescreen_is_loading_tip_active() || widescreen_hud_suppressed()) return false;
     return !hide_auto && !menu_input_captured() && g_settings.touch_controls;
 }
 
@@ -1073,6 +1079,13 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             stick_update(s);
         }
     } else if ((e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) && f >= 0) {
+        if (!editing && !ui_touch_mode && !map_touch_on && e->type == SDL_EVENT_FINGER_UP && widescreen_is_loading_tip_active()) {
+            uint64_t now = SDL_GetTicks();
+            float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            if (now - fingers[f].t0 < 250 && dx * dx + dy * dy < 20.0f * 20.0f) {
+                pulse_until[TB_A] = now + PULSE_MS;
+            }
+        }
         if (ui_touch_mode && e->type == SDL_EVENT_FINGER_UP) {
             uint64_t now = SDL_GetTicks();
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
@@ -1489,14 +1502,34 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
         ImVec2 c(x, y);
         bool is_on = (pressed >> k) & 1;
 
-        // Minimal borderless Crouch and Whistle text pills at bottom-left
+        // Circular Ghost icon buttons for Crouch & Whistle at bottom-left
         if (k == I_CROUCH || k == I_WHISTLE) {
-            const char *pill = k == I_CROUCH ? "CROUCH" : "WHISTLE";
-            float fs = fmaxf(12.0f, r * 0.56f);
-            ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, pill);
-            ImVec2 tp(x - ts.x * 0.5f, y - ts.y * 0.5f);
-            dl->AddText(font, fs, ImVec2(tp.x + 1.0f, tp.y + 1.0f), IM_COL32(0, 0, 0, (int)(110 * alpha)), pill);
-            dl->AddText(font, fs, tp, is_on ? cyan : ivory, pill);
+            if (!hc->show_crouch_whistle_icons) {
+                const char *pill = k == I_CROUCH ? "CROUCH" : "WHISTLE";
+                float fs = fmaxf(12.0f, r * 0.56f);
+                ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, pill);
+                ImVec2 tp(x - ts.x * 0.5f, y - ts.y * 0.5f);
+                dl->AddText(font, fs, ImVec2(tp.x + 1.0f, tp.y + 1.0f), IM_COL32(0, 0, 0, (int)(110 * alpha)), pill);
+                dl->AddText(font, fs, tp, is_on ? cyan : ivory, pill);
+                continue;
+            }
+            float br = (hc->crouch_whistle_radius_u > 0.5f ? hc->crouch_whistle_radius_u : 3.2f) * (disp_h / 100.0f);
+            ImU32 col = is_on ? cyan : ivory;
+            dl->AddCircleFilled(c, br, is_on ? cyan_fill : ghost_fill, 32);
+            dl->AddCircle(c, br, col, 32, stroke);
+            if (k == I_CROUCH) {
+                // Minimalist crouching-figure vector icon (head + bent torso + bent knee)
+                dl->AddCircle(ImVec2(x + br * 0.08f, y - br * 0.34f), br * 0.16f, col, 16, stroke);
+                dl->AddLine(ImVec2(x - br * 0.08f, y - br * 0.12f), ImVec2(x + br * 0.16f, y + br * 0.08f), col, stroke);
+                dl->AddLine(ImVec2(x + br * 0.16f, y + br * 0.08f), ImVec2(x - br * 0.20f, y + br * 0.24f), col, stroke);
+                dl->AddLine(ImVec2(x - br * 0.20f, y + br * 0.24f), ImVec2(x + br * 0.12f, y + br * 0.38f), col, stroke);
+            } else {
+                // Minimalist whistle vector icon (circular chamber + mouthpiece + sound arcs)
+                dl->AddCircle(ImVec2(x - br * 0.10f, y + br * 0.12f), br * 0.22f, col, 20, stroke);
+                dl->AddLine(ImVec2(x + br * 0.05f, y - br * 0.04f), ImVec2(x + br * 0.34f, y - br * 0.18f), col, stroke);
+                dl->AddLine(ImVec2(x + br * 0.34f, y - br * 0.18f), ImVec2(x + br * 0.34f, y - br * 0.02f), col, stroke);
+                dl->AddLine(ImVec2(x + br * 0.08f, y - br * 0.30f), ImVec2(x + br * 0.22f, y - br * 0.42f), col, stroke);
+            }
             continue;
         }
 

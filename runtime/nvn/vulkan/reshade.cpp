@@ -1602,10 +1602,10 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
         }
     }
 
-    static uint32_t s_log_w = 0, s_log_h = 0;
-    static int s_log_p = -1, s_log_stack = -1, s_log_preset = -2;
-    bool log_techs = (w != s_log_w || h != s_log_h || g_settings.gfx_clarity_stack != s_log_stack ||
-                      g_preset.active_preset_idx != s_log_preset);
+    static int s_log_p = -1, s_log_stack = -1, s_log_preset = -2, s_log_dbg = -1;
+    bool log_techs = (g_settings.gfx_clarity_stack != s_log_stack ||
+                      g_preset.active_preset_idx != s_log_preset ||
+                      (int)g_settings.gfx_depth_debug != s_log_dbg);
 
     for (const auto &entry : run_list) {
         if (!entry.enabled) continue;
@@ -1798,8 +1798,9 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
     if (log_techs || active_passes != s_log_p) {
         LOG("[reshade] active output: %dx%u, %d BB pass(es), clarity_stack=%d, view=%p\n",
             (int)w, h, active_passes, g_settings.gfx_clarity_stack, (void *)cur_src_view);
-        s_log_w = w; s_log_h = h; s_log_p = active_passes;
+        s_log_p = active_passes;
         s_log_stack = g_settings.gfx_clarity_stack; s_log_preset = g_preset.active_preset_idx;
+        s_log_dbg = (int)g_settings.gfx_depth_debug;
     }
     vk_full_barrier(cb);
     if (out_tex) *out_tex = cur_dst_tex;

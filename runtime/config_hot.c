@@ -33,12 +33,14 @@ static void set_ui_defaults(UiHudConfig *c) {
     c->show_map_pills = true;
     c->show_pause_pills = true;
     c->show_title_back_pill = true;
+    c->show_crouch_whistle_icons = true;
     c->pill_bottom_offset_u = 19.5f;
     c->close_btn_radius_u = 2.6f;
+    c->crouch_whistle_radius_u = 3.2f;
 }
 
 static void set_ws_defaults(WidescreenConfig *c) {
-    c->map_bottom_guide_lift = 32.0f;
+    c->map_bottom_bar_y_offset = 0.0f;
     c->map_top_bar_y_offset = 0.0f;
     c->map_backdrop_min_w = 1490.0f;
     c->map_backdrop_min_h = 600.0f;
@@ -144,8 +146,10 @@ static void write_ui_defaults_if_missing(const char *path, const UiHudConfig *c)
             "  \"show_map_pills\": %s,\n"
             "  \"show_pause_pills\": %s,\n"
             "  \"show_title_back_pill\": %s,\n"
+            "  \"show_crouch_whistle_icons\": %s,\n"
             "  \"pill_bottom_offset_u\": %.2f,\n"
-            "  \"close_btn_radius_u\": %.2f\n"
+            "  \"close_btn_radius_u\": %.2f,\n"
+            "  \"crouch_whistle_radius_u\": %.2f\n"
             "}\n",
             c->ghost_alpha, c->idle_fade_alpha, c->idle_fade_ms, c->fade_in_ms,
             c->stroke_width, c->right_fill_alpha, c->cyan_fill_alpha,
@@ -155,7 +159,8 @@ static void write_ui_defaults_if_missing(const char *path, const UiHudConfig *c)
             c->show_map_pills ? "true" : "false",
             c->show_pause_pills ? "true" : "false",
             c->show_title_back_pill ? "true" : "false",
-            c->pill_bottom_offset_u, c->close_btn_radius_u);
+            c->show_crouch_whistle_icons ? "true" : "false",
+            c->pill_bottom_offset_u, c->close_btn_radius_u, c->crouch_whistle_radius_u);
     fclose(f);
 }
 
@@ -166,7 +171,7 @@ static void write_ws_defaults_if_missing(const char *path, const WidescreenConfi
     if (!f) return;
     fprintf(f,
             "{\n"
-            "  \"map_bottom_guide_lift\": %.1f,\n"
+            "  \"map_bottom_bar_y_offset\": %.1f,\n"
             "  \"map_top_bar_y_offset\": %.1f,\n"
             "  \"map_backdrop_min_w\": %.1f,\n"
             "  \"map_backdrop_min_h\": %.1f,\n"
@@ -179,7 +184,7 @@ static void write_ws_defaults_if_missing(const char *path, const WidescreenConfi
             "  \"hud_suppressed_fade_alpha\": %.2f,\n"
             "  \"extra_backdrop_hashes\": []\n"
             "}\n",
-            c->map_bottom_guide_lift, c->map_top_bar_y_offset,
+            c->map_bottom_bar_y_offset, c->map_top_bar_y_offset,
             c->map_backdrop_min_w, c->map_backdrop_min_h,
             c->dimmer_min_w, c->dimmer_min_h, c->dimmer_max_center_x,
             c->title_cover_min_w, c->title_cover_min_h,
@@ -237,14 +242,16 @@ void config_hot_reload(void) {
         json_bool(ujson, "show_map_pills", &ui.show_map_pills);
         json_bool(ujson, "show_pause_pills", &ui.show_pause_pills);
         json_bool(ujson, "show_title_back_pill", &ui.show_title_back_pill);
+        json_bool(ujson, "show_crouch_whistle_icons", &ui.show_crouch_whistle_icons);
         json_float(ujson, "pill_bottom_offset_u", &ui.pill_bottom_offset_u, 4.0f, 35.0f);
         json_float(ujson, "close_btn_radius_u", &ui.close_btn_radius_u, 1.5f, 6.0f);
+        json_float(ujson, "crouch_whistle_radius_u", &ui.crouch_whistle_radius_u, 1.8f, 6.0f);
         free(ujson);
     }
 
     char *wjson = read_all_text("config/widescreen.json");
     if (wjson) {
-        json_float(wjson, "map_bottom_guide_lift", &ws.map_bottom_guide_lift, -100.0f, 150.0f);
+        json_float(wjson, "map_bottom_bar_y_offset", &ws.map_bottom_bar_y_offset, -120.0f, 120.0f);
         json_float(wjson, "map_top_bar_y_offset", &ws.map_top_bar_y_offset, -100.0f, 100.0f);
         json_float(wjson, "map_backdrop_min_w", &ws.map_backdrop_min_w, 600.0f, 3000.0f);
         json_float(wjson, "map_backdrop_min_h", &ws.map_backdrop_min_h, 300.0f, 2000.0f);
@@ -262,8 +269,8 @@ void config_hot_reload(void) {
     g_ui_cfg = ui;
     g_ws_cfg = ws;
     g_cfg_inited = true;
-    LOG("[config_hot] loaded config/ui_hud.json & config/widescreen.json (lift=%.1f, pan_gain=%.2f)\n",
-        ws.map_bottom_guide_lift, ui.map_pan_gain);
+    LOG("[config_hot] loaded config/ui_hud.json & config/widescreen.json (bot_off=%.1f, pan_gain=%.2f)\n",
+        ws.map_bottom_bar_y_offset, ui.map_pan_gain);
 }
 
 void config_hot_init(void) {

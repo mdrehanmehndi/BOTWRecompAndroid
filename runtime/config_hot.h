@@ -23,12 +23,14 @@ typedef struct {
     bool show_map_pills;
     bool show_pause_pills;
     bool show_title_back_pill;
+    bool show_crouch_whistle_icons;
     float pill_bottom_offset_u;
     float close_btn_radius_u;
+    float crouch_whistle_radius_u;
 } UiHudConfig;
 
 typedef struct {
-    float map_bottom_guide_lift;
+    float map_bottom_bar_y_offset;
     float map_top_bar_y_offset;
     float map_backdrop_min_w;
     float map_backdrop_min_h;

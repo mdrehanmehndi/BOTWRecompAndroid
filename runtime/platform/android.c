@@ -267,6 +267,8 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
         if (last && *last) fprintf(stderr, "[android] the last run ended: %s\n", last);
         const char *boot = getenv("LARECOMP_BOOT_STATE");
         if (boot && *boot) fprintf(stderr, "[android] %s\n", boot);
+        const char *hlog = getenv("LARECOMP_HOTFIX_LOG");
+        if (hlog && *hlog) fprintf(stderr, "%s\n", hlog);
         const char *boot_props[] = {"ro.boot.bootreason", "sys.boot.reason"};
         for (unsigned i = 0; i < sizeof boot_props / sizeof *boot_props; i++) {
             char value[PROP_VALUE_MAX] = "";
@@ -277,6 +279,18 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
         // #234 #345 #383) crashed in the first frames, before the game loaded, and the log just stopped.
         // (The handler is process-wide; the game's threads install it again for their own signal stacks.)
         plat_crash_handler_install();
+        {
+            JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+            jobject act = (jobject)SDL_GetAndroidActivity();
+            if (env && act) {
+                jclass c = (*env)->GetObjectClass(env, act);
+                jmethodID m = (*env)->GetStaticMethodID(env, c, "markHotfixBootOk", "()V");
+                if (m) (*env)->CallStaticVoidMethod(env, c, m);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                (*env)->DeleteLocalRef(env, c);
+                (*env)->DeleteLocalRef(env, act);
+            }
+        }
         return true;
     }
     void *p = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE,

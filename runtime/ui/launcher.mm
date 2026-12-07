@@ -633,6 +633,24 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     pthread_mutex_unlock(&g_lock);
 }
 
+static std::string g_hotfix_msg;
+static bool g_hotfix_restart;
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeHotfixImported(JNIEnv *env, jclass,
+                                                                                                       jint result, jstring detail) {
+    const char *s = detail ? env->GetStringUTFChars(detail, nullptr) : nullptr;
+    std::string d = s ? s : "";
+    if (s) env->ReleaseStringUTFChars(detail, s);
+    pthread_mutex_lock(&g_lock);
+    if (result == 0) {
+        g_hotfix_msg = d.empty() ? tr("Hotfix updated. Restart to apply.") : d;
+        g_hotfix_restart = true;
+    } else if (result == 2) {
+        g_hotfix_msg = std::string(tr("Hotfix failed: ")) + d;
+        g_hotfix_restart = false;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
 // Video > Graphics Mods > Import Graphics Mod (.zip / .fx / .ini)
 extern "C" void vk_reshade_reload(void);
 extern "C" void vk_reshade_select_preset_by_name(const char *filename);
@@ -1994,6 +2012,31 @@ static void prelaunch_tab(float sc) {
         if (!msg.empty()) {
             ui::notice(msg.c_str());
             if (restart) {
+                ui::actions_begin();
+                ui::actions_next("Restart now", ui::B_PRIMARY);
+                if (ui::button("Restart now", ui::B_PRIMARY)) android_call("restartApp");
+                ui::actions_end();
+            }
+        }
+    }
+    opt_section("Runtime Hotfix (libmain.so)");
+    {
+        const char *hst = getenv("LARECOMP_HOTFIX_STATUS");
+        opt_info("Active runtime", hst && *hst ? hst : "Bundled APK libmain.so",
+                 "Drops /storage/emulated/0/Download/BOTWRecompHotfix/libmain.so into app-private storage on boot "
+                 "with auto-rollback on crash. No APK reinstall needed for runtime updates.");
+        if (opt_button("Import hotfix libmain.so", "SAF picker fallback to import a standalone arm64-v8a libmain.so.", "Import"))
+            android_call("pickHotfixSo");
+        if (opt_button("Reset to bundled libmain.so", "Removes any staged/imported hotfix and restores the APK's bundled runtime.", "Reset"))
+            android_call("resetHotfixSo");
+        opt_group_end();
+        pthread_mutex_lock(&g_lock);
+        std::string hmsg = g_hotfix_msg;
+        bool hrestart = g_hotfix_restart;
+        pthread_mutex_unlock(&g_lock);
+        if (!hmsg.empty()) {
+            ui::notice(hmsg.c_str());
+            if (hrestart) {
                 ui::actions_begin();
                 ui::actions_next("Restart now", ui::B_PRIMARY);
                 if (ui::button("Restart now", ui::B_PRIMARY)) android_call("restartApp");

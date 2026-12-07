@@ -116,7 +116,7 @@ static _Atomic uintptr_t g_persp_vtables[PERSP_VTABLES];
 static uint64_t log_seen[256];
 static int log_nseen, log_vert_n, log_wide_n;
 
-static _Atomic uint64_t minimap_frame, talk_frame, band_frame, fade_load_frame, scope_frame, map_frame, menu_last;
+static _Atomic uint64_t minimap_frame, talk_frame, band_frame, fade_load_frame, scope_frame, map_frame, menu_last, title_sub_frame;
 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
@@ -131,6 +131,7 @@ RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&scope_frame, 0, memory_order_release);
     atomic_store_explicit(&map_frame, 0, memory_order_release);
     atomic_store_explicit(&menu_last, 0, memory_order_release);
+    atomic_store_explicit(&title_sub_frame, 0, memory_order_release);
     pthread_mutex_lock(&vert_mu);
     memset(seen_vert, 0, sizeof seen_vert);
     vert_tick = 0;
@@ -388,7 +389,10 @@ bool widescreen_in_menu(void) {
     extern bool framepace_paused(void);
     uint64_t now = renderer_present_count();
     extern bool framepace_menu_screens_only(void);
-    bool popup = framepace_menu_screens_only() && !framepace_on_title() && vk_scene_frame() + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
+    uint64_t sf = vk_scene_frame();
+    bool live_scene = !framepace_paused() && !framepace_on_title() && sf + 1 >= now;
+    if (live_scene && !ENV("LARECOMP_MENU_WAIT_FULL")) return false;
+    bool popup = framepace_menu_screens_only() && !framepace_on_title() && sf + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
     if ((framepace_in_menu() && !popup) || framepace_paused()) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
     if (ENV("LARECOMP_LOG_MENU")) {  // (a test: per frame, the game's menu flag and whether the world was drawn)
         static _Atomic uint64_t logged;
@@ -396,13 +400,11 @@ bool widescreen_in_menu(void) {
         if (now != prev && atomic_compare_exchange_strong_explicit(&logged, &prev, now, memory_order_relaxed,
                                                                    memory_order_relaxed))
             LOG("[widescreen] frame %llu: menu %d, world drawn at %llu\n", (unsigned long long)now, framepace_in_menu(),
-                (unsigned long long)vk_scene_frame());
+                (unsigned long long)sf);
     }
     uint64_t last = atomic_load_explicit(&menu_last, memory_order_acquire);
     if (!last || now >= last + 15) return false;
-    // Asymmetric hysteresis: hold ~15 frames while paused/sliding, but release with 0-frame lag once PAUSE_STATE == 0 and world renders.
-    if (!framepace_paused() && (!framepace_in_menu() || popup) && !ENV("LARECOMP_MENU_WAIT_FULL") &&
-        vk_scene_frame() + 1 >= last)
+    if (!framepace_paused() && (!framepace_in_menu() || popup) && !ENV("LARECOMP_MENU_WAIT_FULL") && sf + 1 >= last)
         return false;
     return true;
 }
@@ -595,20 +597,37 @@ bool widescreen_is_map_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_paused(void);
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return framepace_paused() && frame_recent(renderer_present_count(), seen, 3) && widescreen_in_menu();
+    return framepace_paused() && frame_recent(renderer_present_count(), seen, 1) && widescreen_in_menu();
 }
 
 bool widescreen_is_title_active(void) {
     return framepace_on_title();
 }
 
+void widescreen_title_subscreen_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&title_sub_frame, renderer_present_count(), memory_order_release);
+}
+
+bool widescreen_is_title_subscreen_active(void) {
+    extern uint64_t renderer_present_count(void);
+    if (!framepace_on_title()) return false;
+    uint64_t sf = atomic_load_explicit(&title_sub_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), sf, 3);
+}
+
+bool widescreen_is_loading_tip_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    if (g_game_version < 182 || framepace_paused() || framepace_on_title() || in_world()) return false;
+    uint64_t now = renderer_present_count();
+    uint64_t bf = atomic_load_explicit(&band_frame, memory_order_acquire);
+    return frame_recent(now, bf, 4);
+}
+
 bool widescreen_is_pause_menu_active(void) {
     extern bool framepace_paused(void);
-    extern uint64_t renderer_present_count(void);
-    extern uint64_t vk_scene_frame(void);
-    uint64_t now = renderer_present_count();
-    return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !framepace_on_title() &&
-           (int64_t)now - (int64_t)vk_scene_frame() > 2;
+    return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !framepace_on_title();
 }
 
 void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh) {

@@ -10,11 +10,13 @@
 //   11 SendInputBufferForDecode(int, int off, int size, int64 time, uint32 flags),
 //   12 AcquireOutputBufferIndex(int*, int64*, uint32*, int*), 13 GetOutputBuffer(int, Buffer*),
 //   15 ReleaseOutputBufferIndex(int), 18 GetOutputBufferFormat(int, MediaData*).
+#ifndef LARECOMP_NO_FFMPEG
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/time.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
+#endif
 #include <dirent.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -209,6 +211,58 @@ static void signal_guest_event(Cpu *c, uint64_t event) {
 
 static void ok(Cpu *c) { c->x[0] = 0; }
 
+#ifdef LARECOMP_NO_FFMPEG
+volatile int g_movie_playing = 0;
+static uint64_t g_ex_vt = 0, g_dec_vt = 0;
+static void movie_log_slot(Cpu *c) { (void)c; c->x[0] = 0; }
+static void movie_track(int kind, void *obj, bool add) { (void)kind; (void)obj; (void)add; }
+typedef struct { int unused; } Extractor;
+typedef struct { pthread_mutex_t lock; uint32_t out_cap; bool video; } Decoder;
+
+static void ex_dtor_l(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; c->x[0] = 0; }
+static void ex_set_data_source_path_l(Cpu *c) {
+    LOG("[movie] no-ffmpeg stub SetDataSource('%s') -> clean skip\n", c->x[1] ? (const char *)(uintptr_t)c->x[1] : "");
+    c->x[0] = 0;
+}
+static void ex_set_data_source_l(Cpu *c) {
+    LOG("[movie] no-ffmpeg stub SetDataSource(ds, '%s') -> clean skip\n", c->x[2] ? (const char *)(uintptr_t)c->x[2] : "");
+    c->x[0] = 0;
+}
+static void ex_get_track_count_l(Cpu *c) { if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0; c->x[0] = (uint64_t)-1; }
+static void ex_get_track_config_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
+static void ex_select_track_l(Cpu *c) { (void)c; c->x[0] = 0; }
+static void ex_seek_l(Cpu *c) { (void)c; c->x[0] = 0; }
+static void ex_get_sample_track_l(Cpu *c) { if (c->x[1]) *(size_t *)(uintptr_t)c->x[1] = 0; c->x[0] = (uint64_t)-1; }
+static void ex_read_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
+static void ex_advance_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
+static void ex_get_sample_time_l(Cpu *c) { if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 0; c->x[0] = (uint64_t)-1; }
+static void ex_cached_duration_l(Cpu *c) { if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 0; if (c->x[2]) *(uint8_t *)(uintptr_t)c->x[2] = 1; c->x[0] = 0; }
+
+static void dec_dtor(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; c->x[0] = 0; }
+static void dec_configure(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_register_events(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_get_output_format(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_start(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_stop(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_acquire_input(Cpu *c) { if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = -1; c->x[0] = (uint64_t)-1; }
+static void dec_get_input_buffer(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
+static void dec_send_input(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_acquire_output(Cpu *c) {
+    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = -1;
+    if (c->x[3]) *(uint32_t *)(uintptr_t)c->x[3] = MOVIE_EOS;
+    c->x[0] = (uint64_t)-1;
+}
+static void dec_get_output_buffer(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
+static void dec_release_output(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_get_counts(Cpu *c) {
+    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0;
+    if (c->x[2]) *(int32_t *)(uintptr_t)c->x[2] = 32;
+    c->x[0] = 0;
+}
+static void dec_get_output_buffer_format(Cpu *c) { (void)c; c->x[0] = 0; }
+RT_ON_RESET(movie_reset) { g_ex_vt = g_dec_vt = 0; g_movie_playing = 0; }
+
+#else
 // ------------------------------------------------------------------ Extractor
 typedef struct {
     AVFormatContext *fmt;
@@ -993,6 +1047,8 @@ static void dec_get_counts(Cpu *c) {  // slot 14: GetOutputBufferSize(int *size,
     if (c->x[2]) *(int32_t *)(uintptr_t)c->x[2] = d && d->video ? 32 : 2;
     c->x[0] = 0;
 }
+
+#endif  // !LARECOMP_NO_FFMPEG
 
 HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", movie_decoder_ctor) {
     uint64_t vt = g_dec_vt;
