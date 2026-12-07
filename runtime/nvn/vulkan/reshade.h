@@ -1,12 +1,13 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-#ifndef RESHADE_UI_ONLY
-#include "vk.h"
-#endif
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifndef RESHADE_UI_ONLY
+#include "vk.h"
 #endif
 
 #ifndef RESHADE_UI_ONLY
