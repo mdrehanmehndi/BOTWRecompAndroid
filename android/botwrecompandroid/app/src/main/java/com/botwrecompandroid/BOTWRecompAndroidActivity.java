@@ -155,6 +155,57 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         if (marker.exists()) marker.delete();
     }
 
+    private static void javaBootLog(Context ctx, String line) {
+        String msg = new java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(new java.util.Date()) + " " + line + "\n";
+        Log.i(TAG, "[boot] " + line);
+        try {
+            File ext = ctx.getExternalFilesDir(null);
+            if (ext != null) {
+                ext.mkdirs();
+                try (FileOutputStream fos = new FileOutputStream(new File(ext, "java-boot.log"), true)) {
+                    fos.write(msg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            File hubLogs = new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix/logs");
+            if (hubLogs.exists() || (hasAllFilesAccess() && hubLogs.mkdirs())) {
+                try (FileOutputStream fos = new FileOutputStream(new File(hubLogs, "java-boot.log"), true)) {
+                    fos.write(msg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static boolean hasAllFilesAccess() {
+        return android.os.Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager();
+    }
+
+    public static void requestHotfixFolderAccess() {
+        if (self == null) return;
+        if (!hasAllFilesAccess()) {
+            self.runOnUiThread(() -> {
+                try {
+                    self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + self.getPackageName())));
+                } catch (Exception e) {
+                    self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                }
+            });
+            nativeHotfixImported(0, "Allow All Files Access on the page Android opened, then tap Reload / restart.");
+        } else {
+            seedHotfixDirs();
+            nativeHotfixImported(0, "Hotfix folder ready: /storage/emulated/0/Download/BOTWRecompHotfix/");
+        }
+    }
+
+    private static void seedHotfixDirs() {
+        if (!hasAllFilesAccess()) return;
+        File hub = new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix");
+        String[] sub = {"config", "reshade", "reshade/Shaders", "reshade/Presets", "reshade/Textures", "mods", "skins", "logs"};
+        for (String s : sub) new File(hub, s).mkdirs();
+    }
+
     @Override
     protected String[] getLibraries() {
         return new String[] {"SDL3", "shaderc_shared", "main"};
@@ -162,13 +213,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     public void loadLibraries() {
-        // Preload APK-bundled DT_NEEDED dependencies first so a hot-swapped libmain.so resolves them cleanly.
-        String[] optDeps = {"c++_shared", "avutil", "avcodec", "avformat", "swscale"};
-        for (String dep : optDeps) {
-            try { System.loadLibrary(dep); } catch (UnsatisfiedLinkError ignored) {}
-        }
-        System.loadLibrary("SDL3");
-        System.loadLibrary("shaderc_shared");
+        try {
+            File ext = getExternalFilesDir(null);
+            if (ext != null) new File(ext, "java-boot.log").delete();
+        } catch (Throwable ignored) {}
+        javaBootLog(this, "loadLibraries() start (allFilesAccess=" + hasAllFilesAccess() + ")");
+        if (hasAllFilesAccess()) seedHotfixDirs();
 
         File hotfixDir = new File(getFilesDir(), "hotfix");
         hotfixDir.mkdirs();
@@ -188,10 +238,11 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             rolledBack = true;
             hotfixLog = "[hotfix] previous boot with hotfix libmain.so crashed; auto-rolled back to bundled libmain.so";
             hotfixStatus = "Rolled back to bundled libmain.so after boot crash";
-            Log.w(TAG, hotfixLog);
+            javaBootLog(this, hotfixLog);
         }
 
-        if (!rolledBack && extSo.exists() && extSo.isFile() && extSo.length() > 4096 && extSo.canRead()) {
+        boolean extReadable = !rolledBack && extSo.exists() && extSo.isFile() && extSo.length() > 4096 && extSo.canRead();
+        if (extReadable) {
             String extKey = extSo.length() + ":" + extSo.lastModified();
             String curMeta = readTextFile(meta);
             if (!hotfixSo.exists() || (!extKey.equals(curMeta) && !curMeta.startsWith(extKey + "\n"))) {
@@ -205,44 +256,58 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                     installReadOnlySo(tmp, hotfixSo);
                     String hash = sha256Short(hotfixSo);
                     writeTextFile(meta, extKey + "\n" + hash + "\nDownload/BOTWRecompHotfix");
-                    Log.i(TAG, "[hotfix] staged libmain.so from Download/BOTWRecompHotfix (" + hotfixSo.length() + " bytes, sha256=" + hash + ")");
-                } catch (Exception e) {
-                    Log.e(TAG, "[hotfix] failed to stage Download/BOTWRecompHotfix/libmain.so", e);
+                    javaBootLog(this, "[hotfix] staged libmain.so (" + hotfixSo.length() + " bytes, sha256=" + hash + ")");
+                } catch (Throwable e) {
+                    javaBootLog(this, "[hotfix] failed to stage Download/BOTWRecompHotfix/libmain.so: " + e);
                 }
             }
         }
 
+        boolean haveHotfix = !rolledBack && hotfixSo.exists() && hotfixSo.isFile() && hotfixSo.length() > 4096;
         boolean loadedHotfix = false;
-        if (!rolledBack && hotfixSo.exists() && hotfixSo.isFile() && hotfixSo.length() > 4096) {
+        if (!haveHotfix) {
+            // No hotfix present (including clean installs before storage permission): delegate verbatim to stock SDL3 loader.
+            javaBootLog(this, "[hotfix] no hotfix libmain.so; delegating to super.loadLibraries()");
+            super.loadLibraries();
+            if (hotfixLog.isEmpty()) hotfixLog = "[hotfix] using bundled APK libmain.so";
+        } else {
             try {
+                org.libsdl.app.SDL.setContext(this);
+                String[] optDeps = {"c++_shared", "avutil", "avcodec", "avformat", "swscale"};
+                for (String dep : optDeps) {
+                    try { System.loadLibrary(dep); } catch (Throwable ignored) {}
+                }
+                org.libsdl.app.SDL.loadLibrary("SDL3", this);
+                org.libsdl.app.SDL.loadLibrary("shaderc_shared", this);
                 hotfixSo.setReadOnly();
                 Os.chmod(hotfixSo.getAbsolutePath(), 0444);
                 writeTextFile(marker, "1");
                 System.load(hotfixSo.getAbsolutePath());
                 String hash = sha256Short(hotfixSo);
-                String srcNote = extSo.exists() ? "Download/BOTWRecompHotfix" : "imported SAF";
+                String srcNote = extReadable ? "Download/BOTWRecompHotfix" : "imported SAF";
                 hotfixLog = "[hotfix] loaded libmain.so from " + srcNote + " (size=" + hotfixSo.length() + ", sha256=" + hash + ")";
                 hotfixStatus = "Hotfix active (" + srcNote + ", " + (hotfixSo.length() / 1024) + " KB, " + hash + ")";
-                Log.i(TAG, hotfixLog);
+                javaBootLog(this, hotfixLog);
                 loadedHotfix = true;
             } catch (Throwable t) {
                 marker.delete();
                 hotfixSo.setWritable(true, false);
                 hotfixSo.delete();
                 meta.delete();
-                hotfixLog = "[hotfix] System.load failed (" + t.getMessage() + "), falling back to bundled libmain.so";
+                hotfixLog = "[hotfix] System.load failed (" + t + "), falling back to super.loadLibraries()";
                 hotfixStatus = "Fallback to bundled libmain.so (load failed)";
-                Log.e(TAG, hotfixLog, t);
+                javaBootLog(this, hotfixLog);
+                super.loadLibraries();
             }
         }
 
-        if (!loadedHotfix) {
-            System.loadLibrary("main");
-            if (hotfixLog.isEmpty()) hotfixLog = "[hotfix] using bundled APK libmain.so";
-        }
         try {
             Os.setenv("LARECOMP_HOTFIX_LOG", hotfixLog, true);
             Os.setenv("LARECOMP_HOTFIX_STATUS", hotfixStatus, true);
+            Os.setenv("LARECOMP_HOTFIX_DIR",
+                      new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix").getAbsolutePath(), true);
+        } catch (ErrnoException ignored) {}
+    }
         } catch (ErrnoException ignored) {}
     }
 

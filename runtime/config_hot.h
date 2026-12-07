@@ -27,6 +27,9 @@ typedef struct {
     float pill_bottom_offset_u;
     float close_btn_radius_u;
     float crouch_whistle_radius_u;
+    float btn_pos[25][2];
+    float btn_radius[25];
+    bool btn_visible[25];
 } UiHudConfig;
 
 typedef struct {
@@ -47,6 +50,9 @@ typedef struct {
 
 void config_hot_init(void);
 void config_hot_reload(void);
+void config_hot_sync_hub(void);
+const char *config_hotfix_dir(void);
+void config_hot_save_ui_hud_buttons(const float pos[25][2], const float rad[25]);
 const UiHudConfig *config_ui_hud(void);
 const WidescreenConfig *config_widescreen(void);
 

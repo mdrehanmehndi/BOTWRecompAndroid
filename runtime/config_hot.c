@@ -1,12 +1,15 @@
 #include "config_hot.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "rt.h"
+#include "settings.h"
 
 static UiHudConfig g_ui_cfg;
 static WidescreenConfig g_ws_cfg;
@@ -37,7 +40,19 @@ static void set_ui_defaults(UiHudConfig *c) {
     c->pill_bottom_offset_u = 19.5f;
     c->close_btn_radius_u = 2.6f;
     c->crouch_whistle_radius_u = 3.2f;
+    for (int i = 0; i < 25; i++) {
+        c->btn_pos[i][0] = -1.0f;
+        c->btn_pos[i][1] = -1.0f;
+        c->btn_radius[i] = 0.0f;
+        c->btn_visible[i] = true;
+    }
 }
+
+static const char *k_btn_names[25] = {
+    "move", "crouch", "weapon", "shield", "whistle", "slate", "scope", "inventory",
+    "attack", "power", "block", "bow", "jump", "sprint", "a", "r",
+    "menu", "push", "pull", "mleft", "mright", "cancel", "arrows", "album", "map"
+};
 
 static void set_ws_defaults(WidescreenConfig *c) {
     c->map_bottom_bar_y_offset = 0.0f;
@@ -119,9 +134,7 @@ static void json_bool(const char *json, const char *key, bool *dst) {
     else if (!strncmp(v, "false", 5)) *dst = false;
 }
 
-static void write_ui_defaults_if_missing(const char *path, const UiHudConfig *c) {
-    FILE *chk = fopen(path, "rb");
-    if (chk) { fclose(chk); return; }
+static void write_ui_json(const char *path, const UiHudConfig *c) {
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
@@ -149,8 +162,8 @@ static void write_ui_defaults_if_missing(const char *path, const UiHudConfig *c)
             "  \"show_crouch_whistle_icons\": %s,\n"
             "  \"pill_bottom_offset_u\": %.2f,\n"
             "  \"close_btn_radius_u\": %.2f,\n"
-            "  \"crouch_whistle_radius_u\": %.2f\n"
-            "}\n",
+            "  \"crouch_whistle_radius_u\": %.2f,\n"
+            "  \"buttons\": {\n",
             c->ghost_alpha, c->idle_fade_alpha, c->idle_fade_ms, c->fade_in_ms,
             c->stroke_width, c->right_fill_alpha, c->cyan_fill_alpha,
             c->ivory_r, c->ivory_g, c->ivory_b, c->cyan_r, c->cyan_g, c->cyan_b,
@@ -161,7 +174,19 @@ static void write_ui_defaults_if_missing(const char *path, const UiHudConfig *c)
             c->show_title_back_pill ? "true" : "false",
             c->show_crouch_whistle_icons ? "true" : "false",
             c->pill_bottom_offset_u, c->close_btn_radius_u, c->crouch_whistle_radius_u);
+    for (int i = 0; i < 25; i++) {
+        fprintf(f, "    \"%s\": {\"x\": %.4f, \"y\": %.4f, \"r\": %.3f, \"visible\": %s}%s\n",
+                k_btn_names[i], c->btn_pos[i][0], c->btn_pos[i][1], c->btn_radius[i],
+                c->btn_visible[i] ? "true" : "false", i < 24 ? "," : "");
+    }
+    fprintf(f, "  }\n}\n");
     fclose(f);
+}
+
+static void write_ui_defaults_if_missing(const char *path, const UiHudConfig *c) {
+    FILE *chk = fopen(path, "rb");
+    if (chk) { fclose(chk); return; }
+    write_ui_json(path, c);
 }
 
 static void write_ws_defaults_if_missing(const char *path, const WidescreenConfig *c) {
@@ -210,8 +235,126 @@ static void parse_extra_hashes(const char *json, WidescreenConfig *c) {
     }
 }
 
+static void parse_buttons_json(const char *json, UiHudConfig *ui) {
+    const char *b = find_json_val(json, "buttons");
+    if (!b || *b != '{') return;
+    for (int i = 0; i < 25; i++) {
+        char pat[48];
+        snprintf(pat, sizeof pat, "\"%s\"", k_btn_names[i]);
+        const char *p = strstr(b, pat);
+        if (!p) continue;
+        const char *obj = strchr(p, '{');
+        const char *end = obj ? strchr(obj, '}') : NULL;
+        if (!obj || !end) continue;
+        size_t len = (size_t)(end - obj) + 1;
+        if (len >= 512) continue;
+        char sub[512];
+        memcpy(sub, obj, len);
+        sub[len] = '\0';
+        json_float(sub, "x", &ui->btn_pos[i][0], -1.0f, 1.0f);
+        json_float(sub, "y", &ui->btn_pos[i][1], -1.0f, 1.0f);
+        json_float(sub, "r", &ui->btn_radius[i], 0.0f, 3.0f);
+        json_bool(sub, "visible", &ui->btn_visible[i]);
+    }
+}
+
+const char *config_hotfix_dir(void) {
+    const char *d = getenv("LARECOMP_HOTFIX_DIR");
+    return (d && *d) ? d : "/storage/emulated/0/Download/BOTWRecompHotfix";
+}
+
+static bool copy_file_if_diff(const char *src, const char *dst) {
+    struct stat ss, ds;
+    if (stat(src, &ss) != 0 || !S_ISREG(ss.st_mode)) return false;
+    if (stat(dst, &ds) == 0 && ds.st_size == ss.st_size && ds.st_mtime >= ss.st_mtime) return false;
+    FILE *in = fopen(src, "rb");
+    if (!in) return false;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return false; }
+    char buf[32768];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, in)) > 0;) fwrite(buf, 1, n, out);
+    fclose(in);
+    fclose(out);
+    return true;
+}
+
+static void sync_dir_override(const char *src_dir, const char *dst_dir, int depth) {
+    if (depth > 8) return;
+    DIR *d = opendir(src_dir);
+    if (!d) return;
+    mkdir(dst_dir, 0755);
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!strcmp(e->d_name, "libmain.so")) continue;
+        char sp[1100], dp[1100];
+        snprintf(sp, sizeof sp, "%s/%s", src_dir, e->d_name);
+        snprintf(dp, sizeof dp, "%s/%s", dst_dir, e->d_name);
+        struct stat st;
+        if (stat(sp, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) sync_dir_override(sp, dp, depth + 1);
+        else if (S_ISREG(st.st_mode)) copy_file_if_diff(sp, dp);
+    }
+    closedir(d);
+}
+
+void config_hot_sync_hub(void) {
+    const char *hub = config_hotfix_dir();
+    if (access(hub, R_OK | W_OK) != 0) {
+        if (mkdir(hub, 0755) != 0) return;
+    }
+    char sub[1100];
+    const char *dirs[] = {"config", "reshade", "reshade/Shaders", "reshade/Presets", "reshade/Textures", "mods", "skins", "logs"};
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        snprintf(sub, sizeof sub, "%s/%s", hub, dirs[i]);
+        mkdir(sub, 0755);
+    }
+
+    UiHudConfig udef;
+    WidescreenConfig wdef;
+    set_ui_defaults(&udef);
+    set_ws_defaults(&wdef);
+
+    char h_ui[1100], h_ws[1100], h_ini[1100];
+    snprintf(h_ui, sizeof h_ui, "%s/config/ui_hud.json", hub);
+    snprintf(h_ws, sizeof h_ws, "%s/config/widescreen.json", hub);
+    snprintf(h_ini, sizeof h_ini, "%s/config/botwrecompandroid.ini", hub);
+
+    write_ui_defaults_if_missing(h_ui, &udef);
+    write_ws_defaults_if_missing(h_ws, &wdef);
+    copy_file_if_diff(h_ui, "config/ui_hud.json");
+    copy_file_if_diff(h_ws, "config/widescreen.json");
+    if (access(h_ini, R_OK) == 0) copy_file_if_diff(h_ini, "botwrecompandroid.ini");
+    else if (access("botwrecompandroid.ini", R_OK) == 0) copy_file_if_diff("botwrecompandroid.ini", h_ini);
+
+    snprintf(sub, sizeof sub, "%s/reshade", hub);
+    sync_dir_override(sub, "reshade", 0);
+    snprintf(sub, sizeof sub, "%s/mods", hub);
+    sync_dir_override(sub, "mods", 0);
+    snprintf(sub, sizeof sub, "%s/skins", hub);
+    sync_dir_override(sub, "skins", 0);
+}
+
+void config_hot_save_ui_hud_buttons(const float pos[25][2], const float rad[25]) {
+    if (!g_cfg_inited) config_hot_reload();
+    for (int i = 0; i < 25; i++) {
+        g_ui_cfg.btn_pos[i][0] = pos[i][0];
+        g_ui_cfg.btn_pos[i][1] = pos[i][1];
+        g_ui_cfg.btn_radius[i] = rad[i];
+    }
+    mkdir("config", 0755);
+    write_ui_json("config/ui_hud.json", &g_ui_cfg);
+    const char *hub = config_hotfix_dir();
+    if (access(hub, W_OK) == 0) {
+        char h_ui[1100];
+        snprintf(h_ui, sizeof h_ui, "%s/config/ui_hud.json", hub);
+        write_ui_json(h_ui, &g_ui_cfg);
+    }
+}
+
 void config_hot_reload(void) {
     mkdir("config", 0755);
+    config_hot_sync_hub();
     UiHudConfig ui;
     WidescreenConfig ws;
     set_ui_defaults(&ui);
@@ -246,6 +389,7 @@ void config_hot_reload(void) {
         json_float(ujson, "pill_bottom_offset_u", &ui.pill_bottom_offset_u, 4.0f, 35.0f);
         json_float(ujson, "close_btn_radius_u", &ui.close_btn_radius_u, 1.5f, 6.0f);
         json_float(ujson, "crouch_whistle_radius_u", &ui.crouch_whistle_radius_u, 1.8f, 6.0f);
+        parse_buttons_json(ujson, &ui);
         free(ujson);
     }
 
@@ -269,6 +413,13 @@ void config_hot_reload(void) {
     g_ui_cfg = ui;
     g_ws_cfg = ws;
     g_cfg_inited = true;
+    for (int i = 0; i < 25; i++) {
+        if (ui.btn_pos[i][0] >= 0.0f && ui.btn_pos[i][1] >= 0.0f) {
+            g_settings.touch_pos2[i][0] = ui.btn_pos[i][0];
+            g_settings.touch_pos2[i][1] = ui.btn_pos[i][1];
+        }
+        if (ui.btn_radius[i] > 0.0f) g_settings.touch_size2[i] = ui.btn_radius[i];
+    }
     LOG("[config_hot] loaded config/ui_hud.json & config/widescreen.json (bot_off=%.1f, pan_gain=%.2f)\n",
         ws.map_bottom_bar_y_offset, ui.map_pan_gain);
 }

@@ -95,6 +95,7 @@ Settings g_settings = {
 #endif
 #ifdef __ANDROID__
     .upscaler = UPSCALE_SGSR1,  // (one pass: ~1 ms on the Adreno 830 to 2560x1440, FSR 1's two ~2.7 ms; 40 fps against 38)
+    .upscale_sharpness = 0.50f,
     .native_code = false,       // (an experiment: runtime/native.c)
     .pipe_prewarm = false,      // (an experiment: vulkan/pipeline_prewarm.inc)
     .core_turns = false,        // (an experiment for #401: kernel.c core0_init)
@@ -103,6 +104,7 @@ Settings g_settings = {
                                 // 18.6 at 1080 lines with a larger scene - the final image's passes over 2.2x the pixels)
 #else
     .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
+    .upscale_sharpness = 0.50f,
 #endif
 };
 
@@ -407,8 +409,13 @@ void settings_load(void) {
             g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR
 #ifndef __APPLE__
                                 : !strcmp(val, "sgsr1") ? UPSCALE_SGSR1
+                                : !strcmp(val, "nis") ? UPSCALE_NIS
 #endif
                                 : UPSCALE_SHARP;
+        else if (!strcmp(key, "upscale_sharpness")) {
+            float s = (float)atof(val);
+            g_settings.upscale_sharpness = s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
+        }
         else if (!strcmp(key, "output")) {  // ("auto", "screen", or the final image's lines: 1080 / 900 / 720)
             int n = atoi(val);
             g_settings.out_lines = !strcmp(val, "auto") ? OUT_AUTO : n == 1080 || n == 900 || n == 720 ? n : 0;
@@ -533,7 +540,8 @@ static void settings_save_locked(void) {
     fprintf(f, "\n");
 #endif
     fprintf(f, "upscaler = %s\n", g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" :
-                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
+                                   g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : g_settings.upscaler == UPSCALE_NIS ? "nis" : "bilinear");
+    fprintf(f, "upscale_sharpness = %.2f\n", g_settings.upscale_sharpness);
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");

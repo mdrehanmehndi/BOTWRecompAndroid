@@ -2025,6 +2025,8 @@ static void prelaunch_tab(float sc) {
         opt_info("Active runtime", hst && *hst ? hst : "Bundled APK libmain.so",
                  "Drops /storage/emulated/0/Download/BOTWRecompHotfix/libmain.so into app-private storage on boot "
                  "with auto-rollback on crash. No APK reinstall needed for runtime updates.");
+        if (opt_button("Grant Hotfix Folder Access", "Opens All Files Access permission and initializes /storage/emulated/0/Download/BOTWRecompHotfix/.", "Grant"))
+            android_call("requestHotfixFolderAccess");
         if (opt_button("Import hotfix libmain.so", "SAF picker fallback to import a standalone arm64-v8a libmain.so.", "Import"))
             android_call("pickHotfixSo");
         if (opt_button("Reset to bundled libmain.so", "Removes any staged/imported hotfix and restores the APK's bundled runtime.", "Reset"))

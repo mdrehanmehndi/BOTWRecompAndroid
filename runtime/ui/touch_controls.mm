@@ -572,6 +572,7 @@ static void map_button_frame(void) {  // once a presented frame
 // the cancel only while the bow or a throw is held (or editing the layout); the others always, but the old scope's place
 static bool shown2(int k) {
     if (IC[k].r == 0) return false;
+    if (!editing && !config_ui_hud()->btn_visible[k]) return false;
     if (talk_on()) return k == I_A || k == I_SPRINT || k == I_MENU;  // (a talk: A, B, the app's menu - and the stick)
     if (k >= I_PUSH && k <= I_MRIGHT) return editing;
     if (k == I_CANCEL) return editing || bow_held;
@@ -826,8 +827,14 @@ static void edit_end(int how) {  // C_DONE / C_RESET / C_CANCEL; C_SMALLER / C_B
         return;  // (still editing: the defaults on the screen)
     }
     if (how == C_DONE) {
-        if (edit_icons) memcpy(g_settings.touch_pos2, edit_pos2, sizeof edit_pos2), memcpy(g_settings.touch_size2, edit_size2, sizeof edit_size2);
-        else memcpy(g_settings.touch_pos, edit_pos, sizeof edit_pos), memcpy(g_settings.touch_size, edit_size, sizeof edit_size);
+        if (edit_icons) {
+            memcpy(g_settings.touch_pos2, edit_pos2, sizeof edit_pos2);
+            memcpy(g_settings.touch_size2, edit_size2, sizeof edit_size2);
+            config_hot_save_ui_hud_buttons(g_settings.touch_pos2, g_settings.touch_size2);
+        } else {
+            memcpy(g_settings.touch_pos, edit_pos, sizeof edit_pos);
+            memcpy(g_settings.touch_size, edit_size, sizeof edit_size);
+        }
         settings_save();
     }
     release_all();
@@ -1173,7 +1180,13 @@ static void load_touch_skin(void) {
     if (attempted) return;
     attempted = true;
     char path[1100];
-    if (!rt_resource("sheikah-touch-atlas.png", "assets/artwork/sheikah-touch-atlas-v1.png", path, sizeof path)) return;
+    FILE *chk = fopen("skins/sheikah-touch-atlas.png", "rb");
+    if (chk) {
+        fclose(chk);
+        snprintf(path, sizeof path, "skins/sheikah-touch-atlas.png");
+    } else if (!rt_resource("sheikah-touch-atlas.png", "assets/artwork/sheikah-touch-atlas-v1.png", path, sizeof path)) {
+        return;
+    }
     SDL_Surface *source = SDL_LoadPNG(path);
     SDL_Surface *rgba = source ? SDL_ConvertSurface(source, SDL_PIXELFORMAT_RGBA32) : NULL;
     if (source) SDL_DestroySurface(source);
@@ -1192,8 +1205,15 @@ static void load_touch_skin(void) {
 enum { ACT_JUMP, ACT_SPRINT, ACT_CROUCH, ACT_WHISTLE, ACT_BAG, ACT_N };
 static ImTextureID act_tex;
 static ImTextureID texture_from_png(const char *name, const char *dev_rel) {
-    char path[1100];
-    if (!rt_resource(name, dev_rel, path, sizeof path)) return 0;
+    char path[1100], skin_path[1100];
+    snprintf(skin_path, sizeof skin_path, "skins/%s", name);
+    FILE *chk = fopen(skin_path, "rb");
+    if (chk) {
+        fclose(chk);
+        snprintf(path, sizeof path, "%s", skin_path);
+    } else if (!rt_resource(name, dev_rel, path, sizeof path)) {
+        return 0;
+    }
     SDL_Surface *source = SDL_LoadPNG(path);
     SDL_Surface *rgba = source ? SDL_ConvertSurface(source, SDL_PIXELFORMAT_RGBA32) : NULL;
     if (source) SDL_DestroySurface(source);

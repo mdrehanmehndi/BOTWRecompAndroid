@@ -10159,7 +10159,8 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
-    bool fsr = (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1) &&
+    bool fsr = (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1 ||
+                g_settings.upscaler == UPSCALE_NIS) &&
                (ow > b->width + 1 || oh > b->height + 1);  // (an upscale only)
     // The final image (scene already upscaled, and the HUD) below the window - Output resolution 1080p / Auto on a
     // 1440-line screen: the present's own bilinear sampling, whichever upscaler is chosen. FSR 1's two passes ran here
@@ -10174,7 +10175,8 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     int up = pmode == 99 ? g_settings.upscaler : pmode;
     if (pmode == UPSCALE_BILINEAR) fsr = false;
     if (!smaa && !fxaa && !fsr) return v;
-    gp_mark(cb, "present: %s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "", !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : "easu+rcas",
+    gp_mark(cb, "present: %s%s %ux%u -> %ux%u", smaa ? "smaa " : fxaa ? "fxaa " : "",
+            !fsr ? "" : up == UPSCALE_SGSR1 ? "sgsr1" : up == UPSCALE_NIS ? "nis" : "easu+rcas",
             b->width, b->height, ow, oh);
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
@@ -10200,12 +10202,20 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         v = post_view(out);
     }
     if (fsr) gp_mark(cb, "present: upscale");  // ([gpuprof]: the AA pass's own row above, the upscale's here)
+    float sharp = g_settings.upscale_sharpness < 0.0f ? 0.0f : g_settings.upscale_sharpness > 1.0f ? 1.0f : g_settings.upscale_sharpness;
     if (fsr && up == UPSCALE_SGSR1) {
         float iw = (float)b->width, ih = (float)b->height;
         TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
-        float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
+        float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, 1.0f + 2.0f * sharp, 0.0f};
         VkImageView si[3] = {v};
         post_pass(cb, "sgsr1.frag", si, 1, o, ps, false);
+        v = post_view(o);
+    } else if (fsr && up == UPSCALE_NIS) {
+        float iw = (float)b->width, ih = (float)b->height;
+        TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
+        float pn[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, 0.0f};
+        VkImageView si[3] = {v};
+        post_pass(cb, "nis.frag", si, 1, o, pn, false);
         v = post_view(o);
     } else if (fsr) {
         float iw = (float)b->width, ih = (float)b->height;
@@ -10213,7 +10223,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
         post_pass(cb, "easu.frag", ei, 1, e, pe, false);
-        float pr[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
+        float pr[8] = {exp2f(-(1.0f - sharp) * 1.6f), 0, 0, 0, (float)ow, (float)oh};
         VkImageView ri_[3] = {post_view(e)};
         post_pass(cb, "rcas.frag", ri_, 1, r, pr, false);
         v = post_view(r);
@@ -10244,7 +10254,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     int mode = g_settings.upscaler;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    bool do_upscale = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1);
+    bool do_upscale = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1 || mode == UPSCALE_NIS);
     bool do_reshade = vk_reshade_active();
     if (!do_upscale && !do_reshade) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
@@ -10312,16 +10322,21 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
             }
         }
         TexBackend *o = post_image(6, ow, oh, b->format);
-        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
+        float sharp = g_settings.upscale_sharpness < 0.0f ? 0.0f : g_settings.upscale_sharpness > 1.0f ? 1.0f : g_settings.upscale_sharpness;
+        const char *mname = mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_NIS ? "nis" : "easu";
+        gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mname);
         if (mode == UPSCALE_SGSR1) {
-            float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh};
+            float ps[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, 1.0f + 2.0f * sharp, 0.0f};
             post_pass(cb, "sgsr1.frag", in, 1, o, ps, false);
+        } else if (mode == UPSCALE_NIS) {
+            float pn[8] = {1.0f / iw, 1.0f / ih, iw, ih, (float)ow, (float)oh, sharp, 0.0f};
+            post_pass(cb, "nis.frag", in, 1, o, pn, false);
         } else {
             TexBackend *e = post_image(5, ow, oh, b->format);
             float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
             post_pass(cb, "easu.frag", in, 1, e, pe, false);
             gp_mark(cb, "scene upscale: rcas");
-            float pr_[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
+            float pr_[8] = {exp2f(-(1.0f - sharp) * 1.6f), 0, 0, 0, (float)ow, (float)oh};
             VkImageView ri[3] = {post_view(e)};
             post_pass(cb, "rcas.frag", ri, 1, o, pr_, false);
         }

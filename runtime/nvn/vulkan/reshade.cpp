@@ -1853,6 +1853,8 @@ void vk_reshade_save_preset(void) {
 }
 
 void vk_reshade_reload(void) {
+    extern void config_hot_sync_hub(void);
+    config_hot_sync_hub();
     std::lock_guard<std::mutex> lk(g_mtx);
     build_technique_index();
     scan_presets();

@@ -780,11 +780,12 @@ static void tab_display(void) {
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
                          "upscaler, sharper. Bilinear: plain and soft.";
 #else
-        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1"};
-        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1};
+        static const char *ups[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1", "NVIDIA NIS"};
+        static const int up_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1, UPSCALE_NIS};
         const char *ud = "How the 3D image is scaled up to the screen when it renders at a lower resolution. AMD FSR 1: "
-                         "edge-aware upscaling and sharpening, the sharpest, two passes. Snapdragon GSR 1: one light pass, "
-                         "softer and more natural, the faster (made for phones, works on any GPU). Bilinear: plain and soft.";
+                         "2-pass EASU + RCAS sharpening. Snapdragon GSR 1: 1-pass Adreno 12-tap Lanczos + sharpen. "
+                         "NVIDIA NIS: 6-tap directional Lanczos + adaptive sharpening tuned for crisp cel-shaded edges. "
+                         "Bilinear: plain and soft.";
 #endif
         enum { NUP = sizeof up_mode / sizeof up_mode[0] };
         int ui = 1;
@@ -801,6 +802,11 @@ static void tab_display(void) {
         enum { UP_DEFAULT = 1 };
 #endif
         if (opt_choice("Upscaler", &ui, ups, NUP, UP_DEFAULT, ud)) g_settings.upscaler = up_mode[ui];
+        if (g_settings.upscaler != UPSCALE_BILINEAR) {
+            if (opt_slider("Upscaler Sharpness", &g_settings.upscale_sharpness, 0.0f, 1.0f, 0.05f, 0.50f, "%.2f",
+                           "Live sharpness control (0.00 = soft, 1.00 = maximum edge sharpening) for FSR 1, NIS, and SGSR 1."))
+                settings_save();
+        }
     }
     {   // the final image's lines (nvn/output_scale.c): the screen's, or fewer, scaled up to it when presented
         static const char *outs[] = {"Auto", "Screen", "1080p", "900p", "720p"};

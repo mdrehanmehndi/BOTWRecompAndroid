@@ -66,6 +66,9 @@ static void log_file_line(const char *line) {
         g_early[g_early_n++] = '\n';
     }
     pthread_mutex_unlock(&g_logf_lock);
+    static bool s_atexit;
+    if (!s_atexit) { s_atexit = true; atexit(android_mirror_logs_to_hotfix); }
+    android_mirror_logs_to_hotfix();
 }
 
 // The phone's own vibration motor (BOTWRecompAndroidActivity.vibrateDevice): amplitude 1-255 for ms, 0 stops it.
@@ -168,6 +171,31 @@ static void log_file_begin(FILE *f, const char *root_file) {
     fflush(f);
 }
 
+static void mirror_one_log(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb");
+    if (!in) return;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return; }
+    char buf[16384];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, in)) > 0;) fwrite(buf, 1, n, out);
+    fclose(in);
+    fclose(out);
+}
+
+static void android_mirror_logs_to_hotfix(void) {
+    const char *hub = getenv("LARECOMP_HOTFIX_DIR");
+    if (!hub || !*hub) hub = "/storage/emulated/0/Download/BOTWRecompHotfix";
+    char logs_dir[1100], dst_cur[1100], dst_prev[1100], src_cur[1100], src_prev[1100];
+    snprintf(logs_dir, sizeof logs_dir, "%s/logs", hub);
+    if (access(logs_dir, W_OK) != 0) return;
+    snprintf(src_cur, sizeof src_cur, "%s/botwrecomp.log", rt_data_root());
+    snprintf(src_prev, sizeof src_prev, "%s/botwrecomp-previous.log", rt_data_root());
+    snprintf(dst_cur, sizeof dst_cur, "%s/botwrecomp-log.txt", logs_dir);
+    snprintf(dst_prev, sizeof dst_prev, "%s/botwrecomp-log-previous.txt", logs_dir);
+    mirror_one_log(src_cur, dst_cur);
+    mirror_one_log(src_prev, dst_prev);
+}
+
 void android_log_file(bool on) {
     char root[1100], root_prev[1100];
     snprintf(root, sizeof root, "%s/botwrecomp.log", rt_data_root());
@@ -195,6 +223,9 @@ void android_log_file(bool on) {
         }
     }
     pthread_mutex_unlock(&g_logf_lock);
+    static bool s_atexit;
+    if (!s_atexit) { s_atexit = true; atexit(android_mirror_logs_to_hotfix); }
+    android_mirror_logs_to_hotfix();
 }
 
 static void log_line(const char *line) {
@@ -284,10 +315,10 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
             jobject act = (jobject)SDL_GetAndroidActivity();
             if (env && act) {
                 jclass c = (*env)->GetObjectClass(env, act);
-                jmethodID m = (*env)->GetStaticMethodID(env, c, "markHotfixBootOk", "()V");
+                jmethodID m = c ? (*env)->GetStaticMethodID(env, c, "markHotfixBootOk", "()V") : NULL;
                 if (m) (*env)->CallStaticVoidMethod(env, c, m);
                 if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-                (*env)->DeleteLocalRef(env, c);
+                if (c) (*env)->DeleteLocalRef(env, c);
                 (*env)->DeleteLocalRef(env, act);
             }
         }
@@ -775,6 +806,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
             c->pc = pc;
         }
     }
+    android_mirror_logs_to_hotfix();
     rt_fault_report(what, fa, pc, lr);
 }
 
