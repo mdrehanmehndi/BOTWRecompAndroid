@@ -18,6 +18,7 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#include "reshade.h"
 #include "dyn_vi.h"
 #include "warm_cache_fastpath.h"
 #include "timing_trace.h"
@@ -1015,6 +1016,7 @@ static void create_device(void) {
     if (getenv("LARECOMP_VK_NO_PIPELINE_CACHE")) {
         g_vk.pcache = VK_NULL_HANDLE;
         LOG("[vk-cache] disabled: no in-memory or disk pipeline cache\n");
+        vk_reshade_init();
         return;
     }
     // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save)
@@ -1052,6 +1054,7 @@ static void create_device(void) {
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
     free(data);
+    vk_reshade_init();
 }
 
 void vk_pipeline_cache_save(void) {

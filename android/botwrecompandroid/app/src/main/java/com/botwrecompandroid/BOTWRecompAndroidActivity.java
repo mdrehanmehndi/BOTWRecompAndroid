@@ -88,8 +88,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeSaveDone(int result, String detail);
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
-            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e;
+            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_GFX_MOD = 0x4c4f;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
+    private static native String nativeReshadeDir();
+    private static native void nativeGfxModImported(int result, String detail);
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
     private static BOTWRecompAndroidActivity self;
@@ -471,6 +473,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             else new Thread(() -> importLsfgDll(f), "lsfg-dll").start();
             return;
         }
+        if (req == REQ_GFX_MOD) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f == null) nativeGfxModImported(1, "");
+            else new Thread(() -> importGraphicsMod(f), "gfx-mod-import").start();
+            return;
+        }
         if (req == REQ_LOG) {
             Uri tree = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (tree != null) {
@@ -669,6 +677,142 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             tmp.delete();
             Log.w(TAG, "Lossless.dll import", e);
             nativeLsfgImported(2, e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+    }
+
+    // ---- Graphics Mods (ReShade .zip / .fx / .ini): extracts Shaders, Textures, and Presets into reshade/
+    public static void pickGraphicsMod() {
+        self.runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                self.startActivityForResult(i, REQ_GFX_MOD);
+            } catch (Exception e) {
+                Log.e(TAG, "Graphics mod picker", e);
+                nativeGfxModImported(2, e.toString());
+            }
+        });
+    }
+
+    private String displayNameOf(Uri u) {
+        try (android.database.Cursor c = getContentResolver().query(u,
+                new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.isEmpty()) return n;
+            }
+        } catch (Exception ignored) {}
+        String p = u.getLastPathSegment();
+        if (p != null) {
+            int s = p.lastIndexOf('/');
+            return s >= 0 ? p.substring(s + 1) : p;
+        }
+        return "mod.zip";
+    }
+
+    private static String stripReshadePrefix(String rel, String folderMarker) {
+        String low = rel.toLowerCase(java.util.Locale.ROOT);
+        String m1 = "/" + folderMarker + "/";
+        int idx = low.indexOf(m1);
+        if (idx >= 0) return rel.substring(idx + m1.length());
+        String m2 = folderMarker + "/";
+        if (low.startsWith(m2)) return rel.substring(m2.length());
+        return rel;
+    }
+
+    private static boolean writeSafeFile(File root, String rel, InputStream in) throws IOException {
+        File dst = new File(root, rel);
+        String rootCan = root.getCanonicalPath() + File.separator;
+        String dstCan = dst.getCanonicalPath();
+        if (!dstCan.startsWith(rootCan)) return false;
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        return true;
+    }
+
+    private void importGraphicsMod(Uri u) {
+        String rootStr = nativeReshadeDir();
+        File root = (rootStr != null && !rootStr.isEmpty())
+                ? new File(rootStr) : new File(getExternalFilesDir(null), "reshade");
+        File shadersDir = new File(root, "Shaders");
+        File texturesDir = new File(root, "Textures");
+        File presetsDir = new File(root, "Presets");
+        shadersDir.mkdirs();
+        texturesDir.mkdirs();
+        presetsDir.mkdirs();
+
+        String fname = displayNameOf(u);
+        String lowName = fname.toLowerCase(java.util.Locale.ROOT);
+        int nFx = 0, nTex = 0, nIni = 0;
+        String firstPreset = "";
+
+        try {
+            if (lowName.endsWith(".zip")) {
+                try (InputStream raw = getContentResolver().openInputStream(u);
+                     ZipInputStream z = new ZipInputStream(new java.io.BufferedInputStream(raw))) {
+                    java.util.zip.ZipEntry ze;
+                    while ((ze = z.getNextEntry()) != null) {
+                        if (ze.isDirectory()) continue;
+                        String name = ze.getName().replace('\\', '/');
+                        while (name.startsWith("/")) name = name.substring(1);
+                        String low = name.toLowerCase(java.util.Locale.ROOT);
+                        if (low.endsWith(".dll") || low.endsWith(".bat") || low.endsWith(".exe") ||
+                            low.endsWith(".asi") || low.endsWith(".pdb") || low.endsWith(".json") ||
+                            low.endsWith(".log") || low.endsWith(".url") || low.endsWith(".md")) {
+                            continue;
+                        }
+                        if (low.endsWith(".fx") || low.endsWith(".fxh")) {
+                            String rel = stripReshadePrefix(name, "shaders");
+                            if (writeSafeFile(shadersDir, rel, z)) nFx++;
+                        } else if (low.endsWith(".png") || low.endsWith(".dds") ||
+                                   low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".tga")) {
+                            String rel = stripReshadePrefix(name, "textures");
+                            if (writeSafeFile(texturesDir, rel, z)) nTex++;
+                        } else if (low.endsWith(".ini")) {
+                            String base = new File(name).getName();
+                            if (base.equalsIgnoreCase("ReShade.ini")) continue;
+                            if (writeSafeFile(presetsDir, base, z)) {
+                                nIni++;
+                                if (firstPreset.isEmpty() || base.equalsIgnoreCase("DefaultPreset.ini")) firstPreset = base;
+                            }
+                        }
+                    }
+                }
+            } else if (lowName.endsWith(".fx") || lowName.endsWith(".fxh")) {
+                try (InputStream in = getContentResolver().openInputStream(u)) {
+                    if (in != null && writeSafeFile(shadersDir, fname, in)) nFx++;
+                }
+            } else if (lowName.endsWith(".ini")) {
+                try (InputStream in = getContentResolver().openInputStream(u)) {
+                    if (in != null && writeSafeFile(presetsDir, fname, in)) {
+                        nIni++;
+                        firstPreset = fname;
+                    }
+                }
+            } else if (lowName.endsWith(".png") || lowName.endsWith(".dds") ||
+                       lowName.endsWith(".jpg") || lowName.endsWith(".jpeg")) {
+                try (InputStream in = getContentResolver().openInputStream(u)) {
+                    if (in != null && writeSafeFile(texturesDir, fname, in)) nTex++;
+                }
+            } else {
+                throw new IOException("Unsupported file type: " + fname + " (pick .zip, .fx, .fxh, .ini, .png, or .dds)");
+            }
+
+            if (nFx == 0 && nTex == 0 && nIni == 0) {
+                throw new IOException("No ReShade shaders, textures, or presets found in " + fname);
+            }
+            String summary = firstPreset + "|" + nFx + " shaders, " + nTex + " textures, " + nIni + " presets";
+            Log.i(TAG, "Graphics mod imported: " + summary);
+            nativeGfxModImported(0, summary);
+        } catch (Exception e) {
+            Log.w(TAG, "Graphics mod import", e);
+            nativeGfxModImported(2, e.getMessage() != null ? e.getMessage() : e.toString());
         }
     }
 

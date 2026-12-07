@@ -633,6 +633,49 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     pthread_mutex_unlock(&g_lock);
 }
 
+// Video > Graphics Mods > Import Graphics Mod (.zip / .fx / .ini)
+extern "C" void vk_reshade_reload(void);
+extern "C" void vk_reshade_select_preset_by_name(const char *filename);
+static std::string g_gfx_mod_msg;
+void launcher_pick_graphics_mod(void) { android_call("pickGraphicsMod"); }
+std::string launcher_gfx_mod_import_msg(void) {
+    pthread_mutex_lock(&g_lock);
+    std::string m = g_gfx_mod_msg;
+    pthread_mutex_unlock(&g_lock);
+    return m;
+}
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeReshadeDir(JNIEnv *env, jclass) {
+    char cwd[1024] = {};
+    if (getcwd(cwd, sizeof cwd - 16)) {
+        strcat(cwd, "/reshade");
+        return env->NewStringUTF(cwd);
+    }
+    return env->NewStringUTF("");
+}
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeGfxModImported(JNIEnv *env, jclass,
+                                                                                                           jint result, jstring detail) {
+    const char *t = env->GetStringUTFChars(detail, NULL);
+    std::string d = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(detail, t);
+    char msg[700] = {};
+    if (result == 0) {
+        size_t bar = d.find('|');
+        std::string preset = (bar != std::string::npos) ? d.substr(0, bar) : "";
+        std::string counts = (bar != std::string::npos) ? d.substr(bar + 1) : d;
+        vk_reshade_reload();
+        if (!preset.empty()) vk_reshade_select_preset_by_name(preset.c_str());
+        snprintf(msg, sizeof msg, tr("Imported: %s"), counts.c_str());
+    } else if (result == 1) {
+        msg[0] = 0;
+    } else {
+        snprintf(msg, sizeof msg, tr("Import failed: %s"), d.c_str());
+    }
+    fprintf(stderr, "[reshade] import: %s\n", result == 0 ? d.c_str() : result == 1 ? "cancelled" : msg);
+    pthread_mutex_lock(&g_lock);
+    g_gfx_mod_msg = msg;
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void android_call_int(const char *method, int v) {  // (one int argument)
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();

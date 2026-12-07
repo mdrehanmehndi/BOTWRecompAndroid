@@ -27,6 +27,7 @@
 #include "shaders.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#include "reshade.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
 #endif
@@ -2611,7 +2612,52 @@ static int rt_kind(uint32_t f);
 // The frame the 3D scene's G-buffer was last drawn in (a pass of 3+ scene-sized targets with depth): widescreen.c
 // keeps the title screen and loading screens - no scene - at 16:9
 static volatile uint64_t g_scene_frame;
+static NvnTexture *g_scene_depth_tex;
+static TexBackend g_scene_depth_snap;
+static bool g_scene_depth_snap_valid;
 uint64_t vk_scene_frame(void) { return g_scene_frame; }
+
+static void snapshot_scene_depth_if_needed(void) {
+    if (!g_scene_depth_tex || g_scene_depth_snap_valid || !vk_reshade_needs_depth()) return;
+    if (g_scene_frame != renderer_present_count()) return;
+    TexBackend *src = vk_tex(g_scene_depth_tex, false);
+    if (!src || !src->image || !(src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    if (g_scene_depth_snap.image &&
+        (g_scene_depth_snap.width != src->width || g_scene_depth_snap.height != src->height ||
+         g_scene_depth_snap.format != src->format)) {
+        vk_views_forget(&g_scene_depth_snap);
+        vk_defer_image(g_scene_depth_snap.image, g_scene_depth_snap.mem);
+        g_scene_depth_snap = (TexBackend){0};
+    }
+    if (!g_scene_depth_snap.image) {
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                .format = src->format, .extent = {src->width, src->height, 1}, .mipLevels = 1,
+                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(g_vk.vma, &ci, &ai, &g_scene_depth_snap.image, &g_scene_depth_snap.mem, NULL) != VK_SUCCESS)
+            return;
+        g_scene_depth_snap.format = src->format;
+        g_scene_depth_snap.width = src->width;
+        g_scene_depth_snap.height = src->height;
+        g_scene_depth_snap.depth = 1;
+        g_scene_depth_snap.layers = 1;
+        g_scene_depth_snap.levels = 1;
+        g_scene_depth_snap.samples = 1;
+        g_scene_depth_snap.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+        g_scene_depth_snap.base_type = VK_IMAGE_VIEW_TYPE_2D;
+        vk_image_init_layout(cb, g_scene_depth_snap.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    vk_full_barrier(cb);
+    VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+                      .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+                      .extent = {src->width, src->height, 1}};
+    vkCmdCopyImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, g_scene_depth_snap.image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    vk_full_barrier(cb);
+    g_scene_depth_snap_valid = true;
+}
 
 static VkRect2D scissor_rect(void);
 static NvnTexture *inplace_tex[4];  // (targets this draw samples in place while writing them: resolve_feedback)
@@ -2635,6 +2681,8 @@ static void begin_pass(void) {
     vk_end_pass();
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
+        g_scene_depth_tex = st.rt.depth;
+        g_scene_depth_snap_valid = false;
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") != NULL;
@@ -10104,7 +10152,9 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     int mode = g_settings.upscaler;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+    bool do_upscale = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1);
+    bool do_reshade = vk_reshade_active();
+    if (!do_upscale && !do_reshade) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -10120,7 +10170,8 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         if (!t || t->target != 1 || vk_texture_scale_group(t) != RS_SCENE || t->width * 2 < vp[2] || t->height * 2 < vp[3]) continue;
         TexBackend *b = vk_tex(t, false);
         if (!b->image || b->layers != 1 || b->samples != 1 || b->depth != 1 || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) continue;
-        if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
+        bool need_upscale = do_upscale && (ow > b->width + 1 || oh > b->height + 1);
+        if (!need_upscale && !do_reshade) return;  // (at its size in the final image already)
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
@@ -10128,7 +10179,27 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         VkCommandBuffer cb = vk_cmd();
         float iw = (float)b->width, ih = (float)b->height;
         static const VkComponentMapping id = {0};
-        VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
+        VkImageView src_view = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+        TexBackend *rs_out = NULL;
+        if (do_reshade) {
+            TexBackend *depth_b = g_scene_depth_snap_valid ? &g_scene_depth_snap
+                                : (g_scene_depth_tex ? vk_tex(g_scene_depth_tex, false) : NULL);
+            if (depth_b && (!depth_b->image || !(depth_b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))) depth_b = NULL;
+            VkImageView rsv = vk_reshade_run(cb, b, depth_b, b->width, b->height, &rs_out);
+            g_scene_depth_snap_valid = false;
+            if (rsv && rs_out) src_view = rsv;
+        }
+        if (!need_upscale) {
+            if (!rs_out) return;
+            vk_full_barrier(cb);
+            scene_up.t = t;
+            scene_up.img = rs_out;
+            scene_up.view = src_view;
+            scene_up.sx = 1.0f;
+            scene_up.sy = 1.0f;
+            return;
+        }
+        VkImageView in[3] = {src_view};
         TexBackend *o = post_image(6, ow, oh, b->format);
         gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
         if (mode == UPSCALE_SGSR1) {
@@ -10494,6 +10565,7 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_CLEAR_DEPTH_STENCIL:
+            if (st.rt.depth && st.rt.depth == g_scene_depth_tex && r->x[0] != 0) snapshot_scene_depth_if_needed();
             snap_reason = "clear-depth"; snapshots_invalidate(NULL);
             if (ct_on() && st.rt.depth)
                 LOG("[ct] clear-depth %p d%d s%d sc %d %d %d %d\n", (void *)st.rt.depth, r->x[0] != 0, r->x[2] != 0, st.scissor[0][0],

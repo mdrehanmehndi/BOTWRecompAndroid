@@ -134,6 +134,13 @@ typedef struct {
     char coop_room[24];
     char coop_addr[128];
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
+    // Graphics Mods (ReShade & BOTW Clarity, vulkan/reshade.cpp)
+    bool gfx_mods_enabled;
+    char gfx_mods_preset[128];
+    bool gfx_depth_reversed;
+    bool gfx_depth_upside_down;
+    float gfx_depth_far;
+    bool gfx_depth_debug;
 } Settings;
 
 extern Settings g_settings;

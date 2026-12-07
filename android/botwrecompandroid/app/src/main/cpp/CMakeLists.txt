@@ -38,6 +38,15 @@ else()
     list(REMOVE_ITEM RT_SRC ${R}/runtime/hle/movie.c)
 endif()
 file(GLOB VK_SRC CONFIGURE_DEPENDS ${R}/runtime/nvn/vulkan/*.c ${R}/runtime/nvn/vulkan/*.cpp)
+set(RESHADEFX_DIR ${R}/third_party/reshadefx)
+set(RESHADEFX_SRC
+    ${RESHADEFX_DIR}/effect_codegen_spirv.cpp
+    ${RESHADEFX_DIR}/effect_expression.cpp
+    ${RESHADEFX_DIR}/effect_lexer.cpp
+    ${RESHADEFX_DIR}/effect_parser_exp.cpp
+    ${RESHADEFX_DIR}/effect_parser_stmt.cpp
+    ${RESHADEFX_DIR}/effect_preprocessor.cpp
+    ${RESHADEFX_DIR}/effect_symbol_table.cpp)
 # Frame generation (Lossless Scaling's LSFG, runtime/nvn/vulkan/lsfg, GPL-3.0-or-later: an APK built with it is
 # GPL-3.0-or-later as a whole - NOTICE.md). -DBOTW_LSFG=OFF (Gradle -PbotwLsfg=false): left out, a stub in its place.
 option(BOTW_LSFG "Lossless Scaling frame generation (GPL-3.0-or-later)" ON)
@@ -54,7 +63,7 @@ set(IMGUI_SRC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.c
 
 add_library(coop_opus STATIC IMPORTED)
 set_target_properties(coop_opus PROPERTIES IMPORTED_LOCATION "${DEPS}/lib/libopus.a")
-add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${UI_SRC} ${IMGUI_SRC}
+add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${RESHADEFX_SRC} ${UI_SRC} ${IMGUI_SRC}
             ${DEPS}/volk/volk.c ${R}/android/common/guest_window.c ${R}/runtime/native_gate.S)
 # the UI sources are plain C++ apart from __APPLE__ blocks (compiled as C++ on Android)
 set_source_files_properties(${UI_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
@@ -67,7 +76,8 @@ add_dependencies(main benchmark_commit)
 target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
 target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${DEPS}/include
-                           ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common)
+                           ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common
+                           ${RESHADEFX_DIR} ${RESHADEFX_DIR}/spirv)
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
     VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)

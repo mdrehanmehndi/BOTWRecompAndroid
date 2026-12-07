@@ -1,0 +1,66 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components (API 36, NDK 30.0.16248370, CMake 3.30.4)
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370" "cmake;3.30.4"
+
+      - name: Cache android/deps/out
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: android/deps/out
+          key: android-deps-${{ hashFiles('android/deps/build_deps.sh') }}
+
+      - name: Build Android dependencies
+        run: |
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/30.0.16248370"
+          bash android/deps/build_deps.sh
+
+      - name: Build Android APK (arm64-v8a)
+        working-directory: android/botwrecompandroid
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecompAndroid-arm64-v8a
+          path: android/botwrecompandroid/app/build/outputs/apk/release/*.apk
+
+      - name: Create GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: reshade-clarity-${{ github.run_number }}
+          name: BOTWRecompAndroid ReShade & Clarity (Build #${{ github.run_number }})
+          body: |
+            Automated Android arm64-v8a build with unified Graphics Mods (ReShade & BOTW Clarity) support.
+          files: android/botwrecompandroid/app/build/outputs/apk/release/*.apk

@@ -29,6 +29,7 @@ extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.c
 extern "C" bool vk_rendering_active(void);    // runtime/nvn/vulkan/rpcompat.c
 extern "C" bool vk_low_ram(void);                // runtime/nvn/vulkan/exec.c: RAM saving as the app started
 extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on this device)
+#include "../nvn/vulkan/reshade.h"
 #endif
 
 extern "C" {
@@ -875,6 +876,85 @@ static void tab_display(void) {
         if (ui::confirm("##ram_restart", "Restart the app?", "BOTWRecompAndroid closes and opens again with the new setting. "
                         "Progress since the game's last save is lost.", "Restart", true) == 1)
             launcher_restart_app();
+    }
+#endif
+#ifndef __APPLE__
+    opt_section("Graphics Mods (ReShade & Clarity)");
+#ifdef __ANDROID__
+    {
+        void launcher_pick_graphics_mod(void);
+        std::string launcher_gfx_mod_import_msg(void);
+        std::string imp_msg = launcher_gfx_mod_import_msg();
+        if (opt_button("Import Graphics Mod (.zip / .fx / .ini)",
+                       imp_msg.empty()
+                           ? "Imports a PC ReShade pack (.zip), standalone .fx/.fxh shader, .png/.dds LUT, or .ini preset "
+                             "into reshade/ (ignores .dll/.bat/.exe)."
+                           : imp_msg.c_str(),
+                       "Import"))
+            launcher_pick_graphics_mod();
+    }
+#endif
+    opt_toggle("Enable Graphics Mods", &g_settings.gfx_mods_enabled, false,
+               "Applies ReShade (.fx) or built-in BOTW Clarity color grading to the 3D scene before upscaling "
+               "and before the HUD / touch controls.");
+    if (g_settings.gfx_mods_enabled) {
+        const char *rs_err = vk_reshade_last_error();
+        if (rs_err && *rs_err) opt_info("Last shader error", "", rs_err);
+        int np = vk_reshade_preset_count();
+        if (np > 0) {
+            std::vector<const char *> pnames(np);
+            for (int i = 0; i < np; i++) pnames[i] = vk_reshade_preset_name(i);
+            int cur_p = vk_reshade_active_preset();
+            if (cur_p < 0 || cur_p >= np) cur_p = 0;
+            if (opt_choice("Active preset", &cur_p, pnames.data(), np, 0,
+                           "Preset .ini in reshade/Presets/ (includes built-in Cemu BOTW Clarity presets)."))
+                vk_reshade_select_preset(cur_p);
+        }
+        opt_toggle("Show Depth Buffer", &g_settings.gfx_depth_debug, false,
+                   "Visualizes the linearized 3D scene depth buffer (DepthTex) to verify depth alignment.");
+        if (opt_toggle("Depth Reversed", &g_settings.gfx_depth_reversed, true,
+                       "Sets RESHADE_DEPTH_INPUT_IS_REVERSED (1 for reversed-Z). Reloads active shaders."))
+            vk_reshade_reload();
+        if (opt_toggle("Depth Upside-Down", &g_settings.gfx_depth_upside_down, false,
+                       "Sets RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN. Reloads active shaders."))
+            vk_reshade_reload();
+        if (opt_slider("Depth Far Plane", &g_settings.gfx_depth_far, 100.0f, 5000.0f, 50.0f, 1000.0f, "%.0f",
+                       "Sets RESHADE_DEPTH_LINEARIZATION_FAR_PLANE. Reloads active shaders."))
+            vk_reshade_reload();
+        int ntech = vk_reshade_technique_count();
+        for (int i = 0; i < ntech; i++) {
+            bool en = vk_reshade_technique_enabled(i);
+            char label[160];
+            snprintf(label, sizeof label, "%s (%s)", vk_reshade_technique_name(i), vk_reshade_technique_effect(i));
+            if (opt_toggle(label, &en, true, "Toggle this technique on or off in the active preset."))
+                vk_reshade_technique_set_enabled(i, en);
+        }
+        int nu = vk_reshade_uniform_count();
+        for (int i = 0; i < nu; i++) {
+            ReShadeUniformInfo u;
+            if (!vk_reshade_get_uniform(i, &u)) continue;
+            if (u.is_bool) {
+                bool bv = u.ival[0] != 0;
+                if (opt_toggle(u.label, &bv, bv, u.tooltip[0] ? u.tooltip : "Shader parameter.")) {
+                    int iv = bv ? 1 : 0;
+                    vk_reshade_set_uniform_int(i, &iv, 1);
+                }
+            } else if (u.ui_type == RS_UI_COLOR && u.components >= 3) {
+                float col[4] = {u.fval[0], u.fval[1], u.fval[2], u.fval[3]};
+                ImGui::PushID(i);
+                bool chg = (u.components == 4) ? ImGui::ColorEdit4(u.label, col) : ImGui::ColorEdit3(u.label, col);
+                ImGui::PopID();
+                if (chg) vk_reshade_set_uniform_float(i, col, u.components);
+            } else if (!u.is_int && u.components == 1) {
+                float v = u.fval[0];
+                float mn = u.fmin, mx = u.fmax > u.fmin ? u.fmax : u.fmin + 1.0f;
+                if (opt_slider(u.label, &v, mn, mx, u.fstep, v, "%.2f",
+                               u.tooltip[0] ? u.tooltip : "Shader parameter."))
+                    vk_reshade_set_uniform_float(i, &v, 1);
+            }
+        }
+        if (opt_button("Save preset", "Writes the current technique toggles and slider values back to the active .ini.", "Save"))
+            vk_reshade_save_preset();
     }
 #endif
     opt_end();
