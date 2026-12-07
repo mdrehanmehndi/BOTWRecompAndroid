@@ -308,8 +308,6 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                       new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix").getAbsolutePath(), true);
         } catch (ErrnoException ignored) {}
     }
-        } catch (ErrnoException ignored) {}
-    }
 
     @Override
     protected void onCreate(Bundle state) {
