@@ -575,7 +575,7 @@ void vk_pace_frame(void) {
     {   // LARECOMP_ADPF_GPU=1 (a test): the GPU's time too (API 35+), so its governor would raise its clock for 60 fps
         // as well. Accepted on the Snapdragon 8 Elite (2026-10-16) but nothing measurable changed: off by default.
         static int no_gpu = -1;
-        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") == NULL;
+        if (no_gpu < 0) no_gpu = getenv("LARECOMP_ADPF_GPU") && atoi(getenv("LARECOMP_ADPF_GPU")) == 0;
         static uint64_t last_busy;
         uint64_t total = gpu_busy_total, gpu = total - last_busy;
         last_busy = total;
@@ -595,7 +595,7 @@ void vk_pace_frame(void) {
         // ms: 17-20 fps at any quality where 0.2.6 held 30 (Mali-G925, #89; 0.2.9 brought the 33 ms budget)
         bool fixed30 = fps_mode_now() == 1 && AB("adpf30") != 1;
         uint64_t budget = fps_mode_now() == 3 ? 37500000ull  // (Frame rate 20: 20 fps's, three quarters)
-                          : (follow && pace_slow) || fixed30 ? 25000000ull : 16666667ull;
+                          : (follow && pace_slow) || fixed30 ? 25000000ull : 16000000ull;
         static double budget30 = -1;  // (LARECOMP_ADPF30_MS=<ms>, a test: the 30 fps budget instead of 25 ms)
         if (budget30 < 0) budget30 = getenv("LARECOMP_ADPF30_MS") ? atof(getenv("LARECOMP_ADPF30_MS")) : 0;
         if (budget30 > 0 && budget == 25000000ull) budget = (uint64_t)(budget30 * 1e6);
@@ -3072,6 +3072,11 @@ static VkRect2D scissor_rect(void) {
             int b0 = (int)floorf(w * (1 - 1 / g) * 0.5f), b1 = w - b0;
             if (x < b0) { sw -= b0 - x; x = b0; }
             if (x + sw > b1) sw = b1 - x;
+        } else if (t0 && g_off_layout && g < 0.999f && widescreen_ui_centred() && widescreen_in_menu() &&
+                   !widescreen_map_open(g) && vk_texture_scale_group(t0) == RS_OUT) {
+            // Free-aspect 7:5 menu page slides / backdrops: expand full-height scissors to full viewport height
+            int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
+            if (y <= b0 + 4 && y + sh >= b1 - 4) { y = 0; sh = h; }
         }
     }
     if (x >= w || y >= h) { x = y = 0; sw = sh = 0; }
@@ -5322,7 +5327,7 @@ static bool tall_full_cover(const float *f) {
     float y0 = f[23] + f[21] * (f[135] - f[133]), y1 = f[23] + f[21] * f[135];
     if (y0 > y1) { float t = y0; y0 = y1; y1 = t; }
     if (!isfinite(x0) || !isfinite(x1) || !isfinite(y0) || !isfinite(y1)) return false;
-    return (x1 - x0) >= 1279.5f && x0 < 639.5f && x1 > -639.5f && y0 <= -359.5f && y1 >= 359.5f;
+    return (x1 - x0) >= 1220.0f && (y1 - y0) >= 660.0f && x0 <= -600.0f && x1 >= 600.0f && y0 <= -325.0f && y1 >= 325.0f;
 }
 
 static void tall_fit_proj(float *m, float g, bool vert_plus, bool fixed) {
@@ -5575,20 +5580,25 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     widescreen_map_seen();  // (the map's terrain)
                 bool cropped = widescreen_cropped();
                 if (!cropped && widescreen_in_menu() && pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && full_width_pane(f)) {
-                    // Stretch map terrain vertically to fill the narrow display (matching map_open markers/headers).
+                    // Vert+ map terrain on 7:5: uniform 1/g zoom keeps landmarks perfectly circular while filling 7:5 vertically.
                     panefix_log("tall-map-terrain", f);
                     if (adapted) {
                         VkSpan c = vk_transient_copy(f, size, 256);
                         float *m = (float *)c.ptr;
-                        if (vert_plus) { for (int i = 4; i < 8; i++) m[i] /= g; }
-                        else { for (int i = 0; i < 4; i++) m[i] *= g; }
+                        if (vert_plus) {
+                            for (int i = 0; i < 4; i++) m[i] /= g;
+                            for (int i = 4; i < 8; i++) m[i] /= g;
+                        } else {
+                            for (int i = 0; i < 4; i++) m[i] *= g;
+                        }
                         return ubo_span(c, size);
                     }
                 } else {
-                    // Preserve full-height covers (fades, blurred pause world, 4542-wide sliding dimmers) while
-                    // leaving title/scope unstretched so present_crop letterboxes them cleanly.
-                    bool is_backdrop = pane && g_wide_backdrop && fabsf(f[19]) < 1.0f &&
-                                       (g_cur_fs_hash == 0xc94630386244616eull || g_cur_fs_hash == 0xd4fa32dabc35066cull);
+                    // Preserve full-height covers (fades, blurred pause world, vignettes, scanlines, 4542-wide dimmers)
+                    // while leaving title/scope unstretched so present_crop letterboxes them cleanly.
+                    bool is_backdrop = pane && g_wide_backdrop && fabsf(f[19]) < 40.0f &&
+                                       (full_width_pane(f) || tall_full_cover(f) ||
+                                        g_cur_fs_hash == 0xc94630386244616eull || g_cur_fs_hash == 0xd4fa32dabc35066cull);
                     bool is_cover = !cropped && pane && tall_full_cover(f);
                     // Full-width edge bands (e.g. loading screen 1280x275 cream header) extend their outer screen-touching
                     // edge to +-360/g while pinning their interior seam in place.
@@ -5649,14 +5659,18 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                               (f[133] >= 607.5f || f[135] - f[133] < -360.5f || f[135] > 360.5f));
                             if (stretch_y) {
                                 for (int i = 20; i < 24; i++) m[i] /= g;
+                            } else if (vert_plus) {
+                                m[19] = f[19] / g;
+                                m[23] = fabsf(f[23]) <= 360.0f ? f[23] / g
+                                                               : f[23] + copysignf(360.0f * (1.0f / g - 1.0f), f[23]);
                             } else {
                                 m[23] = fabsf(f[23]) <= 360.0f ? f[23] / g
                                                                : f[23] + copysignf(360.0f * (1.0f / g - 1.0f), f[23]);
                             }
                         } else {
                             if (vert_plus) {
-                                if (fixed) { for (int i = 4; i < 7; i++) m[i] *= g; }
-                                else m[7] /= g;
+                                if (fixed) { for (int i = 0; i < 3; i++) m[i] *= g; for (int i = 4; i < 7; i++) m[i] *= g; }
+                                else { m[3] /= g; m[7] /= g; }
                             } else {
                                 if (!fixed) { for (int i = 0; i < 4; i++) m[i] *= g; }
                                 for (int i = 4; i < 7; i++) m[i] *= g;
@@ -5891,7 +5905,8 @@ static bool cbwin_wanted(void) {
     }
     bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
     bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
-    bool on = cur >= 0 ? (cur && (gp || gc)) : (!gp && gc && vk_driver_is_mali());
+    // Enable submission-scoped constant buffer snapshots for both placed-heap (avoids 64 KB/draw CPU copies) and Mali copy mode.
+    bool on = cur >= 0 ? (cur && (gp || gc)) : (gp || (gc && vk_driver_is_mali()));
     if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
     return on;
 }

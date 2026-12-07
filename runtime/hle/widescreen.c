@@ -384,13 +384,11 @@ bool widescreen_ui_centred(void) { return ui_centred_wide(load_wide()); }
 bool widescreen_in_menu(void) {
     extern uint64_t renderer_present_count(void);
     extern uint64_t vk_scene_frame(void);
+    extern bool framepace_paused(void);
     uint64_t now = renderer_present_count();
-    // The UI screen stack alone (not paused) with the world drawn this frame, off the title: a popup over the game - an item
-    // pickup - not a menu page (those don't draw the 3D scene). Counted as a menu, the hearts and minimap jumped to their
-    // 16:9 positions for the popup's duration, then back to the edges (#620). LARECOMP_MENU_POPUP_IS_MENU=1: the old way.
     extern bool framepace_menu_screens_only(void);
     bool popup = framepace_menu_screens_only() && !framepace_on_title() && vk_scene_frame() + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
-    if (framepace_in_menu() && !popup) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
+    if ((framepace_in_menu() && !popup) || framepace_paused()) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
     if (ENV("LARECOMP_LOG_MENU")) {  // (a test: per frame, the game's menu flag and whether the world was drawn)
         static _Atomic uint64_t logged;
         uint64_t prev = atomic_load_explicit(&logged, memory_order_relaxed);
@@ -400,11 +398,9 @@ bool widescreen_in_menu(void) {
                 (unsigned long long)vk_scene_frame());
     }
     uint64_t last = atomic_load_explicit(&menu_last, memory_order_acquire);
-    if (!last || now >= last + 30) return false;
-    // The world drawn again since: the menu has closed, not turned a page (its pages don't draw the 3D scene). Waiting
-    // the whole 30 frames, the HUD sat in the 16:9 middle for a second after each pause, then jumped out to the edges
-    // (#261, #259). LARECOMP_MENU_WAIT_FULL=1: the old wait.
-    if (!ENV("LARECOMP_MENU_WAIT_FULL") && vk_scene_frame() >= last) return false;
+    if (!last || now >= last + 15) return false;
+    // Hold ~15-frame transition hysteresis when PAUSE_STATE == 2 or during open/close slides
+    if (!framepace_paused() && !ENV("LARECOMP_MENU_WAIT_FULL") && vk_scene_frame() >= last + 15) return false;
     return true;
 }
 
@@ -563,7 +559,39 @@ void widescreen_map_seen(void) {
 bool widescreen_map_open(float wide) {
     extern uint64_t renderer_present_count(void);
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 2) && widescreen_in_menu();
+    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 15) && widescreen_in_menu();
+}
+
+bool widescreen_is_map_active(void) {
+    extern uint64_t renderer_present_count(void);
+    uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), seen, 15) && widescreen_in_menu();
+}
+
+bool widescreen_is_title_active(void) {
+    return framepace_on_title();
+}
+
+bool widescreen_is_pause_menu_active(void) {
+    extern bool framepace_paused(void);
+    return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !framepace_on_title();
+}
+
+void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh) {
+    float g = (disp_w > 0 && disp_h > 0) ? (disp_w / disp_h) / (16.0f / 9.0f) : 1.0f;
+    if (g < 0.999f) {
+        *rw = disp_w;
+        *rh = disp_w * (9.0f / 16.0f);
+        *rx = 0.0f;
+        *ry = (disp_h - *rh) * 0.5f;
+    } else if (g > 1.001f) {
+        *rh = disp_h;
+        *rw = disp_h * (16.0f / 9.0f);
+        *rx = (disp_w - *rw) * 0.5f;
+        *ry = 0.0f;
+    } else {
+        *rx = 0.0f; *ry = 0.0f; *rw = disp_w; *rh = disp_h;
+    }
 }
 
 // "Center world map at 16:9" on a wide screen (g > 1): the map isn't stretched across the screen, the present crops the

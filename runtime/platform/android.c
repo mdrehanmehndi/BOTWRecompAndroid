@@ -1042,7 +1042,8 @@ void plat_thread_unpin(void) {
 }
 
 static void pin_to_fastest_cores(void) {
-    if (!getenv("LARECOMP_PIN")) return;
+    const char *e = getenv("LARECOMP_PIN");
+    if (e && atoi(e) == 0) return;
     long best = 0, mhz[CPU_SETSIZE] = {0};
     int n = 0;
     for (int c = 0; c < CPU_SETSIZE && c < 64; c++) {
@@ -1059,7 +1060,7 @@ static void pin_to_fastest_cores(void) {
     CPU_ZERO(&set);
     int k = 0;
     for (int c = 0; c < n; c++)
-        if (mhz[c] == best) {
+        if (mhz[c] >= best * 85 / 100) {
             CPU_SET(c, &set);
             k++;
         }
@@ -1153,6 +1154,8 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
     } else {          // Render thread (Vulkan command translation)
         s_render_tid = (int32_t)gettid();
         s_render_cpu = sched_getcpu();
+        static _Atomic bool render_pinned;
+        if (!atomic_exchange(&render_pinned, true)) pin_to_fastest_cores();
         float rms = (float)work_ns / 1e6f;
         s_render_ms = s_render_ms > 0 ? s_render_ms * 0.9f + rms * 0.1f : rms;
     }

@@ -46,6 +46,10 @@ _Atomic uint64_t g_touch_buttons;  // (runtime/hle/input.c) Switch button bits h
 _Atomic int32_t g_touch_lx, g_touch_ly;  // left stick, -32767..32767, y up
 _Atomic int32_t g_touch_rx, g_touch_ry;  // right stick
 bool widescreen_world_play(void);                       // hle/widescreen.c
+bool widescreen_is_map_active(void);                     // hle/widescreen.c
+bool widescreen_is_title_active(void);                   // hle/widescreen.c
+bool widescreen_is_pause_menu_active(void);              // hle/widescreen.c
+void widescreen_ui_rect(float w, float h, float *rx, float *ry, float *rw, float *rh);
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r);
 bool widescreen_talk(void);
 uint8_t *fs_romfs_read(const char *path, size_t *size);  // services/fs.c
@@ -54,7 +58,8 @@ uint8_t *fs_romfs_read(const char *path, size_t *size);  // services/fs.c
 // the Switch button bits (runtime/hle/input.c)
 enum { TB_A = 0, TB_B, TB_X, TB_Y, TB_LSTICK, TB_RSTICK, TB_L, TB_R, TB_ZL, TB_ZR, TB_PLUS, TB_MINUS,
        TB_LEFT, TB_UP, TB_RIGHT, TB_DOWN };
-enum { C_NONE = -1, C_STICK = 100, C_MENU = 101, C_DONE = 102, C_RESET = 103, C_CANCEL = 104, C_RSTICK = 105, C_VOICE = 108 };
+enum { C_NONE = -1, C_STICK = 100, C_MENU = 101, C_DONE = 102, C_RESET = 103, C_CANCEL = 104, C_RSTICK = 105, C_VOICE = 108,
+       C_MAP_PAN = 109, C_MAP_EDGE = 110, C_PAD_FALLBACK = 111, C_UI_AREA = 112 };
 // the controls, in g_settings.touch_pos order (TOUCH_NCTL entries; LAS's first twelve keep their places in saved layouts)
 enum { K_A, K_B, K_X, K_Y, K_L, K_ZL, K_R, K_ZR, K_MINUS, K_PLUS, K_MENU, K_STICK,
        K_RSTICK, K_LS, K_RS, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_N };
@@ -66,34 +71,31 @@ enum { I_MOVE, I_CROUCH, I_WEAPON, I_SHIELD, I_WHISTLE, I_SLATE, I_SCOPE, I_INVE
        I_JUMP, I_SPRINT, I_A, I_R, I_MENU, I_PUSH, I_PULL, I_MLEFT, I_MRIGHT, I_CANCEL, I_ARROWS, I_ALBUM, I_MAP, I_N };
 _Static_assert(I_N == TOUCH_NCTL2, "settings.h TOUCH_NCTL2");
 static const struct { int bit; float x, y, r; } IC[I_N] = {
-    {-1, 0.09f, 0.77f, 0},               // the left stick's resting place
-    {TB_LSTICK, 0.19f, 0.895f, 0.046f},  // crouch
-    {TB_RIGHT, 0.0544f, 0.5638f, 0.05f}, // weapon: held, the right stick picks one in the game's bar
-    {TB_LEFT, 0.1167f, 0.565f, 0.05f},   // shield: the same
-    {TB_DOWN, 0.46f, 0.90f, 0.043f},     // whistle
-    {TB_RSTICK, 0.54f, 0.90f, 0.043f},   // the Sheikah Slate: its scope (R3) - the map opens from the minimap
+    {-1, 0.11f, 0.75f, 0},               // the left stick's resting place
+    {TB_LSTICK, 0.07f, 0.92f, 0.040f},   // crouch (minimal borderless text pill, bottom-left)
+    {TB_RIGHT, 0.0544f, 0.5638f, 0.048f},// weapon: held, the right stick picks one in the game's bar
+    {TB_LEFT, 0.125f, 0.565f, 0.048f},   // shield: the same
+    {TB_DOWN, 0.175f, 0.92f, 0.040f},    // whistle (minimal borderless text pill, bottom-left)
+    {TB_RSTICK, 0.54f, 0.90f, 0.040f},   // the Sheikah Slate: its scope (R3) - the map opens from the minimap
     {-1, 0.62f, 0.90f, 0},               // (was the scope: kept for saved layouts, not shown)
-    {TB_PLUS, 0.89f, 0.32f, 0.045f},     // inventory
-    {TB_Y, 0.83f, 0.70f, 0.11f},         // attack: the largest
-    {TB_L, 0.83f, 0.4781f, 0.0624f},     // power: L on a tap; held, the rune fan
-    {TB_ZL, 0.94f, 0.635f, 0.052f},      // shield up / lock on
-    {TB_ZR, 0.72f, 0.635f, 0.07f},       // bow: held, the same finger's drag aims (the phone with motion controls on)
-    {TB_X, 0.72f, 0.80f, 0.05f},         // jump
-    {TB_B, 0.83f, 0.875f, 0.05f},        // sprint
-    {TB_A, 0.94f, 0.80f, 0.05f},         // interact (talk, pick up, open)
-    {TB_R, 0.94f, 0.47f, 0.045f},        // throw: held, the same finger's drag aims (as the bow)
-    {C_MENU, 0.5f, 0.06f, 0.045f},       // the app's menu (the Sheikah eye)
+    {TB_PLUS, 0.935f, 0.35f, 0.042f},    // inventory
+    {TB_Y, 0.840f, 0.720f, 0.088f},      // attack: ergonomic thumb arc anchor
+    {TB_L, 0.840f, 0.510f, 0.056f},      // power (outer arc): L on a tap; held, the rune fan
+    {TB_ZL, 0.940f, 0.650f, 0.052f},     // shield up / lock on (inner arc)
+    {TB_ZR, 0.735f, 0.640f, 0.056f},     // bow (outer arc): held, the same finger's drag aims
+    {TB_X, 0.735f, 0.800f, 0.050f},      // jump (inner arc)
+    {TB_B, 0.835f, 0.880f, 0.050f},      // sprint (inner arc)
+    {TB_A, 0.935f, 0.790f, 0.052f},      // interact (anchor)
+    {TB_R, 0.940f, 0.500f, 0.044f},      // throw (outer arc): held, the same finger's drag aims
+    {C_MENU, 0.5f, 0.055f, 0.040f},      // the app's menu (the Sheikah eye)
     {TB_UP, 0.735f, 0.375f, 0.04f},      // Magnesis: the d-pad, a cross (only with Magnesis selected: shown2) - up
     {TB_DOWN, 0.735f, 0.505f, 0.04f},    //   pushes the object away, down pulls it closer
     {TB_LEFT, 0.695f, 0.44f, 0.04f},     //   left
     {TB_RIGHT, 0.775f, 0.44f, 0.04f},    //   right
     {TB_B, 0.085f, 0.40f, 0.05f},        // cancel (B): only while the bow or a throw is held - the left thumb's (shown2)
-    {TB_LEFT, 0.19f, 0.40f, 0.05f},      // arrows: only while the bow is held - held, the game's arrow picker (the d-pad's
-                                         //   left with the bow drawn), picked by the same finger's drag as the weapons
-    {TB_MINUS, 0.735f, 0.44f, 0.045f},   // the album (Minus): only with the camera rune selected, where Magnesis's cross
-                                         //   sits - the map moved to the minimap and left the camera without it (#202)
-    {TB_MINUS, 0.62f, 0.90f, 0.043f},    // the map (Minus): while there is no minimap up top to tap twice (map_button) -
-                                         //   a Divine Beast's hologram, a shrine, the HUD off (#623, #629)
+    {TB_LEFT, 0.19f, 0.40f, 0.05f},      // arrows: only while the bow is held - held, the game's arrow picker
+    {TB_MINUS, 0.735f, 0.44f, 0.045f},   // the album (Minus): only with the camera rune selected
+    {TB_MINUS, 0.62f, 0.90f, 0.043f},    // the map (Minus): while there is no minimap up top
 };
 enum { C_ICON = 300, C_EDIT2 = 400 };  // (a finger's ctl: an icon control, C_ICON + I_*; dragged while editing, C_EDIT2 + I_*)
 #define POWER_HOLD_MS 280  // (the power held this long: the rune wheel, and no L)
@@ -104,7 +106,7 @@ typedef struct { float x, y, r; int bit; const char *label; bool rect; float w, 
 static pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 // (icon gestures: sx / sy where the finger landed, t0 when, wheel: the power held into the rune wheel)
 // (cam: a finger that turns the camera by its travel, latched as it lands: touch_cam_live)
-static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel, cam; } fingers[10];
+static struct { SDL_FingerID id; int ctl; float x, y, dx, dy, sx, sy; uint64_t t0; bool wheel, cam, minimap_cand; } fingers[10];
 static uint64_t pulse_until[16];  // (icon layout) button bits still held after a short tap, until then (ms)
 static uint64_t keep_icons_until;  // (icon layout) kept through a game menu until then (ms): mode_check
 // Shield surfing (the game's: shield up, jump, then A in the air): the shield button tapped twice and held - the
@@ -114,6 +116,15 @@ static uint64_t keep_icons_until;  // (icon layout) kept through a game menu unt
 #define PARRY_MS 600     // (a parry, a slide on the held shield: the next no sooner - a controller's A mashed: 0.45-0.63 s)
 static uint64_t block_up_ms, surf_a_at;
 static bool icons_on;  // the icon layout is the one in use (as of the last event or frame)
+static bool map_touch_on;  // full-touch Map mode active
+static int ui_touch_mode;  // 0 = none, 1 = Title Screen, 2 = Pause/Backpack/Menus
+static bool pad_fallback_on;  // user toggled Classic pad fallback on a full-touch screen
+static int ui_sel_col, ui_sel_row, title_sel_row;
+static struct { int bit; uint64_t at, until; } ui_step_q[16];
+static int ui_step_n;
+static float map_pan_dx, map_pan_dy, map_pinch_delta;
+static float map_prev_pinch_d, map_two_avg_x0;
+static bool map_two_active;
 static int nfingers;
 // the sticks (0 left, 1 right): where each started and where its knob is (pixels)
 static struct { bool on; float cx, cy, kx, ky; } stick[2];
@@ -127,6 +138,7 @@ static float edit_pos2[I_N][2];
 static float edit_size[K_N], edit_size2[I_N];  // (editing) each control's own size (g_settings.touch_size / _size2)
 static int edit_sel = -1;  // (editing) the control the bar's - / + resize: its entry in the layout edited
 static _Atomic uint64_t last_draw_ms;
+static _Atomic uint64_t last_touch_ms;
 
 static ImVec2 voice_button_center() { return ImVec2(disp_w * 0.24f, disp_h * 0.72f); }
 static float voice_button_radius() { return disp_h * 0.048f; }
@@ -260,17 +272,122 @@ static int hit2(float x, float y, int *k) {
         *k = -1;
         return C_NONE;
     }
-    bool half = g_settings.touch_half_areas, right_half = true;  // (the camera by dragging, on the whole right half)
-    *k = I_MOVE;
-    if (half ? x < disp_w * 0.5f : x < disp_w * 0.45f && y > disp_h * 0.30f) return C_STICK;
+    bool half = g_settings.touch_half_areas;
+    // Dynamic multi-touch pointer isolation: touching the left half while idle spawns the floating left stick;
+    // once the left stick is held, the entire rest of the screen becomes the 1:1 Direct Touch Camera swipe pad.
+    if (!stick[0].on && (half ? x < disp_w * 0.5f : x < disp_w * 0.45f && y > disp_h * 0.30f)) {
+        *k = I_MOVE;
+        return C_STICK;
+    }
     *k = -1;
-    if (right_half ? x >= disp_w * 0.5f : x > disp_w * 0.50f && y > disp_h * 0.25f) return C_RSTICK;  // (the camera)
-    return C_NONE;
+    return C_RSTICK;
+}
+
+static int map_layout(Ctl *c) {
+    float u = disp_h / 100.0f;
+    float pw = 12.0f * u, ph = 5.5f * u;
+    c[0] = (Ctl){8.5f * u, 6.0f * u, 0, C_PAD_FALLBACK, "PAD", true, 9.0f * u, ph, -1};
+    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, "CLOSE", true, pw, ph, -1};
+    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 6.5f * u, 0, TB_Y, "LINK", true, pw, ph, -1};
+    c[3] = (Ctl){disp_w - 23.0f * u, disp_h - 6.5f * u, 0, TB_X, "PATH", true, pw, ph, -1};
+    return 4;
+}
+
+static bool map_wanted(void) {
+    if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return false;
+    return widescreen_is_map_active();
+}
+
+static int ui_layout(Ctl *c) {
+    float u = disp_h / 100.0f;
+    float pw = 11.5f * u, ph = 5.5f * u;
+    c[0] = (Ctl){8.5f * u, 6.0f * u, 0, C_PAD_FALLBACK, "PAD", true, 9.0f * u, ph, -1};
+    if (ui_touch_mode == 1) return 1;  // Title screen: only tiny fallback pill
+    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, "CLOSE", true, pw, ph, -1};
+    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 6.5f * u, 0, TB_Y, "SORT", true, pw, ph, -1};
+    c[3] = (Ctl){disp_w - 22.0f * u, disp_h - 6.5f * u, 0, TB_X, "ACT", true, pw, ph, -1};
+    return 4;
+}
+
+static int ui_wanted(void) {
+    if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return 0;
+    if (widescreen_is_title_active()) return 1;
+    if (widescreen_is_pause_menu_active()) return 2;
+    return 0;
+}
+
+static void ui_queue_step(int bit, uint64_t delay_ms) {
+    if (ui_step_n >= 16) return;
+    uint64_t now = SDL_GetTicks();
+    ui_step_q[ui_step_n++] = {bit, now + delay_ms, now + delay_ms + 45};
+}
+
+static void ui_handle_tap(float x, float y) {
+    float rx, ry, rw, rh;
+    widescreen_ui_rect(disp_w, disp_h, &rx, &ry, &rw, &rh);
+    float nx = (x - rx) / (rw > 1 ? rw : 1), ny = (y - ry) / (rh > 1 ? rh : 1);
+    if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) return;
+
+    if (ui_touch_mode == 1) {  // Title screen: Continue / New Game / Options / DLC / amiibo
+        if (nx >= 0.05f && nx <= 0.36f && ny >= 0.48f && ny <= 0.88f) {
+            int row = (int)((ny - 0.48f) / 0.08f);
+            if (row < 0) row = 0; if (row > 4) row = 4;
+            int dy = row - title_sel_row;
+            uint64_t d = 0;
+            for (int i = 0; i < (dy < 0 ? -dy : dy); i++, d += 85)
+                ui_queue_step(dy > 0 ? TB_DOWN : TB_UP, d);
+            title_sel_row = row;
+            ui_queue_step(TB_A, d + 40);
+        } else {
+            ui_queue_step(TB_A, 0);
+        }
+        return;
+    }
+
+    // Pause / Backpack / Quests / Compendium / Album / Settings
+    if (ny < 0.14f && nx >= 0.18f && nx <= 0.82f) {
+        ui_queue_step(nx < 0.5f ? TB_L : TB_R, 0);
+        ui_sel_col = 0; ui_sel_row = 0;
+        return;
+    }
+    if (nx >= 0.05f && nx <= 0.55f && ny >= 0.18f && ny <= 0.85f) {
+        int col = (int)((nx - 0.05f) / 0.10f);
+        int row = (int)((ny - 0.18f) / 0.1675f);
+        if (col < 0) col = 0; if (col > 4) col = 4;
+        if (row < 0) row = 0; if (row > 3) row = 3;
+        if (col == ui_sel_col && row == ui_sel_row) {
+            ui_queue_step(TB_A, 0);  // second tap on selected slot fires A
+        } else {
+            int dx = col - ui_sel_col, dy = row - ui_sel_row;
+            uint64_t d = 0;
+            for (int i = 0; i < (dx < 0 ? -dx : dx); i++, d += 75)
+                ui_queue_step(dx > 0 ? TB_RIGHT : TB_LEFT, d);
+            for (int i = 0; i < (dy < 0 ? -dy : dy); i++, d += 75)
+                ui_queue_step(dy > 0 ? TB_DOWN : TB_UP, d);
+            ui_sel_col = col; ui_sel_row = row;
+        }
+        return;
+    }
+    ui_queue_step(TB_A, 0);
 }
 
 static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its layout entry)
-    // (the minimap, up top with the on-screen controls: a double tap opens the map - Minus. One tap goes on to what's
-    // under it - the classic layout's R and ZR sit there, and a touch meant for them opened the map: #209, #218)
+    if (ui_touch_mode) {
+        *k = -1;
+        Ctl c[8];
+        int n = ui_layout(c);
+        for (int i = 0; i < n; i++) if (in_ctl(&c[i], x, y)) return c[i].bit;
+        return C_UI_AREA;
+    }
+    if (map_touch_on) {
+        *k = -1;
+        Ctl c[8];
+        int n = map_layout(c);
+        for (int i = 0; i < n; i++) if (in_ctl(&c[i], x, y)) return c[i].bit;
+        if (x < disp_w * 0.05f || x > disp_w * 0.95f) return C_MAP_EDGE;
+        return C_MAP_PAN;
+    }
+    if (icons_on) return hit2(x, y, k);
     float mx, my, mr;
     static uint64_t map_tap_ms;
     if (!editing && widescreen_minimap_at(disp_w, disp_h, &mx, &my, &mr) && (x - mx) * (x - mx) + (y - my) * (y - my) <= mr * mr) {
@@ -281,7 +398,6 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
         }
         map_tap_ms = now;
     }
-    if (icons_on) return hit2(x, y, k);
     Ctl c[32];
     int n = layout(c);
     for (int i = n; i-- > 0;)  // (the bar first)
@@ -330,13 +446,41 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
     uint64_t now = SDL_GetTicksNS();
     double dt = drag_last_ns ? (double)(now - drag_last_ns) / 1e9 : 0;
     drag_last_ns = now;
+    if (map_touch_on) {
+        if (dt <= 0 || dt > 0.25) dt = 1.0 / 30;
+        if (map_pan_dx == 0 && map_pan_dy == 0) {
+            g_touch_lx = g_touch_ly = 0;
+        } else {
+            // Inverted Google-Maps-style panning: drag right -> map moves right -> cursor moves left
+            float full = disp_h * 0.45f;
+            float vx = (float)(-map_pan_dx / dt) / full;
+            float vy = (float)(map_pan_dy / dt) / full;
+            map_pan_dx = map_pan_dy = 0;
+            float m = sqrtf(vx * vx + vy * vy);
+            float out = m < 0.01f ? 0 : fminf(1.0f, 0.24f + 0.76f * m);
+            float k = m > 0 ? out / m : 0;
+            g_touch_lx = (int32_t)(vx * k * 32767);
+            g_touch_ly = (int32_t)(vy * k * 32767);
+        }
+        if (fabsf(map_pinch_delta) < 0.5f) {
+            g_touch_ry = 0;
+        } else {
+            float vz = (float)(map_pinch_delta / dt) / (disp_h * 0.35f);
+            map_pinch_delta = 0;
+            float s = vz > 0 ? 1.0f : -1.0f;
+            float out = fminf(1.0f, 0.25f + 0.75f * fabsf(vz));
+            g_touch_ry = (int32_t)(s * out * 32767);
+        }
+        return;
+    }
     if (!drag_camera() || !stick[1].on) { drag_vx = drag_vy = drag_dx = drag_dy = 0; return; }
+    if (drag_dx == 0 && drag_dy == 0) { drag_vx = drag_vy = 0; g_touch_rx = g_touch_ry = 0; return; }
     if (dt <= 0 || dt > 0.25) dt = 1.0 / 30;
     float sens = g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f;
     float full = disp_h * 0.8f / sens;  // (pixels a second for a full tilt)
     float vx = (float)(drag_dx / dt) / full, vy = (float)(-drag_dy / dt) / full;
     drag_dx = drag_dy = 0;
-    drag_vx = 0.5f * drag_vx + 0.5f * vx, drag_vy = 0.5f * drag_vy + 0.5f * vy;
+    drag_vx = vx, drag_vy = vy;
     float m = sqrtf(drag_vx * drag_vx + drag_vy * drag_vy), out = m < 0.01f ? 0 : fminf(1.0f, 0.15f + 0.85f * m);
     float k = m > 0 ? out / m : 0;
     g_touch_rx = (int32_t)(drag_vx * k * 32767), g_touch_ry = (int32_t)(drag_vy * k * 32767);
@@ -510,6 +654,13 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     if (pick >= 0) aim = pick;
     if (surf_a_at && now >= surf_a_at) pulse_until[TB_A] = now + PULSE_MS, surf_a_at = 0;  // (shield surfing: A in the air)
     for (int i = 0; i < 16; i++) if (pulse_until[i] > now) b |= 1ull << i;
+    for (int i = 0; i < ui_step_n; ) {
+        if (now >= ui_step_q[i].at && now < ui_step_q[i].until) {
+            if (ui_step_q[i].bit >= 0 && ui_step_q[i].bit < 16) b |= 1ull << ui_step_q[i].bit;
+        }
+        if (now >= ui_step_q[i].until) ui_step_q[i] = ui_step_q[--ui_step_n];
+        else i++;
+    }
     bool goal = goal_step(now);
     if (goal) b |= 1ull << TB_UP;
     g_touch_buttons = b;
@@ -587,7 +738,11 @@ static void release_all(void) {
 // while a finger is on one of its controls, and after a picker's is lifted until the game is back in the world (icon_release)
 static void mode_check(void) {
     bool m = icons_wanted();
-    if (icons_on && !m && !editing) {
+    bool mp = map_wanted();
+    int um = mp ? 0 : ui_wanted();
+    if (!mp && !um && !widescreen_is_map_active() && !widescreen_is_title_active() && !widescreen_is_pause_menu_active())
+        pad_fallback_on = false;
+    if (icons_on && !m && !mp && !um && !editing) {
         bool held = false;
         pthread_mutex_lock(&t_lock);
         for (int i = 0; i < nfingers; i++) held |= fingers[i].ctl >= C_ICON && fingers[i].ctl < C_ICON + I_N;
@@ -595,7 +750,15 @@ static void mode_check(void) {
         if (held || rune_goal >= 0 || SDL_GetTicks() < keep_icons_until) return;  // (also the fan stepping the wheel)
     }
     if (m && rune_goal < 0) keep_icons_until = 0;  // (back in the world: the picker has closed)
-    if (m != icons_on) release_all(), icons_on = m;
+    if (m != icons_on || mp != map_touch_on || um != ui_touch_mode) {
+        release_all();
+        icons_on = m;
+        map_touch_on = mp;
+        ui_touch_mode = um;
+        ui_sel_col = ui_sel_row = title_sel_row = ui_step_n = 0;
+        map_pan_dx = map_pan_dy = map_pinch_delta = 0;
+        map_two_active = false;
+    }
 }
 
 // The on-screen controls are up (no controller, the setting on): the game's minimap group goes up to the top right,
@@ -619,6 +782,7 @@ extern "C" void touch_edit_begin_layout(int icons) {
     editing = true;
     icons_on = edit_icons;
     used = true;
+    last_touch_ms = SDL_GetTicks();
     menu_request_close();
 }
 extern "C" void touch_edit_begin(void) { touch_edit_begin_layout(-1); }
@@ -733,6 +897,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
     if (!editing && !menu_input_captured() && overlay_drag(e, e->tfinger.x * disp_w, e->tfinger.y * disp_h)) return true;
     if (!editing && (menu_input_captured() || !g_settings.touch_controls || hide_auto)) { release_all(); return false; }  // (the menu's clicks)
     used = true;
+    last_touch_ms = SDL_GetTicks();
     float x = e->tfinger.x * disp_w, y = e->tfinger.y * disp_h;
     mode_check();
     pthread_mutex_lock(&t_lock);
@@ -755,7 +920,14 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (k >= 0 && icons_on) pos_of2(k, &cx, &cy);
         else if (k >= 0) pos_of(k, &cx, &cy);
         else cx = x, cy = y;
-        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false, false};
+        fingers[nfingers] = {e->tfinger.fingerID, ctl, x, y, cx - x, cy - y, x, y, SDL_GetTicks(), false, false, false};
+        if (!editing && icons_on && ctl == C_RSTICK) {
+            float mx, my, mr;
+            if (widescreen_minimap_at(disp_w, disp_h, &mx, &my, &mr) &&
+                (x - mx) * (x - mx) + (y - my) * (y - my) <= mr * mr) {
+                fingers[nfingers].minimap_cand = true;
+            }
+        }
         // (the camera by its travel: a drag on the right half, and the bow's and the throw's)
         if (!editing && touch_cam_live())
             fingers[nfingers].cam = (ctl == C_RSTICK && drag_camera()) || ctl == C_ICON + I_BOW || ctl == C_ICON + I_R;
@@ -772,6 +944,23 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             if (s == 1 && drag_camera()) drag_dx = drag_dy = drag_vx = drag_vy = 0;
             else stick_update(s);
         }
+        if (ctl == C_PAD_FALLBACK) {
+            pad_fallback_on = true;
+            fingers[nfingers - 1].ctl = C_NONE;
+        }
+        if (map_touch_on) {
+            int n_pan = 0, p_idx[2] = {-1, -1};
+            for (int i = 0; i < nfingers; i++) {
+                if (fingers[i].ctl == C_MAP_PAN && n_pan < 2) p_idx[n_pan++] = i;
+            }
+            if (n_pan == 2) {
+                map_two_active = true;
+                map_prev_pinch_d = hypotf(fingers[p_idx[1]].x - fingers[p_idx[0]].x,
+                                          fingers[p_idx[1]].y - fingers[p_idx[0]].y);
+                map_two_avg_x0 = 0.5f * (fingers[p_idx[0]].x + fingers[p_idx[1]].x);
+                map_pan_dx = map_pan_dy = 0;
+            }
+        }
         if (ctl == C_MENU && !editing) act = C_MENU;
         if (ctl == TB_L && !editing && nfp_reader_state() == 1)  // (the classic layout's L: the amiibo's, as the power's)
             fingers[nfingers - 1].ctl = C_NONE, act = C_MENU;
@@ -779,6 +968,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
     } else if (e->type == SDL_EVENT_FINGER_MOTION && f >= 0) {
         float px = fingers[f].x, py = fingers[f].y;
         fingers[f].x = x, fingers[f].y = y;
+        if (fingers[f].minimap_cand) {
+            float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            if (dx * dx + dy * dy >= 15.0f * 15.0f) fingers[f].minimap_cand = false;
+        }
         if (fingers[f].ctl == C_VOICE && !voice_button_hit(x, y)) {
             fingers[f].ctl = C_NONE;
             voice_action = -1;
@@ -793,6 +986,22 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             if (dx * dx + dy * dy > r * r) {
                 if (now - parry_ms > PARRY_MS) pulse_until[TB_A] = now + PULSE_MS, parry_ms = now;
                 fingers[f].sx = x, fingers[f].sy = y;
+            }
+        }
+        if (map_touch_on && fingers[f].ctl == C_MAP_PAN) {
+            int n_pan = 0, p_idx[2] = {-1, -1};
+            for (int i = 0; i < nfingers; i++) {
+                if (fingers[i].ctl == C_MAP_PAN && n_pan < 2) p_idx[n_pan++] = i;
+            }
+            if (n_pan == 2) {
+                float d = hypotf(fingers[p_idx[1]].x - fingers[p_idx[0]].x,
+                                 fingers[p_idx[1]].y - fingers[p_idx[0]].y);
+                if (map_two_active) map_pinch_delta += d - map_prev_pinch_d;
+                map_prev_pinch_d = d;
+                map_two_active = true;
+            } else if (n_pan == 1 && !map_two_active) {
+                map_pan_dx += x - px;
+                map_pan_dy += y - py;
             }
         }
         if (fingers[f].cam && !editing && !cam_busy) {  // (its travel turns the camera: cam_drag)
@@ -816,6 +1025,62 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             stick_update(s);
         }
     } else if ((e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) && f >= 0) {
+        if (ui_touch_mode && e->type == SDL_EVENT_FINGER_UP) {
+            uint64_t now = SDL_GetTicks();
+            float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            if (fingers[f].ctl == C_UI_AREA) {
+                if (fabsf(dx) > 55.0f && fabsf(dx) > fabsf(dy) * 1.4f && ui_touch_mode == 2) {
+                    pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
+                    ui_sel_col = 0; ui_sel_row = 0;
+                } else if (fabsf(dy) > 45.0f && fabsf(dy) > fabsf(dx) * 1.4f) {
+                    pulse_until[dy > 0 ? TB_UP : TB_DOWN] = now + PULSE_MS;
+                } else if (now - fingers[f].t0 < 260 && dx * dx + dy * dy < 18.0f * 18.0f) {
+                    ui_handle_tap(x, y);
+                }
+            } else if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS) {
+                pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
+            }
+        }
+        if (map_touch_on && e->type == SDL_EVENT_FINGER_UP) {
+            uint64_t now = SDL_GetTicks();
+            float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            if (fingers[f].ctl == C_MAP_EDGE) {
+                if (fingers[f].sx < disp_w * 0.05f && dx > 40.0f) pulse_until[TB_L] = now + PULSE_MS;
+                else if (fingers[f].sx > disp_w * 0.95f && dx < -40.0f) pulse_until[TB_R] = now + PULSE_MS;
+            } else if (fingers[f].ctl == C_MAP_PAN) {
+                if (map_two_active) {
+                    int n_pan = 0, p_idx[2] = {-1, -1};
+                    for (int i = 0; i < nfingers; i++) {
+                        if (fingers[i].ctl == C_MAP_PAN && n_pan < 2) p_idx[n_pan++] = i;
+                    }
+                    if (n_pan == 2) {
+                        float avg_x = 0.5f * (fingers[p_idx[0]].x + fingers[p_idx[1]].x);
+                        float hdx = avg_x - map_two_avg_x0;
+                        if (fabsf(hdx) > 50.0f) pulse_until[hdx > 0 ? TB_L : TB_R] = now + PULSE_MS;
+                    }
+                    map_two_active = false;
+                    map_pinch_delta = 0;
+                    g_touch_ry = 0;
+                } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
+                    if (y < disp_h * 0.11f && x > disp_w * 0.25f && x < disp_w * 0.75f) {
+                        pulse_until[x < disp_w * 0.5f ? TB_L : TB_R] = now + PULSE_MS;
+                    } else {
+                        pulse_until[TB_A] = now + PULSE_MS;
+                    }
+                }
+                map_pan_dx = map_pan_dy = 0;
+                g_touch_lx = g_touch_ly = 0;
+            } else if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS) {
+                pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
+            }
+        }
+        if (e->type == SDL_EVENT_FINGER_UP && fingers[f].minimap_cand) {
+            uint64_t now = SDL_GetTicks();
+            float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
+                pulse_until[TB_MINUS] = now + PULSE_MS;
+            }
+        }
         if ((fingers[f].ctl == C_STICK || fingers[f].ctl == C_RSTICK) && !editing) stick_release(fingers[f].ctl == C_RSTICK);
         if (fingers[f].ctl == C_VOICE)
             voice_action = e->type == SDL_EVENT_FINGER_UP && voice_button_hit(x, y) ? 0 : -1;
@@ -1047,8 +1312,103 @@ static void folded_map(ImDrawList *dl, ImVec2 p, float r, ImU32 col) {
     }
 }
 
+static void draw_ghost_vector_icon(ImDrawList *dl, ImFont *font, int k, ImVec2 c, float r, ImU32 col, ImU32 cyan, float st) {
+    float x = c.x, y = c.y;
+    switch (k) {
+    case I_ATTACK: {  // Sword blade + crossguard
+        float d = r * 0.42f;
+        dl->AddLine(ImVec2(x - d, y + d), ImVec2(x + d, y - d), col, st);
+        dl->AddLine(ImVec2(x - d * 0.65f, y + d * 0.15f), ImVec2(x - d * 0.15f, y + d * 0.65f), col, st);
+        break;
+    }
+    case I_A: {  // Interact ring / dot
+        dl->AddCircle(c, r * 0.34f, col, 24, st);
+        dl->AddCircleFilled(c, fmaxf(1.8f, r * 0.09f), col, 12);
+        break;
+    }
+    case I_JUMP: {  // Upward chevron / glider wing
+        float w = r * 0.36f, h = r * 0.24f;
+        dl->AddLine(ImVec2(x - w, y + h * 0.5f), ImVec2(x, y - h), col, st);
+        dl->AddLine(ImVec2(x, y - h), ImVec2(x + w, y + h * 0.5f), col, st);
+        dl->AddLine(ImVec2(x - w * 0.6f, y + h * 1.1f), ImVec2(x, y + h * 0.2f), col, st);
+        dl->AddLine(ImVec2(x, y + h * 0.2f), ImVec2(x + w * 0.6f, y + h * 1.1f), col, st);
+        break;
+    }
+    case I_SPRINT: {  // Double forward dash chevrons
+        float w = r * 0.24f, h = r * 0.32f;
+        for (int s = -1; s <= 1; s += 2) {
+            float ox = s * r * 0.16f;
+            dl->AddLine(ImVec2(x + ox - w * 0.5f, y - h), ImVec2(x + ox + w * 0.7f, y), col, st);
+            dl->AddLine(ImVec2(x + ox + w * 0.7f, y), ImVec2(x + ox - w * 0.5f, y + h), col, st);
+        }
+        break;
+    }
+    case I_BLOCK: {  // Flat shield outline
+        float w = r * 0.34f, h = r * 0.38f;
+        ImVec2 pts[5] = {{x - w, y - h * 0.8f}, {x + w, y - h * 0.8f}, {x + w * 0.85f, y + h * 0.2f},
+                         {x, y + h}, {x - w * 0.85f, y + h * 0.2f}};
+        dl->AddPolyline(pts, 5, col, ImDrawFlags_Closed, st);
+        break;
+    }
+    case I_BOW: {  // Bow arc + arrow
+        float br = r * 0.42f;
+        dl->PathArcTo(ImVec2(x - br * 0.35f, y), br, -1.1f, 1.1f, 16);
+        dl->PathStroke(col, 0, st);
+        dl->AddLine(ImVec2(x - br * 0.55f, y), ImVec2(x + br * 0.85f, y), col, st);
+        dl->AddLine(ImVec2(x + br * 0.55f, y - br * 0.25f), ImVec2(x + br * 0.85f, y), col, st);
+        dl->AddLine(ImVec2(x + br * 0.55f, y + br * 0.25f), ImVec2(x + br * 0.85f, y), col, st);
+        break;
+    }
+    case I_POWER: {  // Sheikah diamond rune
+        float d = r * 0.38f;
+        ImVec2 pts[4] = {{x, y - d}, {x + d * 0.8f, y}, {x, y + d}, {x - d * 0.8f, y}};
+        dl->AddPolyline(pts, 4, col, ImDrawFlags_Closed, st);
+        dl->AddCircleFilled(c, fmaxf(1.8f, r * 0.10f), cyan, 12);
+        break;
+    }
+    case I_R: {  // Throw arc + dot
+        dl->PathArcTo(ImVec2(x, y + r * 0.25f), r * 0.42f, -2.5f, -0.6f, 12);
+        dl->PathStroke(col, 0, st);
+        dl->AddCircleFilled(ImVec2(x + r * 0.32f, y - r * 0.12f), fmaxf(2.0f, r * 0.10f), col, 12);
+        break;
+    }
+    case I_INVENTORY: {  // Minimal 2x2 grid
+        float g = r * 0.16f, s = r * 0.14f;
+        for (int ry = -1; ry <= 1; ry += 2)
+            for (int rx = -1; rx <= 1; rx += 2)
+                dl->AddRect(ImVec2(x + rx * g - s, y + ry * g - s), ImVec2(x + rx * g + s, y + ry * g + s), col, 0, 0, st);
+        break;
+    }
+    case I_SLATE: spyglass(dl, c, r, col); break;
+    case I_MAP: folded_map(dl, c, r, col); break;
+    case I_WEAPON: case I_SHIELD: case I_ARROWS: {
+        if (k == I_WEAPON) {
+            float d = r * 0.34f;
+            dl->AddLine(ImVec2(x - d, y + d), ImVec2(x + d, y - d), col, st);
+        } else if (k == I_SHIELD) {
+            float w = r * 0.28f, h = r * 0.32f;
+            ImVec2 pts[5] = {{x - w, y - h * 0.7f}, {x + w, y - h * 0.7f}, {x + w * 0.8f, y + h * 0.2f},
+                             {x, y + h * 0.9f}, {x - w * 0.8f, y + h * 0.2f}};
+            dl->AddPolyline(pts, 5, col, ImDrawFlags_Closed, st);
+        } else {
+            dl->AddLine(ImVec2(x - r * 0.35f, y + r * 0.35f), ImVec2(x + r * 0.35f, y - r * 0.35f), col, st);
+        }
+        swap_arrows(dl, c, r, cyan);
+        break;
+    }
+    default: {
+        static const char *const label[I_N] = {"", "Crouch", ">", "<", "Whistle", "Scope", "", "+", "Y", "L", "ZL", "ZR", "X", "B", "A", "R", "", "^", "v", "<", ">", "B", "<", "Cam", "Map"};
+        float fs = r * 0.65f;
+        ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, label[k]);
+        dl->AddText(font, fs, ImVec2(x - ts.x / 2, y - ts.y / 2), col, label[k]);
+        break;
+    }
+    }
+}
+
 // (icon layout) its controls and the left stick; the right one only while a finger holds it
 static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU32 fill, ImU32 fill_on, ImU32 line, ImU32 text) {
+    (void)fill;
     load_icon_art();
     poll_equipped();
     uint32_t pressed = 0;  // (the controls a finger is on)
@@ -1056,54 +1416,53 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
     for (int i = 0; i < nfingers; i++)
         if (fingers[i].ctl >= C_ICON && fingers[i].ctl < C_ICON + I_N) pressed |= 1u << (fingers[i].ctl - C_ICON);
     pthread_mutex_unlock(&t_lock);
-    ImU32 img = IM_COL32(255, 255, 255, (int)(235 * alpha)), cyan = IM_COL32(66, 215, 245, (int)(220 * alpha));
+    ImU32 ivory = IM_COL32(239, 233, 213, (int)(205 * alpha));
+    ImU32 cyan = IM_COL32(66, 215, 245, (int)(235 * op));
+    ImU32 ghost_fill = IM_COL32(10, 14, 16, (int)(14 * alpha));  // ~5% dark tint on right-side buttons only
+    ImU32 cyan_fill = IM_COL32(45, 205, 235, (int)(95 * op));
+    float stroke = 1.5f;
     for (int k = 0; k < I_N; k++) {
         if (k == I_MOVE || !shown2(k)) continue;
         float x, y, r = radius2(k);
         pos_of2(k, &x, &y);
-        ImVec2 c(x, y), a(x - r, y - r), b(x + r, y + r);
-        dl->AddCircleFilled(c, r, pressed >> k & 1 ? fill_on : fill, 40);
-        if (!skin_image(dl, SKIN_BUTTON, a, b, line)) dl->AddCircle(c, r, line, 40, fmaxf(1, r * 0.04f));
-        if (k == I_MENU) { sheikah_eye(dl, c, r, IM_COL32(66, 215, 245, (int)(200 * alpha))); continue; }
+        ImVec2 c(x, y);
+        bool is_on = (pressed >> k) & 1;
+
+        // Minimal borderless Crouch and Whistle text pills at bottom-left
+        if (k == I_CROUCH || k == I_WHISTLE) {
+            const char *pill = k == I_CROUCH ? "CROUCH" : "WHISTLE";
+            float fs = fmaxf(12.0f, r * 0.56f);
+            ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, pill);
+            ImVec2 tp(x - ts.x * 0.5f, y - ts.y * 0.5f);
+            dl->AddText(font, fs, ImVec2(tp.x + 1.0f, tp.y + 1.0f), IM_COL32(0, 0, 0, (int)(110 * alpha)), pill);
+            dl->AddText(font, fs, tp, is_on ? cyan : ivory, pill);
+            continue;
+        }
+
+        bool right_side = (x >= disp_w * 0.45f);
+        if (is_on) dl->AddCircleFilled(c, r, cyan_fill, 40);
+        else if (right_side) dl->AddCircleFilled(c, r, ghost_fill, 40);
+        dl->AddCircle(c, r, is_on ? cyan : ivory, 40, stroke);
+
+        if (k == I_MENU) { sheikah_eye(dl, c, r, is_on ? cyan : IM_COL32(66, 215, 245, (int)(195 * alpha))); continue; }
         if (k == I_CANCEL) {  // (a cross)
-            float t = r * 0.38f, w = fmaxf(2.0f, r * 0.12f);
-            ImU32 red = IM_COL32(240, 90, 80, (int)(235 * alpha));
-            dl->AddLine(ImVec2(x - t, y - t), ImVec2(x + t, y + t), red, w);
-            dl->AddLine(ImVec2(x - t, y + t), ImVec2(x + t, y - t), red, w);
+            float t = r * 0.34f;
+            ImU32 red = IM_COL32(240, 90, 80, (int)(225 * alpha));
+            dl->AddLine(ImVec2(x - t, y - t), ImVec2(x + t, y + t), red, stroke);
+            dl->AddLine(ImVec2(x - t, y + t), ImVec2(x + t, y - t), red, stroke);
             continue;
         }
         if (k >= I_PUSH && k <= I_MRIGHT) {  // (Magnesis's d-pad: an arrow its way, the magnet's cyan)
-            static const float dir[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};  // (I_PUSH, I_PULL, I_MLEFT, I_MRIGHT)
-            float dx = dir[k - I_PUSH][0], dy = dir[k - I_PUSH][1], t = r * 0.45f;
+            static const float dir[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+            float dx = dir[k - I_PUSH][0], dy = dir[k - I_PUSH][1], t = r * 0.42f;
             dl->AddTriangleFilled(ImVec2(x + dx * t, y + dy * t), ImVec2(x - dx * t * 0.6f - dy * t, y - dy * t * 0.6f + dx * t),
                                   ImVec2(x - dx * t * 0.6f + dy * t, y - dy * t * 0.6f - dx * t), cyan);
             continue;
         }
-        int act = k == I_SPRINT && talk_on() ? -1 : k == I_JUMP ? ACT_JUMP : k == I_SPRINT ? ACT_SPRINT : k == I_CROUCH ? ACT_CROUCH : k == I_WHISTLE ? ACT_WHISTLE
-                : k == I_INVENTORY ? ACT_BAG : -1;
-        int gi = k == I_ATTACK || k == I_WEAPON ? GI_SWORD : k == I_BOW ? GI_BOW : k == I_BLOCK || k == I_SHIELD ? GI_SHIELD
-               : k == I_SLATE ? GI_SLATE : k == I_POWER ? GI_BOMB : -1;
-        float box = r * (k == I_BOW ? 0.5f : k == I_WEAPON || k == I_SHIELD || k == I_ARROWS ? 0.52f : 0.66f);  // (half the picture's side)
-        ImVec2 ia(x - box, y - box), ib(x + box, y + box);
-        // (the equipped item's icon where there is one: the weapon picker shows the bow while it's drawn)
-        int eq = k == I_ATTACK || k == I_WEAPON ? (k == I_WEAPON && (pressed >> I_BOW & 1) ? 1 : 0) : k == I_BOW ? 1
-               : k == I_BLOCK || k == I_SHIELD ? 2 : k == I_ARROWS ? 3 : -1;
-        ImTextureID it = eq >= 0 ? item_icon(equipped[eq]) : 0;
-        if (k == I_POWER && rune_now >= 0) it = item_icon(rune_item[rune_now]);  // (the selected rune)
-        if (act >= 0 && act_tex) dl->AddImage(act_tex, ia, ib, ImVec2(act / (float)ACT_N, 0), ImVec2((act + 1) / (float)ACT_N, 1), img);
-        else if (it) dl->AddImage(it, ia, ib, ImVec2(0, 0), ImVec2(1, 1), img);
-        else if (gi >= 0 && gi_tex[gi]) dl->AddImage(gi_tex[gi], ia, ib, ImVec2(0, 0), ImVec2(1, 1), img);
-        else if (k == I_SCOPE) spyglass(dl, c, r, text);
-        else if (k == I_MAP) folded_map(dl, c, r, text);
-        else {  // (no picture: interact and throw, or the game's icons not read yet)
-            static const char *const label[I_N] = {"", "L3", ">", "<", "v", "R3", "", "+", "Y", "L", "ZL", "ZR", "X", "B", "A", "R", "", "^", "v", "<", ">", "B", "<", "-", "-"};
-            float fs = r * 0.9f;
-            ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, label[k]);
-            dl->AddText(font, fs, ImVec2(x - ts.x / 2, y - ts.y / 2), text, label[k]);
-        }
-        if (k == I_WEAPON || k == I_SHIELD || k == I_ARROWS) swap_arrows(dl, c, r, cyan);
+        draw_ghost_vector_icon(dl, font, k, c, r, is_on ? cyan : ivory, cyan, stroke);
     }
-    // the rune fan, while the power is held
+    ImU32 img = IM_COL32(239, 233, 213, (int)(220 * alpha));
+    (void)line; (void)text;
     pthread_mutex_lock(&t_lock);
     bool fo = fan_open;
     int n = fan_n, sel = fan_sel, items[8];
@@ -1149,11 +1508,13 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     load_touch_skin();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     Ctl c[32];
-    int n = icons_on ? (editing ? edit_bar(c) : 0) : layout(c);  // (the icon layout's controls: draw_icons)
+    int n = (map_touch_on ? map_layout(c) : ui_touch_mode ? ui_layout(c) : icons_on ? (editing ? edit_bar(c) : 0) : layout(c));  // (the icon layout's controls: draw_icons)
     uint64_t held = g_touch_buttons;
     float u = disp_h / 100.0f;
     float op = g_settings.touch_opacity > 0.05f ? g_settings.touch_opacity : 1.0f;
-    float alpha = (used || editing ? 1.0f : 0.6f) * op;
+    uint64_t idle_ms = SDL_GetTicks() - last_touch_ms;
+    float idle_fade = (!used || (!editing && !nfingers && idle_ms > 2500)) ? 0.45f : 1.0f;
+    float alpha = (editing ? 1.0f : idle_fade) * op;
     // Alpha values and idle fading are unchanged from the original touch controls.
     ImU32 fill = IM_COL32(20, 30, 33, (int)(40 * alpha)), fill_on = IM_COL32(45, 205, 235, (int)(120 * op));
     ImU32 line = IM_COL32(255, 255, 255, (int)(110 * alpha)), text = IM_COL32(240, 235, 219, (int)(200 * alpha));
@@ -1165,6 +1526,23 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         dl->AddText(font, fs, ImVec2(disp_w / 2 - ts.x / 2, 20 * u), IM_COL32(255, 255, 255, 230), tip);
     }
     if (icons_on) draw_icons(dl, font, alpha, op, fill, fill_on, line, text);
+    // Ghost pill styling for map_touch_on and ui_touch_mode corner pills
+    if (map_touch_on || ui_touch_mode) {
+        ImU32 m_ivory = IM_COL32(239, 233, 213, (int)(185 * alpha));
+        ImU32 m_cyan = IM_COL32(66, 215, 245, (int)(230 * op));
+        ImU32 m_fill = IM_COL32(10, 14, 16, (int)(14 * alpha));
+        ImU32 m_fill_on = IM_COL32(45, 205, 235, (int)(90 * op));
+        for (int i = 0; i < n; i++) {
+            bool on = c[i].bit >= 0 && c[i].bit < 16 && (held >> c[i].bit & 1);
+            float fs = c[i].h * 0.44f;
+            ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, c[i].label);
+            ImVec2 a(c[i].x - c[i].w / 2, c[i].y - c[i].h / 2), b(c[i].x + c[i].w / 2, c[i].y + c[i].h / 2);
+            dl->AddRectFilled(a, b, on ? m_fill_on : m_fill, c[i].h * 0.45f);
+            dl->AddRect(a, b, on ? m_cyan : m_ivory, c[i].h * 0.45f, 0, 1.5f);
+            dl->AddText(font, fs, ImVec2(c[i].x - ts.x / 2, c[i].y - ts.y / 2), on ? m_cyan : m_ivory, c[i].label);
+        }
+        return;
+    }
     for (int i = 0; i < n; i++) {
         bool bar = is_bar(c[i].bit);
         bool on = c[i].bit >= 0 && c[i].bit < 16 && (held >> c[i].bit & 1);
@@ -1211,13 +1589,21 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         else pos_of(s ? K_RSTICK : K_STICK, &rx, &ry);
         float cx = on ? stick[s].cx : rx, cy = on ? stick[s].cy : ry, kx = on ? stick[s].kx : cx, ky = on ? stick[s].ky : cy;
         pthread_mutex_unlock(&t_lock);
-        dl->AddCircleFilled(ImVec2(cx, cy), R, fill, 48);
-        if (!skin_image(dl, SKIN_STICK, ImVec2(cx - R, cy - R), ImVec2(cx + R, cy + R), line))
-            dl->AddCircle(ImVec2(cx, cy), R, line, 48, 0.3f * u);
-        float kr = R * 0.45f;
-        ImU32 knob = IM_COL32(255, 255, 255, (int)(on ? 120 * op : 70 * alpha));
-        if (!skin_image(dl, SKIN_KNOB, ImVec2(kx - kr, ky - kr), ImVec2(kx + kr, ky + kr), knob))
-            dl->AddCircleFilled(ImVec2(kx, ky), kr, on ? fill_on : IM_COL32(20, 30, 33, (int)(70 * alpha)), 32);
+        if (icons_on && s == 0) {
+            // Floating left stick: completely transparent (0% dark fill), thin warm-ivory ring + center dot
+            ImU32 s_ivory = IM_COL32(239, 233, 213, (int)(175 * alpha));
+            ImU32 s_cyan = IM_COL32(66, 215, 245, (int)(225 * op));
+            dl->AddCircle(ImVec2(cx, cy), R, s_ivory, 48, 1.5f);
+            dl->AddCircleFilled(ImVec2(kx, ky), fmaxf(4.0f, R * 0.14f), on ? s_cyan : s_ivory, 24);
+        } else {
+            dl->AddCircleFilled(ImVec2(cx, cy), R, fill, 48);
+            if (!skin_image(dl, SKIN_STICK, ImVec2(cx - R, cy - R), ImVec2(cx + R, cy + R), line))
+                dl->AddCircle(ImVec2(cx, cy), R, line, 48, 0.3f * u);
+            float kr = R * 0.45f;
+            ImU32 knob = IM_COL32(255, 255, 255, (int)(on ? 120 * op : 70 * alpha));
+            if (!skin_image(dl, SKIN_KNOB, ImVec2(kx - kr, ky - kr), ImVec2(kx + kr, ky + kr), knob))
+                dl->AddCircleFilled(ImVec2(kx, ky), kr, on ? fill_on : IM_COL32(20, 30, 33, (int)(70 * alpha)), 32);
+        }
     }
     int voice = editing ? 0 : coop_voice_touch_state();
     if (voice & VOICE_TOUCH_VISIBLE) {
