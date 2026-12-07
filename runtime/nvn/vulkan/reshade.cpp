@@ -603,18 +603,37 @@ static bool ensure_texture_allocated(VkCommandBuffer cb, TextureDef &td, uint32_
     TexBackend *d = &td.gpu_tex;
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = fmt;
     ci.extent = {tw, th, 1};
     ci.mipLevels = levels;
     ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (td.render_target || td.source_file.empty()) ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (td.render_target || td.source_file.empty()) {
+        ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkFormatProperties fp = {};
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            VkFormat fb = (fmt == VK_FORMAT_R16_SFLOAT || fmt == VK_FORMAT_R16G16_SFLOAT ||
+                           fmt == VK_FORMAT_R16G16B16A16_SFLOAT || fmt == VK_FORMAT_R32_SFLOAT ||
+                           fmt == VK_FORMAT_R32G32_SFLOAT || fmt == VK_FORMAT_R32G32B32A32_SFLOAT ||
+                           fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+                              ? VK_FORMAT_R16G16B16A16_SFLOAT
+                              : VK_FORMAT_R8G8B8A8_UNORM;
+            LOG("[reshade] warning: RT '%s' fmt %d lacks COLOR_ATTACHMENT_BIT, falling back to %d\n",
+                td.unique_name.c_str(), (int)fmt, (int)fb);
+            fmt = fb;
+        }
+    }
+    ci.format = fmt;
 
     VmaAllocationCreateInfo ai = {};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, nullptr) != VK_SUCCESS) return false;
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, nullptr) != VK_SUCCESS) {
+        LOG("[reshade] warning: vmaCreateImage failed for '%s' (%ux%u fmt=%d)\n",
+            td.unique_name.c_str(), tw, th, (int)fmt);
+        return false;
+    }
     d->format = fmt;
     d->width = tw;
     d->height = th;
@@ -1473,9 +1492,42 @@ void vk_reshade_shutdown(void) {
     g_initialized = false;
 }
 
+static void apply_clarity_stack_uniforms(CompiledEffect *fx, int profile) {
+    struct ClarityProfileVals {
+        float contrast, gamma, exposure, vibrance, saturation, dehaze, warmth, shoulder;
+        float shadow[3], highlight[3];
+    };
+    static const ClarityProfileVals kProfiles[5] = {
+        {1.10f, 1.02f, 0.02f, 0.18f, 1.05f, 0.16f, 0.02f, 0.16f, {0.492f, 0.500f, 0.512f}, {0.512f, 0.506f, 0.488f}},
+        {1.06f, 0.98f, 0.00f, 0.10f, 0.95f, 0.12f, 0.05f, 0.30f, {0.495f, 0.498f, 0.508f}, {0.520f, 0.508f, 0.482f}},
+        {1.16f, 1.00f, 0.01f, 0.22f, 1.08f, 0.20f, 0.00f, 0.14f, {0.496f, 0.500f, 0.506f}, {0.506f, 0.504f, 0.496f}},
+        {1.04f, 1.00f, 0.00f, 0.08f, 1.02f, 0.12f, 0.00f, 0.08f, {0.500f, 0.500f, 0.500f}, {0.500f, 0.500f, 0.500f}},
+        {1.07f, 1.04f, 0.04f, 0.26f, 1.08f, 0.10f, 0.03f, 0.12f, {0.500f, 0.504f, 0.510f}, {0.515f, 0.510f, 0.492f}},
+    };
+    if (!fx || profile < 1 || profile > 5) return;
+    const ClarityProfileVals &p = kProfiles[profile - 1];
+    for (auto &u : fx->uniforms) {
+        if (u.name == "ClarityContrast") u.fval[0] = p.contrast;
+        else if (u.name == "ClarityGamma") u.fval[0] = p.gamma;
+        else if (u.name == "ClarityExposure") u.fval[0] = p.exposure;
+        else if (u.name == "ClarityVibrance") u.fval[0] = p.vibrance;
+        else if (u.name == "ClaritySaturation") u.fval[0] = p.saturation;
+        else if (u.name == "ClarityDehaze") u.fval[0] = p.dehaze;
+        else if (u.name == "ClarityWarmth") u.fval[0] = p.warmth;
+        else if (u.name == "ClarityFilmicShoulder") u.fval[0] = p.shoulder;
+        else if (u.name == "ClarityShadowTint") { u.fval[0] = p.shadow[0]; u.fval[1] = p.shadow[1]; u.fval[2] = p.shadow[2]; }
+        else if (u.name == "ClarityHighlightTint") { u.fval[0] = p.highlight[0]; u.fval[1] = p.highlight[1]; u.fval[2] = p.highlight[2]; }
+        else continue;
+        if (u.offset + u.size <= fx->ubo_data.size()) {
+            size_t copy_bytes = std::min((size_t)u.size, (size_t)u.components * 4);
+            std::memcpy(fx->ubo_data.data() + u.offset, u.fval, copy_bytes);
+        }
+    }
+}
+
 bool vk_reshade_active(void) {
-    if (!g_settings.gfx_mods_enabled) return false;
-    if (g_settings.gfx_depth_debug) return true;
+    if (!g_settings.gfx_mods_enabled || g_settings.gfx_mods_bypass) return false;
+    if (g_settings.gfx_depth_debug || g_settings.gfx_clarity_stack > 0) return true;
     std::lock_guard<std::mutex> lk(g_mtx);
     if (!g_initialized) return false;
     for (const auto &t : g_preset.techniques) {
@@ -1485,7 +1537,7 @@ bool vk_reshade_active(void) {
 }
 
 bool vk_reshade_needs_depth(void) {
-    if (!g_settings.gfx_mods_enabled) return false;
+    if (!g_settings.gfx_mods_enabled || g_settings.gfx_mods_bypass) return false;
     if (g_settings.gfx_depth_debug) return true;
     std::lock_guard<std::mutex> lk(g_mtx);
     for (const auto &t : g_preset.techniques) {
@@ -1499,7 +1551,8 @@ bool vk_reshade_needs_depth(void) {
 VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend *depth_in,
                            uint32_t w, uint32_t h, TexBackend **out_tex) {
     if (out_tex) *out_tex = nullptr;
-    if (!g_settings.gfx_mods_enabled || !color_in || !color_in->image || !w || !h) return VK_NULL_HANDLE;
+    if (!g_settings.gfx_mods_enabled || g_settings.gfx_mods_bypass || !color_in || !color_in->image || !w || !h)
+        return VK_NULL_HANDLE;
 
     std::lock_guard<std::mutex> lk(g_mtx);
     if (!g_initialized) return VK_NULL_HANDLE;
@@ -1540,12 +1593,27 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
         run_list.push_back({"BOTW_DepthDebug", "BOTW_DepthDebug.fx", true});
     } else {
         run_list = g_preset.techniques;
+        if (g_settings.gfx_clarity_stack > 0 && g_settings.gfx_clarity_stack <= 5) {
+            bool has_clarity = false;
+            for (const auto &t : run_list) {
+                if (t.enabled && t.effect_file == "BOTW_Clarity.fx") { has_clarity = true; break; }
+            }
+            if (!has_clarity) run_list.push_back({"BOTW_Clarity", "BOTW_Clarity.fx", true});
+        }
     }
+
+    static uint32_t s_log_w = 0, s_log_h = 0;
+    static int s_log_p = -1, s_log_stack = -1, s_log_preset = -2;
+    bool log_techs = (w != s_log_w || h != s_log_h || g_settings.gfx_clarity_stack != s_log_stack ||
+                      g_preset.active_preset_idx != s_log_preset);
 
     for (const auto &entry : run_list) {
         if (!entry.enabled) continue;
         CompiledEffect *fx = get_or_compile_effect(entry.effect_file, w, h);
-        if (!fx || !fx->valid) continue;
+        if (!fx || !fx->valid) {
+            if (log_techs) LOG("[reshade] warning: skip invalid effect %s\n", entry.effect_file.c_str());
+            continue;
+        }
 
         for (auto &td : fx->textures) ensure_texture_allocated(cb, td, w, h, tex_dirs);
 
@@ -1553,11 +1621,18 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
         for (size_t i = 0; i < fx->techniques.size(); i++) {
             if (fx->techniques[i].name == entry.tech_name) { tech_idx = i; break; }
         }
-        if (tech_idx == (size_t)-1) continue;
+        if (tech_idx == (size_t)-1) {
+            if (log_techs) LOG("[reshade] warning: technique '%s' not found in %s\n", entry.tech_name.c_str(), entry.effect_file.c_str());
+            continue;
+        }
 
+        if (entry.effect_file == "BOTW_Clarity.fx" && g_settings.gfx_clarity_stack > 0) {
+            apply_clarity_stack_uniforms(fx, g_settings.gfx_clarity_stack);
+        }
         update_runtime_uniforms(fx);
         VkSpan ubo_span = fx->ubo_size ? vk_transient_copy(fx->ubo_data.data(), fx->ubo_size, 256) : VkSpan{};
 
+        int tech_rt_passes = 0, tech_bb_passes = 0;
         const CompiledTechnique &tech = fx->techniques[tech_idx];
         for (size_t pass_idx = 0; pass_idx < tech.passes.size(); pass_idx++) {
             const CompiledPass &pass = tech.passes[pass_idx];
@@ -1585,10 +1660,16 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
                     n_rt++;
                 }
             }
-            if (!n_rt) continue;
+            if (!n_rt) {
+                if (log_techs) LOG("[reshade] warning: %s pass %zu skipped (n_rt=0)\n", entry.tech_name.c_str(), pass_idx);
+                continue;
+            }
 
             VkPipeline pipe = get_or_create_pipeline(fx, tech_idx, pass_idx, n_rt, rt_fmts);
-            if (!pipe) continue;
+            if (!pipe) {
+                if (log_techs) LOG("[reshade] warning: %s pass %zu skipped (null pipeline)\n", entry.tech_name.c_str(), pass_idx);
+                continue;
+            }
 
             uint32_t pw = pass.viewport_width ? pass.viewport_width : rt_tex[0]->width;
             uint32_t ph = pass.viewport_height ? pass.viewport_height : rt_tex[0]->height;
@@ -1628,7 +1709,10 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
             ri.colorAttachmentCount = n_rt;
             ri.pColorAttachments = ca;
 
-            if (!vk_begin_rendering(cb, &ri, rt_fmts, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) continue;
+            if (!vk_begin_rendering(cb, &ri, rt_fmts, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) {
+                if (log_techs) LOG("[reshade] warning: %s pass %zu skipped (vk_begin_rendering failed)\n", entry.tech_name.c_str(), pass_idx);
+                continue;
+            }
 
             VkDescriptorSet sets[2] = {
                 vk_alloc_set(g_vk_rs.ubo_set_layout),
@@ -1693,24 +1777,29 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
                 ping_idx ^= 1;
                 ran_any = true;
                 active_passes++;
-            } else if (pass.generate_mipmaps) {
-                for (uint32_t r = 0; r < n_rt; r++) {
-                    if (rt_tex[r]->levels > 1) generate_mipmaps(cb, rt_tex[r]);
+                tech_bb_passes++;
+            } else {
+                tech_rt_passes++;
+                if (pass.generate_mipmaps) {
+                    for (uint32_t r = 0; r < n_rt; r++) {
+                        if (rt_tex[r]->levels > 1) generate_mipmaps(cb, rt_tex[r]);
+                    }
                 }
             }
+        }
+        if (log_techs) {
+            LOG("[reshade] %s@%s: %d RT + %d BB pass(es)\n",
+                entry.tech_name.c_str(), entry.effect_file.c_str(), tech_rt_passes, tech_bb_passes);
         }
     }
 
     g_last_frame_ns = t_now;
     if (!ran_any || !cur_dst_tex) return VK_NULL_HANDLE;
-    {
-        static uint32_t log_w, log_h;
-        static int log_p = -1;
-        if (w != log_w || h != log_h || active_passes != log_p) {
-            LOG("[reshade] active output: %dx%u, %d pass(es), view=%p\n",
-                (int)w, h, active_passes, (void *)cur_src_view);
-            log_w = w; log_h = h; log_p = active_passes;
-        }
+    if (log_techs || active_passes != s_log_p) {
+        LOG("[reshade] active output: %dx%u, %d BB pass(es), clarity_stack=%d, view=%p\n",
+            (int)w, h, active_passes, g_settings.gfx_clarity_stack, (void *)cur_src_view);
+        s_log_w = w; s_log_h = h; s_log_p = active_passes;
+        s_log_stack = g_settings.gfx_clarity_stack; s_log_preset = g_preset.active_preset_idx;
     }
     vk_full_barrier(cb);
     if (out_tex) *out_tex = cur_dst_tex;

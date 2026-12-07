@@ -138,6 +138,8 @@ typedef struct {
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
     // Graphics Mods (ReShade & BOTW Clarity, vulkan/reshade.cpp)
     bool gfx_mods_enabled;
+    bool gfx_mods_bypass;
+    int gfx_clarity_stack;  // 0=Off, 1=Serfrost, 2=Filmic, 3=Contrasty, 4=t3nka Neutral+, 5=CellHunter
     char gfx_mods_preset[128];
     bool gfx_depth_reversed;
     bool gfx_depth_upside_down;

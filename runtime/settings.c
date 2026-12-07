@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "config_hot.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -43,6 +44,8 @@ Settings g_settings = {
     .shadows = true,
     .coop_port = 47000,
     .gfx_mods_enabled = false,
+    .gfx_mods_bypass = false,
+    .gfx_clarity_stack = 0,
     .gfx_mods_preset = "Clarity_Serfrost.ini",
     .gfx_depth_reversed = true,
     .gfx_depth_upside_down = false,
@@ -285,6 +288,7 @@ void settings_load(void) {
     if (!g_have_defaults) g_defaults = g_settings, g_have_defaults = true;
     if (loaded) return;
     loaded = true;
+    config_hot_init();
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) return;
 #ifdef __ANDROID__
@@ -434,6 +438,8 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
         else if (!strcmp(key, "gfx_mods_enabled")) g_settings.gfx_mods_enabled = atoi(val) != 0;
+        else if (!strcmp(key, "gfx_mods_bypass")) g_settings.gfx_mods_bypass = atoi(val) != 0;
+        else if (!strcmp(key, "gfx_clarity_stack")) { int v = atoi(val); g_settings.gfx_clarity_stack = (v >= 0 && v <= 5) ? v : 0; }
         else if (!strcmp(key, "gfx_mods_preset")) snprintf(g_settings.gfx_mods_preset, sizeof g_settings.gfx_mods_preset, "%s", val);
         else if (!strcmp(key, "gfx_depth_reversed")) g_settings.gfx_depth_reversed = atoi(val) != 0;
         else if (!strcmp(key, "gfx_depth_upside_down")) g_settings.gfx_depth_upside_down = atoi(val) != 0;
@@ -551,7 +557,9 @@ static void settings_save_locked(void) {
             g_settings.coop_addr);
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
-    fprintf(f, "gfx_mods_enabled = %d\ngfx_mods_preset = %s\n", g_settings.gfx_mods_enabled ? 1 : 0, g_settings.gfx_mods_preset);
+    fprintf(f, "gfx_mods_enabled = %d\ngfx_mods_bypass = %d\ngfx_clarity_stack = %d\ngfx_mods_preset = %s\n",
+            g_settings.gfx_mods_enabled ? 1 : 0, g_settings.gfx_mods_bypass ? 1 : 0,
+            g_settings.gfx_clarity_stack, g_settings.gfx_mods_preset);
     fprintf(f, "gfx_depth_reversed = %d\ngfx_depth_upside_down = %d\ngfx_depth_far = %.1f\ngfx_depth_debug = %d\n",
             g_settings.gfx_depth_reversed ? 1 : 0, g_settings.gfx_depth_upside_down ? 1 : 0, g_settings.gfx_depth_far,
             g_settings.gfx_depth_debug ? 1 : 0);

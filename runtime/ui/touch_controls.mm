@@ -32,6 +32,7 @@
 #include "imgui.h"
 
 extern "C" {
+#include "config_hot.h"
 #include "settings.h"
 #include "paths.h"
 #include "touch_cam.h"
@@ -291,13 +292,18 @@ static int hit2(float x, float y, int *k) {
 }
 
 static int map_layout(Ctl *c) {
+    const UiHudConfig *hc = config_ui_hud();
     float u = disp_h / 100.0f;
-    float pw = 12.0f * u, ph = 5.5f * u;
-    c[0] = (Ctl){8.5f * u, 6.0f * u, 0, C_PAD_FALLBACK, "PAD", true, 9.0f * u, ph, -1};
-    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, map_popup_open ? "BACK" : "CLOSE", true, pw, ph, -1};
-    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 15.0f * u, 0, TB_Y, "LINK", true, pw, ph, -1};
-    c[3] = (Ctl){disp_w - 23.0f * u, disp_h - 15.0f * u, 0, TB_X, "PATH", true, pw, ph, -1};
-    return 4;
+    float pw = 11.5f * u, ph = 5.2f * u;
+    float cr = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
+    float py = disp_h - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
+    int n = 0;
+    c[n++] = (Ctl){disp_w - 6.0f * u, 6.0f * u, cr, TB_B, map_popup_open ? "BACK" : "CLOSE", false, 0, 0, -1};
+    if (hc->show_map_pills) {
+        c[n++] = (Ctl){disp_w - 8.5f * u, py, 0, TB_Y, "LINK", true, pw, ph, -1};
+        c[n++] = (Ctl){disp_w - 21.5f * u, py, 0, TB_X, "PATH", true, pw, ph, -1};
+    }
+    return n;
 }
 
 static bool map_wanted(void) {
@@ -306,14 +312,24 @@ static bool map_wanted(void) {
 }
 
 static int ui_layout(Ctl *c) {
+    const UiHudConfig *hc = config_ui_hud();
     float u = disp_h / 100.0f;
-    float pw = 11.5f * u, ph = 5.5f * u;
-    c[0] = (Ctl){8.5f * u, 6.0f * u, 0, C_PAD_FALLBACK, "PAD", true, 9.0f * u, ph, -1};
-    c[1] = (Ctl){disp_w - 9.0f * u, 6.0f * u, 0, TB_B, ui_touch_mode == 1 ? "BACK" : "CLOSE", true, pw, ph, -1};
-    if (ui_touch_mode == 1) return 2;  // Title screen: fallback pill + BACK pill
-    c[2] = (Ctl){disp_w - 9.0f * u, disp_h - 15.0f * u, 0, TB_Y, "SORT", true, pw, ph, -1};
-    c[3] = (Ctl){disp_w - 22.0f * u, disp_h - 15.0f * u, 0, TB_X, "ACT", true, pw, ph, -1};
-    return 4;
+    float pw = 11.5f * u, ph = 5.2f * u;
+    float cr = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
+    float py = disp_h - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
+    int n = 0;
+    if (ui_touch_mode == 1) {
+        if (hc->show_title_back_pill) {
+            c[n++] = (Ctl){disp_w - 6.0f * u, 6.0f * u, cr, TB_B, "BACK", false, 0, 0, -1};
+        }
+        return n;
+    }
+    c[n++] = (Ctl){disp_w - 6.0f * u, 6.0f * u, cr, TB_B, "CLOSE", false, 0, 0, -1};
+    if (hc->show_pause_pills) {
+        c[n++] = (Ctl){disp_w - 8.5f * u, py, 0, TB_Y, "SORT", true, pw, ph, -1};
+        c[n++] = (Ctl){disp_w - 21.5f * u, py, 0, TB_X, "ACT", true, pw, ph, -1};
+    }
+    return n;
 }
 
 static int ui_wanted(void) {
@@ -324,10 +340,12 @@ static int ui_wanted(void) {
 }
 
 static float ui_header_y(void) {
+    const UiHudConfig *hc = config_ui_hud();
     float rx, ry, rw, rh;
     widescreen_ui_rect(disp_w, disp_h, &rx, &ry, &rw, &rh);
     float y = ry + 0.15f * rh;
-    return y < disp_h * 0.14f ? disp_h * 0.14f : y;
+    float min_y = disp_h * (hc->header_bar_frac > 0.02f ? hc->header_bar_frac : 0.14f);
+    return y < min_y ? min_y : y;
 }
 static void ui_queue_step(int bit, uint64_t delay_ms) {
     if (ui_step_n >= 16) return;
@@ -416,7 +434,10 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
             g_touch_ry = 0;
             return;
         }
-        float sens = g_settings.map_pan_sens > 0.1f ? g_settings.map_pan_sens : 1.0f;
+        const UiHudConfig *hc = config_ui_hud();
+        float sens = (g_settings.map_pan_sens > 0.1f ? g_settings.map_pan_sens : 1.0f) *
+                     (hc->map_pan_gain > 0.1f ? hc->map_pan_gain : 1.0f);
+        float dz = hc->map_pan_deadzone_bypass >= 0.0f && hc->map_pan_deadzone_bypass < 0.9f ? hc->map_pan_deadzone_bypass : 0.45f;
         if (map_pan_dx == 0 && map_pan_dy == 0) {
             uint64_t now_ms = SDL_GetTicks();
             if (now_ms < map_inertia_until) {
@@ -429,7 +450,7 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
                     map_inertia_until = 0;
                     g_touch_lx = g_touch_ly = 0;
                 } else {
-                    float out = fminf(1.0f, 0.45f + 0.55f * m);
+                    float out = fminf(1.0f, dz + (1.0f - dz) * m);
                     float k = out / m;
                     g_touch_lx = (int32_t)(map_pan_vx * k * 32767);
                     g_touch_ly = (int32_t)(map_pan_vy * k * 32767);
@@ -447,7 +468,7 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
             map_pan_vx = vx;
             map_pan_vy = vy;
             float m = hypotf(vx, vy);
-            float out = m < 0.005f ? 0 : fminf(1.0f, 0.45f + 0.55f * m);
+            float out = m < 0.005f ? 0 : fminf(1.0f, dz + (1.0f - dz) * m);
             float k = m > 0 ? out / m : 0;
             g_touch_lx = (int32_t)(vx * k * 32767);
             g_touch_ly = (int32_t)(vy * k * 32767);
@@ -1097,7 +1118,8 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                     map_inertia_until = 0;
                     map_pan_vx = map_pan_vy = 0;
                 } else if (!map_popup_open && hypotf(map_pan_vx, map_pan_vy) > 0.25f) {
-                    map_inertia_until = now + 200;
+                    const UiHudConfig *hc = config_ui_hud();
+                    map_inertia_until = now + (uint64_t)(hc->map_inertia_ms > 0 ? hc->map_inertia_ms : 0);
                 } else {
                     map_pan_vx = map_pan_vy = 0;
                     g_touch_lx = g_touch_ly = 0;
@@ -1453,11 +1475,13 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
     for (int i = 0; i < nfingers; i++)
         if (fingers[i].ctl >= C_ICON && fingers[i].ctl < C_ICON + I_N) pressed |= 1u << (fingers[i].ctl - C_ICON);
     pthread_mutex_unlock(&t_lock);
-    ImU32 ivory = IM_COL32(239, 233, 213, (int)(205 * alpha));
-    ImU32 cyan = IM_COL32(66, 215, 245, (int)(235 * op));
-    ImU32 ghost_fill = IM_COL32(10, 14, 16, (int)(14 * alpha));  // ~5% dark tint on right-side buttons only
-    ImU32 cyan_fill = IM_COL32(45, 205, 235, (int)(95 * op));
-    float stroke = 1.5f;
+    const UiHudConfig *hc = config_ui_hud();
+    ImU32 ivory = IM_COL32(hc->ivory_r, hc->ivory_g, hc->ivory_b, (int)(205 * alpha));
+    ImU32 cyan = IM_COL32(hc->cyan_r, hc->cyan_g, hc->cyan_b, (int)(235 * op));
+    int fill_a = (int)(fmaxf(0.0f, fminf(255.0f, (float)hc->right_fill_alpha)) * alpha);
+    ImU32 ghost_fill = IM_COL32(10, 14, 16, fill_a);
+    ImU32 cyan_fill = IM_COL32(hc->cyan_r, hc->cyan_g, hc->cyan_b, (int)(fmaxf(0.0f, fminf(255.0f, (float)hc->cyan_fill_alpha)) * op));
+    float stroke = hc->stroke_width > 0.4f ? hc->stroke_width : 1.5f;
     for (int k = 0; k < I_N; k++) {
         if (k == I_MOVE || !shown2(k)) continue;
         float x, y, r = radius2(k);
@@ -1531,8 +1555,12 @@ static void draw_icons(ImDrawList *dl, ImFont *font, float alpha, float op, ImU3
     (void)op;
 }
 
+extern "C" bool touch_controls_get_pad_fallback(void) { return pad_fallback_on; }
+extern "C" void touch_controls_set_pad_fallback(bool on) { pad_fallback_on = on; }
+
 // Drawn with the in-game overlay (ui/menu.mm menu_render), between ImGui's NewFrame and Render.
 extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
+    const UiHudConfig *hc = config_ui_hud();
     disp_w = display.x, disp_h = display.y;
     last_draw_ms = SDL_GetTicks();
     mode_check();
@@ -1550,7 +1578,8 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         hud_fade_alpha = 0.0f;
         return;
     }
-    if (icons_on && !editing) hud_fade_alpha = fminf(1.0f, hud_fade_alpha + dt_fade / 0.35f);
+    float fade_s = hc->fade_in_ms > 10 ? (float)hc->fade_in_ms / 1000.0f : 0.35f;
+    if (icons_on && !editing) hud_fade_alpha = fminf(1.0f, hud_fade_alpha + dt_fade / fade_s);
     else hud_fade_alpha = editing ? 1.0f : 0.0f;
     load_touch_skin();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
@@ -1560,7 +1589,9 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     float u = disp_h / 100.0f;
     float op = g_settings.touch_opacity > 0.05f ? g_settings.touch_opacity : 1.0f;
     uint64_t idle_ms = SDL_GetTicks() - last_touch_ms;
-    float idle_fade = (!used || (!editing && !nfingers && idle_ms > 2500)) ? 0.45f : 1.0f;
+    uint64_t idle_thr = hc->idle_fade_ms > 0 ? (uint64_t)hc->idle_fade_ms : 2500;
+    float idle_a = hc->idle_fade_alpha > 0.05f ? hc->idle_fade_alpha : 0.45f;
+    float idle_fade = (!used || (!editing && !nfingers && idle_ms > idle_thr)) ? idle_a : 1.0f;
     float alpha = (editing ? 1.0f : idle_fade) * op * (icons_on ? hud_fade_alpha : 1.0f);
     float op_eff = op * (icons_on ? hud_fade_alpha : 1.0f);
     // Alpha values and idle fading are unchanged from the original touch controls.
@@ -1574,20 +1605,32 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         dl->AddText(font, fs, ImVec2(disp_w / 2 - ts.x / 2, 20 * u), IM_COL32(255, 255, 255, 230), tip);
     }
     if (icons_on) draw_icons(dl, font, alpha, op_eff, fill, fill_on, line, text);
-    // Ghost pill styling for map_touch_on and ui_touch_mode corner pills
+    // Ghost pill & compact circular X styling for map_touch_on and ui_touch_mode
     if (map_touch_on || ui_touch_mode) {
-        ImU32 m_ivory = IM_COL32(239, 233, 213, (int)(185 * alpha));
-        ImU32 m_cyan = IM_COL32(66, 215, 245, (int)(230 * op));
-        ImU32 m_fill = IM_COL32(10, 14, 16, (int)(14 * alpha));
-        ImU32 m_fill_on = IM_COL32(45, 205, 235, (int)(90 * op));
+        ImU32 m_ivory = IM_COL32(hc->ivory_r, hc->ivory_g, hc->ivory_b, (int)(185 * alpha));
+        ImU32 m_cyan = IM_COL32(hc->cyan_r, hc->cyan_g, hc->cyan_b, (int)(230 * op));
+        int fill_a = (int)(fmaxf(0.0f, fminf(255.0f, (float)hc->right_fill_alpha)) * alpha);
+        ImU32 m_fill = IM_COL32(10, 14, 16, fill_a);
+        ImU32 m_fill_on = IM_COL32(hc->cyan_r, hc->cyan_g, hc->cyan_b, (int)(fmaxf(0.0f, fminf(255.0f, (float)hc->cyan_fill_alpha)) * op));
+        float st = hc->stroke_width > 0.4f ? hc->stroke_width : 1.5f;
         for (int i = 0; i < n; i++) {
             bool on = c[i].bit >= 0 && c[i].bit < 16 && (held >> c[i].bit & 1);
-            float fs = c[i].h * 0.44f;
-            ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, c[i].label);
-            ImVec2 a(c[i].x - c[i].w / 2, c[i].y - c[i].h / 2), b(c[i].x + c[i].w / 2, c[i].y + c[i].h / 2);
-            dl->AddRectFilled(a, b, on ? m_fill_on : m_fill, c[i].h * 0.45f);
-            dl->AddRect(a, b, on ? m_cyan : m_ivory, c[i].h * 0.45f, 0, 1.5f);
-            dl->AddText(font, fs, ImVec2(c[i].x - ts.x / 2, c[i].y - ts.y / 2), on ? m_cyan : m_ivory, c[i].label);
+            if (!c[i].rect) {
+                ImVec2 ctr(c[i].x, c[i].y);
+                float r = c[i].r;
+                dl->AddCircleFilled(ctr, r, on ? m_fill_on : m_fill, 32);
+                dl->AddCircle(ctr, r, on ? m_cyan : m_ivory, 32, st);
+                float xr = r * 0.36f;
+                dl->AddLine(ImVec2(ctr.x - xr, ctr.y - xr), ImVec2(ctr.x + xr, ctr.y + xr), on ? m_cyan : m_ivory, st);
+                dl->AddLine(ImVec2(ctr.x - xr, ctr.y + xr), ImVec2(ctr.x + xr, ctr.y - xr), on ? m_cyan : m_ivory, st);
+            } else {
+                float fs = c[i].h * 0.44f;
+                ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, c[i].label);
+                ImVec2 a(c[i].x - c[i].w / 2, c[i].y - c[i].h / 2), b(c[i].x + c[i].w / 2, c[i].y + c[i].h / 2);
+                dl->AddRectFilled(a, b, on ? m_fill_on : m_fill, c[i].h * 0.45f);
+                dl->AddRect(a, b, on ? m_cyan : m_ivory, c[i].h * 0.45f, 0, st);
+                dl->AddText(font, fs, ImVec2(c[i].x - ts.x / 2, c[i].y - ts.y / 2), on ? m_cyan : m_ivory, c[i].label);
+            }
         }
         return;
     }

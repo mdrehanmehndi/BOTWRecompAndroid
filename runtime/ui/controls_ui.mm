@@ -12,9 +12,14 @@
 #include "ui_theme.h"
 
 extern "C" {
+#include "../config_hot.h"
 #include "../input_bind.h"
 #include "../settings.h"
 #include "../touch_cam.h"
+#ifdef __ANDROID__
+bool touch_controls_get_pad_fallback(void);
+void touch_controls_set_pad_fallback(bool on);
+#endif
 }
 
 static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_left) {
@@ -150,6 +155,14 @@ static void touch_layout_draw(void) {
                    "Each stick starts anywhere on its half of the screen, not only in the lower part. The buttons stay in "
                    "front."))
         settings_save();
+    {
+        bool pad_fb = touch_controls_get_pad_fallback();
+        if (opt_toggle("Emergency Classic Pad Fallback", &pad_fb, false,
+                       "Temporarily restores full Classic Switch buttons on menus/map if a popup needs them."))
+            touch_controls_set_pad_fallback(pad_fb);
+    }
+    if (opt_button("Reload Config (JSON)", "Hot-reloads config/ui_hud.json and config/widescreen.json.", "Reload"))
+        config_hot_reload();
     opt_group_end();
 }
 #endif

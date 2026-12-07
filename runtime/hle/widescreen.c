@@ -586,8 +586,9 @@ void widescreen_map_seen(void) {
 
 bool widescreen_map_open(float wide) {
     extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 3) && widescreen_in_menu();
+    return framepace_paused() && shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 3) && widescreen_in_menu();
 }
 
 bool widescreen_is_map_active(void) {

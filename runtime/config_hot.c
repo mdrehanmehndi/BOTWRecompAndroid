@@ -1,0 +1,281 @@
+#include "config_hot.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "rt.h"
+
+static UiHudConfig g_ui_cfg;
+static WidescreenConfig g_ws_cfg;
+static bool g_cfg_inited;
+
+static void set_ui_defaults(UiHudConfig *c) {
+    c->ghost_alpha = 1.0f;
+    c->idle_fade_alpha = 0.45f;
+    c->idle_fade_ms = 2500;
+    c->fade_in_ms = 350;
+    c->stroke_width = 1.5f;
+    c->right_fill_alpha = 14;
+    c->cyan_fill_alpha = 95;
+    c->ivory_r = 239;
+    c->ivory_g = 233;
+    c->ivory_b = 213;
+    c->cyan_r = 66;
+    c->cyan_g = 215;
+    c->cyan_b = 245;
+    c->map_pan_gain = 3.5f;
+    c->map_pan_deadzone_bypass = 0.45f;
+    c->map_inertia_ms = 200;
+    c->header_bar_frac = 0.15f;
+    c->show_map_pills = true;
+    c->show_pause_pills = true;
+    c->show_title_back_pill = true;
+    c->pill_bottom_offset_u = 19.5f;
+    c->close_btn_radius_u = 2.6f;
+}
+
+static void set_ws_defaults(WidescreenConfig *c) {
+    c->map_bottom_guide_lift = 32.0f;
+    c->map_top_bar_y_offset = 0.0f;
+    c->map_backdrop_min_w = 1490.0f;
+    c->map_backdrop_min_h = 600.0f;
+    c->dimmer_min_w = 1200.0f;
+    c->dimmer_min_h = 560.0f;
+    c->dimmer_max_center_x = 40.0f;
+    c->title_cover_min_w = 600.0f;
+    c->title_cover_min_h = 480.0f;
+    c->loading_band_y_thresh = 350.0f;
+    c->hud_suppressed_fade_alpha = 0.85f;
+    c->n_extra_backdrop_hashes = 0;
+}
+
+static char *read_all_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 262144) {
+        fclose(f);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[n] = '\0';
+    return buf;
+}
+
+static const char *find_json_val(const char *json, const char *key) {
+    char pat[96];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static void json_float(const char *json, const char *key, float *dst, float lo, float hi) {
+    const char *v = find_json_val(json, key);
+    if (!v) return;
+    char *end = NULL;
+    float f = strtof(v, &end);
+    if (end != v) {
+        if (f < lo) f = lo;
+        if (f > hi) f = hi;
+        *dst = f;
+    }
+}
+
+static void json_int(const char *json, const char *key, int *dst, int lo, int hi) {
+    const char *v = find_json_val(json, key);
+    if (!v) return;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end != v) {
+        if (n < lo) n = lo;
+        if (n > hi) n = hi;
+        *dst = (int)n;
+    }
+}
+
+static void json_bool(const char *json, const char *key, bool *dst) {
+    const char *v = find_json_val(json, key);
+    if (!v) return;
+    if (!strncmp(v, "true", 4)) *dst = true;
+    else if (!strncmp(v, "false", 5)) *dst = false;
+}
+
+static void write_ui_defaults_if_missing(const char *path, const UiHudConfig *c) {
+    FILE *chk = fopen(path, "rb");
+    if (chk) { fclose(chk); return; }
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f,
+            "{\n"
+            "  \"ghost_alpha\": %.2f,\n"
+            "  \"idle_fade_alpha\": %.2f,\n"
+            "  \"idle_fade_ms\": %d,\n"
+            "  \"fade_in_ms\": %d,\n"
+            "  \"stroke_width\": %.2f,\n"
+            "  \"right_fill_alpha\": %d,\n"
+            "  \"cyan_fill_alpha\": %d,\n"
+            "  \"ivory_r\": %d,\n"
+            "  \"ivory_g\": %d,\n"
+            "  \"ivory_b\": %d,\n"
+            "  \"cyan_r\": %d,\n"
+            "  \"cyan_g\": %d,\n"
+            "  \"cyan_b\": %d,\n"
+            "  \"map_pan_gain\": %.2f,\n"
+            "  \"map_pan_deadzone_bypass\": %.2f,\n"
+            "  \"map_inertia_ms\": %d,\n"
+            "  \"header_bar_frac\": %.2f,\n"
+            "  \"show_map_pills\": %s,\n"
+            "  \"show_pause_pills\": %s,\n"
+            "  \"show_title_back_pill\": %s,\n"
+            "  \"pill_bottom_offset_u\": %.2f,\n"
+            "  \"close_btn_radius_u\": %.2f\n"
+            "}\n",
+            c->ghost_alpha, c->idle_fade_alpha, c->idle_fade_ms, c->fade_in_ms,
+            c->stroke_width, c->right_fill_alpha, c->cyan_fill_alpha,
+            c->ivory_r, c->ivory_g, c->ivory_b, c->cyan_r, c->cyan_g, c->cyan_b,
+            c->map_pan_gain, c->map_pan_deadzone_bypass, c->map_inertia_ms,
+            c->header_bar_frac,
+            c->show_map_pills ? "true" : "false",
+            c->show_pause_pills ? "true" : "false",
+            c->show_title_back_pill ? "true" : "false",
+            c->pill_bottom_offset_u, c->close_btn_radius_u);
+    fclose(f);
+}
+
+static void write_ws_defaults_if_missing(const char *path, const WidescreenConfig *c) {
+    FILE *chk = fopen(path, "rb");
+    if (chk) { fclose(chk); return; }
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f,
+            "{\n"
+            "  \"map_bottom_guide_lift\": %.1f,\n"
+            "  \"map_top_bar_y_offset\": %.1f,\n"
+            "  \"map_backdrop_min_w\": %.1f,\n"
+            "  \"map_backdrop_min_h\": %.1f,\n"
+            "  \"dimmer_min_w\": %.1f,\n"
+            "  \"dimmer_min_h\": %.1f,\n"
+            "  \"dimmer_max_center_x\": %.1f,\n"
+            "  \"title_cover_min_w\": %.1f,\n"
+            "  \"title_cover_min_h\": %.1f,\n"
+            "  \"loading_band_y_thresh\": %.1f,\n"
+            "  \"hud_suppressed_fade_alpha\": %.2f,\n"
+            "  \"extra_backdrop_hashes\": []\n"
+            "}\n",
+            c->map_bottom_guide_lift, c->map_top_bar_y_offset,
+            c->map_backdrop_min_w, c->map_backdrop_min_h,
+            c->dimmer_min_w, c->dimmer_min_h, c->dimmer_max_center_x,
+            c->title_cover_min_w, c->title_cover_min_h,
+            c->loading_band_y_thresh, c->hud_suppressed_fade_alpha);
+    fclose(f);
+}
+
+static void parse_extra_hashes(const char *json, WidescreenConfig *c) {
+    const char *v = find_json_val(json, "extra_backdrop_hashes");
+    if (!v || *v != '[') return;
+    const char *end = strchr(v, ']');
+    if (!end) return;
+    c->n_extra_backdrop_hashes = 0;
+    const char *p = v + 1;
+    while (p < end && c->n_extra_backdrop_hashes < 16) {
+        const char *q1 = strchr(p, '"');
+        if (!q1 || q1 >= end) break;
+        const char *q2 = strchr(q1 + 1, '"');
+        if (!q2 || q2 >= end) break;
+        uint64_t h = strtoull(q1 + 1, NULL, 16);
+        if (h) c->extra_backdrop_hashes[c->n_extra_backdrop_hashes++] = h;
+        p = q2 + 1;
+    }
+}
+
+void config_hot_reload(void) {
+    mkdir("config", 0755);
+    UiHudConfig ui;
+    WidescreenConfig ws;
+    set_ui_defaults(&ui);
+    set_ws_defaults(&ws);
+
+    write_ui_defaults_if_missing("config/ui_hud.json", &ui);
+    write_ws_defaults_if_missing("config/widescreen.json", &ws);
+
+    char *ujson = read_all_text("config/ui_hud.json");
+    if (ujson) {
+        json_float(ujson, "ghost_alpha", &ui.ghost_alpha, 0.05f, 1.0f);
+        json_float(ujson, "idle_fade_alpha", &ui.idle_fade_alpha, 0.05f, 1.0f);
+        json_int(ujson, "idle_fade_ms", &ui.idle_fade_ms, 200, 30000);
+        json_int(ujson, "fade_in_ms", &ui.fade_in_ms, 0, 2000);
+        json_float(ujson, "stroke_width", &ui.stroke_width, 0.5f, 4.0f);
+        json_int(ujson, "right_fill_alpha", &ui.right_fill_alpha, 0, 120);
+        json_int(ujson, "cyan_fill_alpha", &ui.cyan_fill_alpha, 10, 255);
+        json_int(ujson, "ivory_r", &ui.ivory_r, 0, 255);
+        json_int(ujson, "ivory_g", &ui.ivory_g, 0, 255);
+        json_int(ujson, "ivory_b", &ui.ivory_b, 0, 255);
+        json_int(ujson, "cyan_r", &ui.cyan_r, 0, 255);
+        json_int(ujson, "cyan_g", &ui.cyan_g, 0, 255);
+        json_int(ujson, "cyan_b", &ui.cyan_b, 0, 255);
+        json_float(ujson, "map_pan_gain", &ui.map_pan_gain, 0.5f, 10.0f);
+        json_float(ujson, "map_pan_deadzone_bypass", &ui.map_pan_deadzone_bypass, 0.0f, 0.8f);
+        json_int(ujson, "map_inertia_ms", &ui.map_inertia_ms, 0, 1000);
+        json_float(ujson, "header_bar_frac", &ui.header_bar_frac, 0.05f, 0.35f);
+        json_bool(ujson, "show_map_pills", &ui.show_map_pills);
+        json_bool(ujson, "show_pause_pills", &ui.show_pause_pills);
+        json_bool(ujson, "show_title_back_pill", &ui.show_title_back_pill);
+        json_float(ujson, "pill_bottom_offset_u", &ui.pill_bottom_offset_u, 4.0f, 35.0f);
+        json_float(ujson, "close_btn_radius_u", &ui.close_btn_radius_u, 1.5f, 6.0f);
+        free(ujson);
+    }
+
+    char *wjson = read_all_text("config/widescreen.json");
+    if (wjson) {
+        json_float(wjson, "map_bottom_guide_lift", &ws.map_bottom_guide_lift, -100.0f, 150.0f);
+        json_float(wjson, "map_top_bar_y_offset", &ws.map_top_bar_y_offset, -100.0f, 100.0f);
+        json_float(wjson, "map_backdrop_min_w", &ws.map_backdrop_min_w, 600.0f, 3000.0f);
+        json_float(wjson, "map_backdrop_min_h", &ws.map_backdrop_min_h, 300.0f, 2000.0f);
+        json_float(wjson, "dimmer_min_w", &ws.dimmer_min_w, 600.0f, 3000.0f);
+        json_float(wjson, "dimmer_min_h", &ws.dimmer_min_h, 300.0f, 2000.0f);
+        json_float(wjson, "dimmer_max_center_x", &ws.dimmer_max_center_x, 1.0f, 300.0f);
+        json_float(wjson, "title_cover_min_w", &ws.title_cover_min_w, 300.0f, 2000.0f);
+        json_float(wjson, "title_cover_min_h", &ws.title_cover_min_h, 300.0f, 2000.0f);
+        json_float(wjson, "loading_band_y_thresh", &ws.loading_band_y_thresh, 200.0f, 360.0f);
+        json_float(wjson, "hud_suppressed_fade_alpha", &ws.hud_suppressed_fade_alpha, 0.1f, 1.0f);
+        parse_extra_hashes(wjson, &ws);
+        free(wjson);
+    }
+
+    g_ui_cfg = ui;
+    g_ws_cfg = ws;
+    g_cfg_inited = true;
+    LOG("[config_hot] loaded config/ui_hud.json & config/widescreen.json (lift=%.1f, pan_gain=%.2f)\n",
+        ws.map_bottom_guide_lift, ui.map_pan_gain);
+}
+
+void config_hot_init(void) {
+    if (!g_cfg_inited) config_hot_reload();
+}
+
+const UiHudConfig *config_ui_hud(void) {
+    if (!g_cfg_inited) config_hot_reload();
+    return &g_ui_cfg;
+}
+
+const WidescreenConfig *config_widescreen(void) {
+    if (!g_cfg_inited) config_hot_reload();
+    return &g_ws_cfg;
+}

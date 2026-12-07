@@ -34,6 +34,7 @@ extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on thi
 #endif
 
 extern "C" {
+#include "../config_hot.h"
 #include "../hle.h"
 #include "../settings.h"
 #include "menu.h"
@@ -899,6 +900,13 @@ static void tab_display(void) {
                "Applies ReShade (.fx) or built-in BOTW Clarity color grading to the 3D scene before upscaling "
                "and before the HUD / touch controls.");
     if (g_settings.gfx_mods_enabled) {
+        if (opt_toggle("Bypass Graphics Mods (Before/After)", &g_settings.gfx_mods_bypass, false,
+                       "Temporarily bypasses all ReShade and Clarity passes for instant Before/After comparison."))
+            settings_save();
+        static const char *clarity_stack_opts[] = {"Off", "Serfrost", "Filmic", "Contrasty", "t3nka Neutral+", "CellHunter"};
+        if (opt_choice("Stack BOTW Clarity", &g_settings.gfx_clarity_stack, clarity_stack_opts, 6, 0,
+                       "Stacks built-in Cemu BOTW Clarity grading on top of any active ReShade preset."))
+            settings_save();
         const char *rs_err = vk_reshade_last_error();
         if (rs_err && *rs_err) opt_info("Last shader error", "", rs_err);
         int np = vk_reshade_preset_count();
@@ -956,7 +964,11 @@ static void tab_display(void) {
         }
         if (opt_button("Save preset", "Writes the current technique toggles and slider values back to the active .ini.", "Save"))
             vk_reshade_save_preset();
+        if (opt_button("Reload Shaders", "Re-scans reshade/Shaders/*.fx and Presets/*.ini without restarting.", "Reload"))
+            vk_reshade_reload();
     }
+    if (opt_button("Reload Config (JSON)", "Hot-reloads config/ui_hud.json and config/widescreen.json.", "Reload"))
+        config_hot_reload();
 #endif
     opt_end();
 }

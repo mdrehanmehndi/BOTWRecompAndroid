@@ -24,6 +24,7 @@
 #include "job_queue.h"
 #include "../../hle.h"
 #include "../../kernel.h"
+#include "../../config_hot.h"
 #include "shaders.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
@@ -5587,9 +5588,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 float ry0 = pane ? f[23] + f[21] * (f[135] - f[133]) : 0, ry1 = pane ? f[23] + f[21] * f[135] : 0;
                 if (rx0 > rx1) { float t = rx0; rx0 = rx1; rx1 = t; }
                 if (ry0 > ry1) { float t = ry0; ry0 = ry1; ry1 = t; }
+                const WidescreenConfig *ws = config_widescreen();
                 bool title_art = !cropped && framepace_on_title() && pane && (adapted || fixed) &&
                                  isfinite(rx0) && isfinite(rx1) && isfinite(ry0) && isfinite(ry1) &&
-                                 (rx1 - rx0) >= 600.0f && (ry1 - ry0) >= 480.0f;
+                                 (rx1 - rx0) >= ws->title_cover_min_w && (ry1 - ry0) >= ws->title_cover_min_h;
                 if (title_art) {
                     // Title Screen artwork slides on 7:5: 1:1 aspect-preserving cover-fill (zero black bars, zero stretching),
                     // keeping Zelda logo and Continue/New Game buttons untouched at 1:1.
@@ -5623,12 +5625,17 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     // Preserve full-height covers (fades, blurred pause world, vignettes, scanlines, 4542-wide dimmers)
                     // while leaving scope unstretched so present_crop letterboxes it cleanly.
                     extern void widescreen_loading_or_fade_seen(void);
-                    bool pause_dimmer = framepace_in_menu() && !widescreen_map_open(g) && f[132] >= 1200.0f &&
-                                        f[133] >= 600.0f && fabsf(f[19]) < 40.0f;
-                    bool is_backdrop = pane && (g_wide_backdrop || pause_dimmer) && fabsf(f[19]) < 40.0f &&
-                                       (full_width_pane(f) || tall_full_cover(f) ||
+                    bool extra_hash = false;
+                    for (int hi = 0; hi < ws->n_extra_backdrop_hashes; hi++)
+                        if (g_cur_fs_hash == ws->extra_backdrop_hashes[hi]) { extra_hash = true; break; }
+                    bool menu_dimmer = (framepace_in_menu() || framepace_on_title()) && !widescreen_map_open(g) &&
+                                       f[132] >= ws->dimmer_min_w && f[133] >= ws->dimmer_min_h &&
+                                       fabsf(f[19]) <= ws->dimmer_max_center_x;
+                    bool is_backdrop = pane && (g_wide_backdrop || menu_dimmer || extra_hash) &&
+                                       fabsf(f[19]) <= ws->dimmer_max_center_x &&
+                                       (full_width_pane(f) || tall_full_cover(f) || menu_dimmer || extra_hash ||
                                         g_cur_fs_hash == 0xc94630386244616eull || g_cur_fs_hash == 0xd4fa32dabc35066cull);
-                    bool is_cover = !cropped && pane && (tall_full_cover(f) || pause_dimmer);
+                    bool is_cover = !cropped && pane && (tall_full_cover(f) || menu_dimmer || extra_hash);
                     // Full-width edge bands (e.g. loading screen cream header & black footer) extend their outer edge to +-360/g.
                     float y_lo = 0, y_hi = 0, e_need = 0;
                     bool band_cand = !cropped && !widescreen_map_open(g) && pane && (adapted || fixed) && full_width_pane(f) &&
@@ -5638,10 +5645,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         y_lo = f[23] + f[21] * (f[135] - f[133]);
                         y_hi = f[23] + f[21] * f[135];
                     }
-                    bool top_band = band_cand && isfinite(y_lo) && isfinite(y_hi) && y_hi >= 350.0f &&
-                                    y_lo > -350.0f && y_lo < 359.5f;
-                    bool bot_band = band_cand && isfinite(y_lo) && isfinite(y_hi) && y_lo <= -350.0f &&
-                                    y_hi < 350.0f && y_hi > -359.5f;
+                    float yt = ws->loading_band_y_thresh;
+                    bool top_band = band_cand && isfinite(y_lo) && isfinite(y_hi) && y_hi >= yt &&
+                                    y_lo > -yt && y_lo < 359.5f;
+                    bool bot_band = band_cand && isfinite(y_lo) && isfinite(y_hi) && y_lo <= -yt &&
+                                    y_hi < yt && y_hi > -359.5f;
                     if (top_band || bot_band) e_need = 360.0f / g - (top_band ? y_hi : -y_lo);
                     if (pane && (adapted || fixed) && (is_backdrop || is_cover)) {
                         panefix_log(is_cover ? "tall-full-cover" : "tall-backdrop", f);
@@ -5650,7 +5658,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             widescreen_band_seen();
                             if (!g_wide_backdrop && st.ubuf[1][0].addr && st.ubuf[1][0].size >= 16) {
                                 const float *fc = (const float *)(uintptr_t)st.ubuf[1][0].addr;
-                                if (fc[0] < 0.02f && fc[1] < 0.02f && fc[2] < 0.02f && fc[3] > 0.85f)
+                                if (fc[0] < 0.02f && fc[1] < 0.02f && fc[2] < 0.02f && fc[3] > ws->hud_suppressed_fade_alpha)
                                     widescreen_loading_or_fade_seen();
                             }
                         }
@@ -5692,18 +5700,19 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                         isfinite(my_lo) && isfinite(my_hi);
                             bool map_top_bar = hbar && my_hi >= 260.0f && my_lo > -200.0f;
                             bool map_bot_bar = hbar && my_lo <= -260.0f && my_hi < 200.0f;
-                            bool map_bg = (f[132] >= 1490.0f && f[133] >= 600.0f) ||
+                            bool map_bg = (f[132] >= ws->map_backdrop_min_w && f[133] >= ws->map_backdrop_min_h) ||
                                           (full_width_pane(f) && f[133] >= 719.0f) ||
                                           (g_wide_backdrop && full_width_pane(f));
-                            bool map_modal = fabsf(f[19]) < 80.0f && f[132] >= 800.0f && f[133] >= 400.0f &&
-                                             !(f[132] >= 1490.0f || f[133] >= 719.0f);
-                            bool map_corner_gauge = fabsf(lx) >= 515.0f && ly <= -140.0f && ly >= -290.0f && f[132] <= 320.0f;
+                            bool map_modal = fabsf(f[19]) < 80.0f && f[132] >= 800.0f && f[133] >= 710.0f &&
+                                             !(f[132] >= ws->map_backdrop_min_w || f[133] >= 719.0f);
+                            bool map_corner_gauge = (fabsf(lx) >= 555.0f || (lx >= 520.0f && ly <= -160.0f && ly >= -280.0f)) &&
+                                                    ly <= -140.0f && ly >= -290.0f && f[132] <= 320.0f;
                             bool map_slide = fabsf(f[19]) >= 640.0f && f[132] <= 120.0f && f[133] >= 700.0f;
                             if (map_top_bar || map_bot_bar) {
-                                // Crisp 1:1 top/bottom Sheikah calligraphy bars & frame edges: translate ONLY in Y to flush edge.
+                                // Crisp 1:1 top/bottom Sheikah calligraphy bars & bottom guide bar: translate ONLY in Y inside 7:5.
                                 tall_fit_proj(m, g, vert_plus, fixed);
                                 float e = 360.0f * (1.0f / g - 1.0f);
-                                m[23] = f[23] + (map_top_bar ? e : -e);
+                                m[23] = f[23] + (map_top_bar ? (e + ws->map_top_bar_y_offset) : (-e + ws->map_bottom_guide_lift));
                             } else if (map_bg) {
                                 // Stretch only map backdrops / vignettes (Black8_01, W_Shadow_00, P_MapCapture_00) to 7:5 height.
                                 tall_fit_proj(m, g, vert_plus, fixed);
@@ -5731,7 +5740,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             }
                         } else {
                             // Map texts/region labels: apply exact same 1/g projection transform unless in bottom corner gauges.
-                            bool gauge_txt = fabsf(lx) >= 515.0f && ly <= -140.0f && ly >= -290.0f;
+                            bool gauge_txt = (fabsf(lx) >= 555.0f || (lx >= 520.0f && ly <= -160.0f && ly >= -280.0f)) &&
+                                             ly <= -140.0f && ly >= -290.0f;
                             if (gauge_txt) {
                                 tall_fit_proj(m, g, vert_plus, fixed);
                                 float dy = -360.0f * (1.0f / g - 1.0f);
@@ -9228,6 +9238,16 @@ static void draw_(CmdRec *r, bool indexed) {
                 reads_scene = true;
         bool fullscreen_quad = r->x[2] <= 6 && st.viewport[0][0] == 0 && st.viewport[0][1] == 0 &&
                                st.viewport[0][2] >= st.rt.color[0]->width && st.viewport[0][3] >= st.rt.color[0]->height;
+        if (!reads_scene && r->x[2] <= 6 && st.viewport[0][2] >= st.rt.color[0]->width * 0.5f &&
+            st.viewport[0][3] >= st.rt.color[0]->height * 0.5f) {
+            for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+                NvnTexture *stex = shader_texture_object(1, &pr->fi->tex[i]);
+                if (stex && vk_texture_scale_group(stex) == RS_SCENE && stex->width * 2 >= st.rt.color[0]->width) {
+                    reads_scene = true;
+                    break;
+                }
+            }
+        }
         bool fullscreen_fill = pr->fi->ntex == 0 && fullscreen_quad;
         if (fullscreen_quad && !reads_scene && pr->fi->ntex == 1 && (tex_sc[1][0][0] != 1 || tex_sc[1][0][1] != 1)) reads_scene = true;
         static uint64_t wide_frame = ~0ull;
@@ -9237,7 +9257,7 @@ static void draw_(CmdRec *r, bool indexed) {
             const float *c = (const float *)(uintptr_t)st.ubuf[1][0].addr;
             bool black = c[0] < 0.01f && c[1] < 0.01f && c[2] < 0.01f, white = c[0] > 0.99f && c[1] > 0.99f && c[2] > 0.99f;
             fade_fill = black || white;
-            if (black && (st.ubuf[1][0].size < 16 || c[3] > 0.85f)) {
+            if (black && (st.ubuf[1][0].size < 16 || c[3] > config_widescreen()->hud_suppressed_fade_alpha)) {
                 extern void widescreen_loading_or_fade_seen(void);
                 widescreen_loading_or_fade_seen();
             }
