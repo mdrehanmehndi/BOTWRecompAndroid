@@ -331,6 +331,64 @@ def cmd_extract():
     assert lin0 == lin1, "Tegra swizzle<->deswizzle round-trip failed!"
     print("Verified Tegra Block-Linear swizzle<->deswizzle round-trip is 100% byte-identical.")
 
+def validate_bntx(b, label="BNTX"):
+    """Simulate BinaryFileHeader::IsValid(), BinaryBlockHeader chain (NX->BRTD->_RLT), and RelocationTable::Relocate()."""
+    assert b[:8] == b'BNTX\x00\x00\x00\x00', f"{label}: invalid BNTX magic"
+    assert struct.unpack_from('<H', b, 0x0c)[0] == 0xFEFF, f"{label}: invalid BOM"
+    rlt_off, file_size = struct.unpack_from('<II', b, 0x18)
+    assert file_size == len(b), f"{label}: file_size 0x{file_size:x} != len 0x{len(b):x}"
+    assert b[rlt_off:rlt_off + 4] == b'_RLT', f"{label}: missing _RLT at 0x{rlt_off:x}"
+    rlt_pos, sec_cnt = struct.unpack_from('<II', b, rlt_off + 4)
+    assert rlt_pos == rlt_off, f"{label}: _RLT m_Position 0x{rlt_pos:x} != header rlt_off 0x{rlt_off:x}"
+    assert sec_cnt >= 2, f"{label}: unexpected _RLT sec_cnt={sec_cnt}"
+
+    nx_off = 0x20
+    assert b[nx_off:nx_off + 4] == b'NX  ', f"{label}: missing NX block at 0x20"
+    brtd_off = struct.unpack_from('<Q', b, nx_off + 0x10)[0]
+    assert b[brtd_off:brtd_off + 4] == b'BRTD', f"{label}: invalid BRTD at 0x{brtd_off:x}"
+    brtd_sz = struct.unpack_from('<Q', b, brtd_off + 8)[0]
+    assert brtd_sz > 0x10 and brtd_off + brtd_sz == rlt_off, (
+        f"{label}: BRTD block end 0x{brtd_off + brtd_sz:x} != _RLT 0x{rlt_off:x}")
+
+    secs = []
+    pos = rlt_off + 0x10
+    for si in range(sec_cnt):
+        base_ptr, sp, ss, idx, ec = struct.unpack_from('<Q4I', b, pos)
+        pos += 24
+        assert base_ptr == 0, f"{label}: sec[{si}] base_ptr=0x{base_ptr:x} != 0"
+        secs.append((sp, ss, idx, ec))
+    assert secs[0][0] == 0, f"{label}: sec[0] pos 0x{secs[0][0]:x} != 0"
+    assert secs[1][0] == brtd_off and secs[1][0] + secs[1][1] == rlt_off, (
+        f"{label}: sec[1] bounds [0x{secs[1][0]:x}, 0x{secs[1][0]+secs[1][1]:x}) != [0x{brtd_off:x}, 0x{rlt_off:x})")
+
+    relocated = {}
+    for si, (sp, ss, idx, ec) in enumerate(secs):
+        for ei in range(ec):
+            eoff = rlt_off + 0x10 + sec_cnt * 24 + (idx + ei) * 8
+            cur, sc, ec2, pad = struct.unpack_from('<IHBB', b, eoff)
+            for _ in range(sc):
+                for _ in range(ec2):
+                    val = struct.unpack_from('<Q', b, cur)[0]
+                    if val != 0:
+                        assert sp <= val < sp + ss, (
+                            f"{label}: sec[{si}] reloc @0x{cur:x} val=0x{val:x} out of [0x{sp:x}, 0x{sp+ss:x})")
+                        relocated[cur] = val
+                    cur += 8
+                cur += pad * 8
+
+    tc, arr = struct.unpack_from('<IQ', b, nx_off + 4)
+    for i in range(tc):
+        br = struct.unpack_from('<Q', b, arr + i * 8)[0]
+        assert b[br:br + 4] == b'BRTI', f"{label}: invalid BRTI[{i}] at 0x{br:x}"
+        mp = struct.unpack_from('<Q', b, br + 0x70)[0]
+        m0 = struct.unpack_from('<Q', b, mp)[0]
+        assert mp in relocated, f"{label}: BRTI[{i}] mip_ptr 0x{mp:x} missing from _RLT"
+        align = struct.unpack_from('<I', b, br + 0x54)[0]
+        if align:
+            assert m0 % align == 0, f"{label}: BRTI[{i}] mip0 0x{m0:x} not aligned to {align}"
+    return len(relocated), tc
+
+
 def repack_bntx_textures(bntx_bytes, png_map, verify=True):
     """Replace named textures in a Switch BNTX v4 container, appending new mip0 payloads before _RLT."""
     bntx = bytearray(bntx_bytes)
@@ -396,7 +454,9 @@ def repack_bntx_textures(bntx_bytes, png_map, verify=True):
         body.append(0)
     new_rlt_off = len(body)
     rlt_mut = bytearray(rlt_tail)
-    # Update _RLT section 1 size (BRTD data spans from sec1.sec_pos to new_rlt_off)
+    # CRITICAL: Update _RLT.m_Position (+0x04) so nn::util::BinaryFileHeader::GetRelocationTable()
+    # / RelocationTable::Relocate() computes file_base accurately and relocates BRTD & NX pointers!
+    struct.pack_into('<I', rlt_mut, 4, new_rlt_off)
     sec1_pos = struct.unpack_from('<I', rlt_mut, 0x10 + 24 + 8)[0]
     assert sec1_pos == brtd_off, f"Unexpected _RLT sec1 pos 0x{sec1_pos:x} != 0x{brtd_off:x}"
     struct.pack_into('<I', rlt_mut, 0x10 + 24 + 12, new_rlt_off - sec1_pos)
@@ -407,6 +467,7 @@ def repack_bntx_textures(bntx_bytes, png_map, verify=True):
     res = bytes(out_ba)
 
     if verify:
+        nrel, ntex = validate_bntx(res, "repacked BNTX")
         for i in range(tc):
             brti = struct.unpack_from('<Q', res, iptrs + i * 8)[0]
             np = struct.unpack_from('<Q', res, brti + 0x60)[0]
@@ -415,6 +476,7 @@ def repack_bntx_textures(bntx_bytes, png_map, verify=True):
             if tn in updated and (struct.unpack_from('<I', res, brti + 0x1c)[0] >> 8) != 0x02:
                 dw, dh, _, _ = decode_bntx_tex(res, brti)
                 assert (dw, dh) == updated[tn], f"Verify failed for {tn}: {(dw, dh)} != {updated[tn]}"
+        print(f"  BNTX validated: {nrel} relocs, {ntex} BRTI entries, _RLT@0x{new_rlt_off:x}")
     return res, updated
 
 
