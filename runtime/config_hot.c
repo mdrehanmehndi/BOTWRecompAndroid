@@ -263,6 +263,27 @@ const char *config_hotfix_dir(void) {
     return (d && *d) ? d : "/storage/emulated/0/Download/BOTWRecompHotfix";
 }
 
+static void rm_rf(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                char child[1100];
+                snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+                rm_rf(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
 static bool copy_file_if_diff(const char *src, const char *dst) {
     struct stat ss, ds;
     if (stat(src, &ss) != 0 || !S_ISREG(ss.st_mode)) return false;
@@ -275,6 +296,7 @@ static bool copy_file_if_diff(const char *src, const char *dst) {
     for (size_t n; (n = fread(buf, 1, sizeof buf, in)) > 0;) fwrite(buf, 1, n, out);
     fclose(in);
     fclose(out);
+    chmod(dst, 0664);
     return true;
 }
 
@@ -282,7 +304,8 @@ static void sync_dir_override(const char *src_dir, const char *dst_dir, int dept
     if (depth > 8) return;
     DIR *d = opendir(src_dir);
     if (!d) return;
-    mkdir(dst_dir, 0755);
+    mkdir(dst_dir, 0775);
+    chmod(dst_dir, 0775);
     struct dirent *e;
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
@@ -296,6 +319,49 @@ static void sync_dir_override(const char *src_dir, const char *dst_dir, int dept
         else if (S_ISREG(st.st_mode)) copy_file_if_diff(sp, dp);
     }
     closedir(d);
+}
+
+static void prune_stale_dir(const char *src_dir, const char *dst_dir, int depth) {
+    if (depth > 8) return;
+    DIR *d = opendir(dst_dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char sp[1100], dp[1100];
+        snprintf(sp, sizeof sp, "%s/%s", src_dir, e->d_name);
+        snprintf(dp, sizeof dp, "%s/%s", dst_dir, e->d_name);
+        struct stat ss, ds;
+        if (lstat(dp, &ds) != 0) continue;
+        if (stat(sp, &ss) != 0) {
+            rm_rf(dp);
+        } else if (S_ISDIR(ds.st_mode) && S_ISDIR(ss.st_mode)) {
+            prune_stale_dir(sp, dp, depth + 1);
+        } else if (S_ISDIR(ds.st_mode) != S_ISDIR(ss.st_mode)) {
+            rm_rf(dp);
+        }
+    }
+    closedir(d);
+}
+
+static void clean_stale_mods_root(const char *mods_root) {
+    DIR *d = opendir(mods_root);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, "romfs")) continue;
+        char p[1100];
+        snprintf(p, sizeof p, "%s/%s", mods_root, e->d_name);
+        rm_rf(p);
+    }
+    closedir(d);
+}
+
+void mods_clear_synced(void) {
+    rm_rf("mods/romfs");
+    clean_stale_mods_root("mods");
+    rm_rf("../mods/romfs");
+    clean_stale_mods_root("../mods");
 }
 
 void config_hot_sync_hub(void) {
@@ -329,8 +395,17 @@ void config_hot_sync_hub(void) {
 
     snprintf(sub, sizeof sub, "%s/reshade", hub);
     sync_dir_override(sub, "reshade", 0);
-    snprintf(sub, sizeof sub, "%s/mods", hub);
-    sync_dir_override(sub, "mods", 0);
+    // Clean any stale/renamed mod folders (like romfso) and sync ONLY exact mods/romfs
+    clean_stale_mods_root("mods");
+    clean_stale_mods_root("../mods");
+    if (g_settings.mods_romfs_enabled) {
+        snprintf(sub, sizeof sub, "%s/mods/romfs", hub);
+        struct stat hs;
+        if (stat(sub, &hs) == 0 && S_ISDIR(hs.st_mode)) {
+            sync_dir_override(sub, "mods/romfs", 0);
+            prune_stale_dir(sub, "mods/romfs", 0);
+        }
+    }
     snprintf(sub, sizeof sub, "%s/skins", hub);
     sync_dir_override(sub, "skins", 0);
 }

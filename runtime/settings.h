@@ -138,6 +138,7 @@ typedef struct {
     char coop_room[24];
     char coop_addr[128];
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
+    bool mods_romfs_enabled;  // enable non-destructive mods/romfs direct overrides
     // Graphics Mods (ReShade & BOTW Clarity, vulkan/reshade.cpp)
     bool gfx_mods_enabled;
     bool gfx_mods_bypass;

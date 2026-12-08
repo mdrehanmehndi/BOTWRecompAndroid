@@ -47,6 +47,7 @@ Settings g_settings = {
     .gfx_mods_bypass = false,
     .gfx_clarity_stack = 0,
     .gfx_mods_preset = "Clarity_Serfrost.ini",
+    .mods_romfs_enabled = true,
     .gfx_depth_reversed = true,
     .gfx_depth_upside_down = false,
     .gfx_depth_far = 1000.0f,
@@ -445,6 +446,7 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_room")) snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", val);
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
+        else if (!strcmp(key, "mods_romfs_enabled")) g_settings.mods_romfs_enabled = atoi(val) != 0;
         else if (!strcmp(key, "gfx_mods_enabled")) g_settings.gfx_mods_enabled = atoi(val) != 0;
         else if (!strcmp(key, "gfx_mods_bypass")) g_settings.gfx_mods_bypass = atoi(val) != 0;
         else if (!strcmp(key, "gfx_clarity_stack")) { int v = atoi(val); g_settings.gfx_clarity_stack = (v >= 0 && v <= 5) ? v : 0; }
@@ -571,6 +573,7 @@ static void settings_save_locked(void) {
             g_settings.coop_addr);
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
+    fprintf(f, "mods_romfs_enabled = %d\n", g_settings.mods_romfs_enabled ? 1 : 0);
     fprintf(f, "gfx_mods_enabled = %d\ngfx_mods_bypass = %d\ngfx_clarity_stack = %d\ngfx_ssr_stack = %d\ngfx_ssr_intensity = %.2f\ngfx_mods_preset = %s\n",
             g_settings.gfx_mods_enabled ? 1 : 0, g_settings.gfx_mods_bypass ? 1 : 0,
             g_settings.gfx_clarity_stack, g_settings.gfx_ssr_stack ? 1 : 0, g_settings.gfx_ssr_intensity,

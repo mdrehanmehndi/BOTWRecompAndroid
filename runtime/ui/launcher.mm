@@ -49,6 +49,9 @@ extern "C" {
 #include "platform.h"
 #include "paths.h"
 #include "codemods.h"
+#include "mods.h"
+void mods_scan(void);
+void mods_clear_synced(void);
 #include "gamebuild.h"
 #include "gamelib.h"
 #include "romfs_build.h"
@@ -2019,14 +2022,30 @@ static void prelaunch_tab(float sc) {
             }
         }
     }
+    opt_section("Mods & Hotfix Overrides");
+    {
+        if (opt_toggle("Enable mods/romfs overrides", &g_settings.mods_romfs_enabled, true,
+                       "Applies non-destructive romfs overrides from Download/BOTWRecompHotfix/mods/romfs/.")) {
+            settings_save();
+            mods_scan();
+        }
+        if (opt_button("Clear synced mods",
+                       "Deletes synced mods/romfs and any stale mod folders inside app storage.", "Clear")) {
+            mods_clear_synced();
+            mods_scan();
+        }
+    }
     opt_section("Runtime Hotfix (libmain.so)");
     {
         const char *hst = getenv("LARECOMP_HOTFIX_STATUS");
         const char *hbg = getenv("LARECOMP_HOTFIX_BADGE");
+        const char *hpath = getenv("LARECOMP_HOTFIX_SO_PATH");
         const char *badge = (hbg && *hbg) ? hbg : "[BUNDLED]";
+        std::string active_desc = std::string(hst && *hst ? hst : "Bundled APK libmain.so [BUNDLED]");
+        if (hpath && *hpath) active_desc += std::string(" (") + hpath + ")";
         opt_info("Runtime badge", badge,
-                 "Shows [HOTFIX <sha256>] when an external arm64-v8a libmain.so is loaded, or [BUNDLED] for the APK's built-in runtime.");
-        opt_info("Active runtime", hst && *hst ? hst : "Bundled APK libmain.so [BUNDLED]",
+                 "Shows [HOTFIX <sha256>] only when dladdr(&SDL_main) proves execution from /files/hotfix/libmain.so.");
+        opt_info("Active runtime", active_desc.c_str(),
                  "Drops /storage/emulated/0/Download/BOTWRecompHotfix/libmain.so into app-private storage on boot "
                  "with auto-rollback on crash. No APK reinstall needed for runtime updates.");
         if (opt_button("Grant Hotfix Folder Access", "Opens All Files Access permission and initializes /storage/emulated/0/Download/BOTWRecompHotfix/.", "Grant"))

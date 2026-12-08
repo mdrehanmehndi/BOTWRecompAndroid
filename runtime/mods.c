@@ -1,5 +1,6 @@
 // See mods.h. Android only (this fork's scope): elsewhere there are none.
 #include "mods.h"
+#include "settings.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -160,7 +161,7 @@ void mods_scan(void) {
         nfiles = 0;
     }
     cur = 0;
-    {
+    if (g_settings.mods_romfs_enabled) {
         const char *hub = getenv("LARECOMP_HOTFIX_DIR");
         if (!hub || !*hub) hub = "/storage/emulated/0/Download/BOTWRecompHotfix";
         char hub_romfs[1200];
@@ -169,7 +170,7 @@ void mods_scan(void) {
         walk(hub_romfs, "", -2);
         if (nfiles > before) LOG("[mods] hotfix/mods/romfs: %d direct override file(s)\n", nfiles - before);
     }
-    {
+    if (g_settings.mods_romfs_enabled) {
         int before = nfiles;
         walk("mods/romfs", "", -1);
         if (nfiles > before) LOG("[mods] mods/romfs: %d direct override file(s)\n", nfiles - before);

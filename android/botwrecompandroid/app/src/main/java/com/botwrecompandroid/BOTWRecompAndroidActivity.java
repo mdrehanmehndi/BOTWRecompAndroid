@@ -266,9 +266,49 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         for (String s : sub) new File(hub, s).mkdirs();
     }
 
+    private volatile String activeHotfixSoPath = null;
+
     @Override
     protected String[] getLibraries() {
         return new String[] {"SDL3", "shaderc_shared", "main"};
+    }
+
+    @Override
+    public String getMainSharedObject() {
+        String path = activeHotfixSoPath;
+        if (path != null && !path.isEmpty()) return path;
+        return super.getMainSharedObject();
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) deleteRecursive(c);
+            }
+        }
+        f.delete();
+    }
+
+    private void cleanStaleSyncedMods() {
+        try {
+            File ext = getExternalFilesDir(null);
+            if (ext == null) return;
+            File[] roots = new File[] { new File(ext, "v190/mods"), new File(ext, "mods") };
+            for (File modsRoot : roots) {
+                if (!modsRoot.isDirectory()) continue;
+                try { Os.chmod(modsRoot.getAbsolutePath(), 0775); } catch (Throwable ignored) {}
+                File[] children = modsRoot.listFiles();
+                if (children == null) continue;
+                for (File c : children) {
+                    if (!"romfs".equals(c.getName())) {
+                        javaBootLog(this, "[mods] removing stale folder: " + c.getAbsolutePath());
+                        deleteRecursive(c);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -282,6 +322,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             }
         } catch (Throwable ignored) {}
         if (hasAllFilesAccess()) seedHotfixDirs();
+        cleanStaleSyncedMods();
         javaBootLog(this, "loadLibraries() start (allFilesAccess=" + hasAllFilesAccess() + ")");
 
         File hotfixDir = new File(getFilesDir(), "hotfix");
@@ -291,7 +332,27 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         File marker = new File(hotfixDir, "boot_in_progress");
         File meta = new File(hotfixDir, "hotfix.meta");
         File failedShaFile = new File(hotfixDir, "failed.sha256");
+        File apkVerFile = new File(hotfixDir, "apk_version.txt");
         File extSo = new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix/libmain.so");
+
+        long curVerCode = 0;
+        try {
+            curVerCode = getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+        } catch (Throwable ignored) {}
+        long prevVerCode = 0;
+        try {
+            String vs = readTextFile(apkVerFile);
+            if (!vs.isEmpty()) prevVerCode = Long.parseLong(vs.trim());
+        } catch (Throwable ignored) {}
+        if (curVerCode > 0 && prevVerCode > 0 && curVerCode > prevVerCode && !(extSo.exists() && extSo.canRead()) && hotfixSo.exists()) {
+            unlinkSo(hotfixSo);
+            meta.delete();
+            marker.delete();
+            javaBootLog(this, "[hotfix] APK updated (" + prevVerCode + " -> " + curVerCode + "); cleared stale SAF hotfix");
+        }
+        if (curVerCode > 0) {
+            try { writeTextFile(apkVerFile, Long.toString(curVerCode)); } catch (Throwable ignored) {}
+        }
 
         boolean rolledBack = false;
         String hotfixLog = "";
@@ -369,6 +430,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             if (!badSha.isEmpty() && curSha.equals(badSha)) {
                 unlinkSo(hotfixSo);
                 meta.delete();
+                activeHotfixSoPath = null;
                 rolledBack = true;
                 javaBootLog(this, "[hotfix] removed staged libmain.so matching failed sha256=" + shortSha(badSha));
             }
@@ -376,6 +438,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
         boolean haveHotfix = !rolledBack && hotfixSo.exists() && hotfixSo.isFile() && hotfixSo.length() > 4096 && isElfFile(hotfixSo);
         if (!haveHotfix) {
+            activeHotfixSoPath = null;
             javaBootLog(this, "[hotfix] loading bundled APK libmain.so via super.loadLibraries()");
             super.loadLibraries();
             if (hotfixLog.isEmpty()) hotfixLog = "[hotfix] using bundled APK libmain.so";
@@ -394,6 +457,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 Os.chmod(hotfixSo.getAbsolutePath(), 0444);
                 writeTextFile(marker, activeSha);
                 System.load(hotfixSo.getAbsolutePath());
+                activeHotfixSoPath = hotfixSo.getAbsolutePath();
                 String srcNote = stageFromExt ? "Download/BOTWRecompHotfix" : "imported SAF";
                 hotfixBadge = "[HOTFIX " + activeShort + "]";
                 hotfixLog = "[hotfix] loaded " + hotfixBadge + " from " + srcNote + " (size=" + hotfixSo.length() + ", sha256=" + activeShort + ")";
@@ -406,6 +470,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 }
                 unlinkSo(hotfixSo);
                 meta.delete();
+                activeHotfixSoPath = null;
                 hotfixBadge = "[BUNDLED]";
                 hotfixLog = "[hotfix] System.load failed for sha256=" + activeShort + "; rolled back to super.loadLibraries()";
                 hotfixStatus = "Fallback to bundled [BUNDLED] (load failed: " + t.getClass().getSimpleName() + ")";

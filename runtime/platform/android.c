@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
@@ -661,6 +662,21 @@ void plat_init(void) {
     log_to_logcat();
     // Called after SDL_main starts (never inside constructor functions) so crashed early init rolls back cleanly.
     android_mark_hotfix_boot_ok();
+    extern int SDL_main(int argc, char *argv[]);
+    Dl_info dl_info;
+    memset(&dl_info, 0, sizeof dl_info);
+    const char *so_path = (dladdr((void *)&SDL_main, &dl_info) && dl_info.dli_fname) ? dl_info.dli_fname : "(unknown)";
+    LOG("[hotfix] SDL_main running from: %s\n", so_path);
+    setenv("LARECOMP_HOTFIX_SO_PATH", so_path, 1);
+    bool running_hotfix = strstr(so_path, "/files/hotfix/libmain.so") != NULL;
+    setenv("LARECOMP_HOTFIX_VERIFIED", running_hotfix ? "1" : "0", 1);
+    if (!running_hotfix) {
+        const char *java_badge = getenv("LARECOMP_HOTFIX_BADGE");
+        if (java_badge && strncmp(java_badge, "[HOTFIX", 7) == 0) {
+            setenv("LARECOMP_HOTFIX_BADGE", "[BUNDLED (hotfix bypassed)]", 1);
+            setenv("LARECOMP_HOTFIX_STATUS", "Bypassed: SDL_main loaded from APK instead of hotfix", 1);
+        }
+    }
     pthread_mutex_lock(&g_logf_lock);
     open_hotfix_mirror_locked();
     pthread_mutex_unlock(&g_logf_lock);
