@@ -389,12 +389,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                     try { System.loadLibrary(dep); } catch (Throwable ignored) {}
                 }
                 try {
-                    org.libsdl.app.SDL.loadLibrary("SDL3", this);
+                    org.libsdl.app.SDL.loadLibrary("SDL3");
                 } catch (Throwable ignored) {
                     System.loadLibrary("SDL3");
                 }
                 try {
-                    org.libsdl.app.SDL.loadLibrary("shaderc_shared", this);
+                    org.libsdl.app.SDL.loadLibrary("shaderc_shared");
                 } catch (Throwable ignored) {
                     System.loadLibrary("shaderc_shared");
                 }
