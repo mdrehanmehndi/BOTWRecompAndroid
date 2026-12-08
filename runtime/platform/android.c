@@ -307,18 +307,6 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
         // #234 #345 #383) crashed in the first frames, before the game loaded, and the log just stopped.
         // (The handler is process-wide; the game's threads install it again for their own signal stacks.)
         plat_crash_handler_install();
-        {
-            JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
-            jobject act = (jobject)SDL_GetAndroidActivity();
-            if (env && act) {
-                jclass c = (*env)->GetObjectClass(env, act);
-                jmethodID m = c ? (*env)->GetStaticMethodID(env, c, "markHotfixBootOk", "()V") : NULL;
-                if (m) (*env)->CallStaticVoidMethod(env, c, m);
-                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-                if (c) (*env)->DeleteLocalRef(env, c);
-                (*env)->DeleteLocalRef(env, act);
-            }
-        }
         return true;
     }
     void *p = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE,
@@ -606,7 +594,27 @@ void plat_thread_realtime(uint64_t period_ns) {
 }
 
 // ---- process
-void plat_init(void) { log_to_logcat(); }
+static void android_mark_hotfix_boot_ok(void) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    if (!c) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, act);
+        return;
+    }
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "markHotfixBootOk", "()V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+void plat_init(void) {
+    log_to_logcat();
+    android_mark_hotfix_boot_ok();
+}
 
 // "The executable": a file in the folder the app copies its shipped resources to (internal storage, files/res: the
 // Baloo font, the icon, ...), so runtime/paths.c finds them next to it as on the desktop. Native libraries stay in
