@@ -916,6 +916,10 @@ static void tab_display(void) {
         if (opt_toggle("Stack SSR Reflections (qUINT_ssr.fx)", &g_settings.gfx_ssr_stack, false,
                        "Stacks qUINT_ssr.fx screen-space reflections using DepthTex on top of any active Clarity or ReShade preset."))
             settings_save();
+        if (g_settings.gfx_ssr_stack &&
+            opt_slider("SSR Reflection Intensity", &g_settings.gfx_ssr_intensity, 0.0f, 2.0f, 0.05f, 1.0f, "%.2f",
+                       "Controls screen-space reflection strength on water, puddles, and wet stone surfaces."))
+            settings_save();
         const char *rs_err = vk_reshade_last_error();
         if (rs_err && *rs_err) opt_info("Last shader error", "", rs_err);
         int np = vk_reshade_preset_count();

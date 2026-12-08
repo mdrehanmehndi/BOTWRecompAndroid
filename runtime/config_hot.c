@@ -60,7 +60,7 @@ static void set_ws_defaults(WidescreenConfig *c) {
     c->map_backdrop_min_w = 1490.0f;
     c->map_backdrop_min_h = 600.0f;
     c->dimmer_min_w = 1200.0f;
-    c->dimmer_min_h = 560.0f;
+    c->dimmer_min_h = 650.0f;
     c->dimmer_max_center_x = 40.0f;
     c->title_cover_min_w = 600.0f;
     c->title_cover_min_h = 480.0f;
@@ -304,7 +304,7 @@ void config_hot_sync_hub(void) {
         if (mkdir(hub, 0755) != 0) return;
     }
     char sub[1100];
-    const char *dirs[] = {"config", "reshade", "reshade/Shaders", "reshade/Presets", "reshade/Textures", "mods", "skins", "logs"};
+    const char *dirs[] = {"config", "reshade", "reshade/Shaders", "reshade/Presets", "reshade/Textures", "mods", "mods/romfs", "skins", "logs"};
     for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
         snprintf(sub, sizeof sub, "%s/%s", hub, dirs[i]);
         mkdir(sub, 0755);

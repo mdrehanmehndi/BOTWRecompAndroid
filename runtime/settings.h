@@ -143,6 +143,7 @@ typedef struct {
     bool gfx_mods_bypass;
     int gfx_clarity_stack;  // 0=Off, 1=Serfrost, 2=Filmic, 3=Contrasty, 4=t3nka Neutral+, 5=CellHunter
     bool gfx_ssr_stack;     // global Stack SSR Reflections (qUINT_ssr.fx) on top of any preset
+    float gfx_ssr_intensity; // SSR reflection intensity multiplier (0.0 .. 2.0, default 1.0)
     char gfx_mods_preset[128];
     bool gfx_depth_reversed;
     bool gfx_depth_upside_down;

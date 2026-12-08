@@ -216,50 +216,178 @@ volatile int g_movie_playing = 0;
 static uint64_t g_ex_vt = 0, g_dec_vt = 0;
 static void movie_log_slot(Cpu *c) { (void)c; c->x[0] = 0; }
 static void movie_track(int kind, void *obj, bool add) { (void)kind; (void)obj; (void)add; }
-typedef struct { int unused; } Extractor;
-typedef struct { pthread_mutex_t lock; uint32_t out_cap; bool video; } Decoder;
+typedef struct {
+    bool opened;
+    bool sample_pending;
+} Extractor;
+typedef struct {
+    pthread_mutex_t lock;
+    uint32_t out_cap;
+    bool video;
+    bool stopped;
+    bool playing;
+    bool in_sent;
+    uint64_t events[4];
+} Decoder;
+static uint8_t g_stub_in_buf[65536];
 
 static void ex_dtor_l(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; }
 static void ex_set_data_source_path_l(Cpu *c) {
-    LOG("[movie] no-ffmpeg stub SetDataSource('%s') -> clean skip\n", c->x[1] ? (const char *)(uintptr_t)c->x[1] : "");
+    Extractor *e = self_state(c);
+    if (e) { e->opened = true; e->sample_pending = false; }
+    LOG("[movie] no-ffmpeg stub SetDataSource('%s') -> clean EOS\n", c->x[1] ? (const char *)(uintptr_t)c->x[1] : "");
     c->x[0] = 0;
 }
 static void ex_set_data_source_l(Cpu *c) {
-    LOG("[movie] no-ffmpeg stub SetDataSource(ds, '%s') -> clean skip\n", c->x[2] ? (const char *)(uintptr_t)c->x[2] : "");
+    Extractor *e = self_state(c);
+    if (e) { e->opened = true; e->sample_pending = false; }
+    LOG("[movie] no-ffmpeg stub SetDataSource(ds, '%s') -> clean EOS\n", c->x[2] ? (const char *)(uintptr_t)c->x[2] : "");
     c->x[0] = 0;
 }
-static void ex_get_track_count_l(Cpu *c) { if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0; c->x[0] = 0; }
-static void ex_get_track_config_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
+static void ex_get_track_count_l(Cpu *c) {
+    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 1;
+    c->x[0] = 0;
+}
+static void ex_get_track_config_l(Cpu *c) {
+    int i = (int)c->x[1];
+    MediaData *m = md(c->x[2]);
+    if (!m || i != 0) { c->x[0] = 1; return; }
+    md_clear(m);
+    md_set_str(m, "mime", "video/x-vnd.on2.vp9");
+    md_set_int(m, "width", 1280);
+    md_set_int(m, "height", 720);
+    md_set_int(m, "frame-rate", 30);
+    md_set_int(m, "durationUs", 33333);
+    c->x[0] = 0;
+}
 static void ex_select_track_l(Cpu *c) { (void)c; c->x[0] = 0; }
 static void ex_seek_l(Cpu *c) { (void)c; c->x[0] = 0; }
-static void ex_get_sample_track_l(Cpu *c) { if (c->x[1]) *(size_t *)(uintptr_t)c->x[1] = 0; c->x[0] = (uint64_t)-1; }
-static void ex_read_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
-static void ex_advance_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
-static void ex_get_sample_time_l(Cpu *c) { if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 0; c->x[0] = (uint64_t)-1; }
+static void ex_get_sample_track_l(Cpu *c) {
+    if (c->x[1]) *(size_t *)(uintptr_t)c->x[1] = 0;
+    c->x[0] = 1;  // EOS
+}
+static void ex_read_l(Cpu *c) {
+    if (c->x[2]) *(size_t *)(uintptr_t)c->x[2] = 0;
+    c->x[0] = 1;  // EOS
+}
+static void ex_advance_l(Cpu *c) { (void)c; c->x[0] = 1; }
+static void ex_get_sample_time_l(Cpu *c) { if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 0; c->x[0] = 1; }
 static void ex_cached_duration_l(Cpu *c) { if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 0; if (c->x[2]) *(uint8_t *)(uintptr_t)c->x[2] = 1; c->x[0] = 0; }
 
-static void dec_dtor(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; }
-static void dec_configure(Cpu *c) { (void)c; c->x[0] = 0; }
-static void dec_register_events(Cpu *c) { (void)c; c->x[0] = 0; }
-static void dec_get_output_format(Cpu *c) { (void)c; c->x[0] = 0; }
-static void dec_start(Cpu *c) { (void)c; c->x[0] = 0; }
-static void dec_stop(Cpu *c) { (void)c; c->x[0] = 0; }
-static void dec_acquire_input(Cpu *c) { if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = -1; c->x[0] = (uint64_t)-1; }
-static void dec_get_input_buffer(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
-static void dec_send_input(Cpu *c) { (void)c; c->x[0] = 0; }
-static void dec_acquire_output(Cpu *c) {
-    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = -1;
-    if (c->x[3]) *(uint32_t *)(uintptr_t)c->x[3] = MOVIE_EOS;
-    c->x[0] = (uint64_t)-1;
+static void dec_signal_l(Cpu *c, Decoder *d, int i) {
+    pthread_mutex_lock(&d->lock);
+    uint64_t ev = d->stopped ? 0 : d->events[i];
+    pthread_mutex_unlock(&d->lock);
+    signal_guest_event(c, ev);
 }
-static void dec_get_output_buffer(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
+static void dec_dtor(Cpu *c) {
+    Decoder *d = self_state(c);
+    if (d) {
+        if (d->playing) { d->playing = false; __atomic_sub_fetch(&g_movie_playing, 1, __ATOMIC_RELAXED); }
+        pthread_mutex_destroy(&d->lock);
+        free(d);
+    }
+    ((uint64_t *)(uintptr_t)c->x[0])[1] = 0;
+}
+static void dec_configure(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_register_events(Cpu *c) {
+    Decoder *d = self_state(c);
+    if (d && c->x[1]) memcpy(d->events, (void *)(uintptr_t)c->x[1], sizeof d->events);
+    c->x[0] = 0;
+}
+static void dec_output_fmt_l(Decoder *d, MediaData *m) {
+    if (!m) return;
+    md_clear(m);
+    if (d && d->video) {
+        md_set_str(m, "mime", "video/raw");
+        md_set_int(m, "width", 1280);
+        md_set_int(m, "height", 720);
+        md_set_int(m, "nv12-y-stride", 1280);
+        md_set_int(m, "nv12-y-offset", 0);
+        md_set_int(m, "nv12-uv-offset", 1280 * 720);
+        md_set_int(m, "nv12-colorspace", 0);
+    } else {
+        md_set_str(m, "mime", "audio/raw");
+        md_set_int(m, "sample-rate", 48000);
+        md_set_int(m, "channel-count", 2);
+    }
+}
+static void dec_get_output_format(Cpu *c) { dec_output_fmt_l(self_state(c), md(c->x[1])); c->x[0] = 0; }
+static void dec_start(Cpu *c) {
+    Decoder *d = self_state(c);
+    if (d) {
+        pthread_mutex_lock(&d->lock);
+        d->stopped = false;
+        d->in_sent = false;
+        if (d->video && !d->playing) { d->playing = true; __atomic_add_fetch(&g_movie_playing, 1, __ATOMIC_RELAXED); }
+        pthread_mutex_unlock(&d->lock);
+        dec_signal_l(c, d, 0);
+    }
+    c->x[0] = 0;
+}
+static void dec_stop(Cpu *c) {
+    Decoder *d = self_state(c);
+    static uint64_t clear_event;
+    if (!clear_event) clear_event = guest_sym("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
+    if (d) {
+        pthread_mutex_lock(&d->lock);
+        if (d->playing) { d->playing = false; __atomic_sub_fetch(&g_movie_playing, 1, __ATOMIC_RELAXED); }
+        if (!d->stopped) {
+            d->stopped = true;
+            uint64_t saved[8];
+            memcpy(saved, c->x, sizeof saved);
+            for (int i = 0; i < 4; i++)
+                if (d->events[i]) { c->x[0] = d->events[i]; guest_call(c, clear_event); }
+            memcpy(c->x, saved, sizeof saved);
+        }
+        pthread_mutex_unlock(&d->lock);
+    }
+    c->x[0] = 0;
+}
+static void dec_acquire_input(Cpu *c) {
+    Decoder *d = self_state(c);
+    if (d && !d->in_sent) {
+        d->in_sent = true;
+        if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0;
+        c->x[0] = 0;
+        return;
+    }
+    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = -1;
+    c->x[0] = 1;
+}
+static void dec_get_input_buffer(Cpu *c) {
+    MBuffer *b = BUF(c->x[2]);
+    if (b) {
+        b->base = (uint64_t)(uintptr_t)g_stub_in_buf;
+        b->capacity = sizeof g_stub_in_buf;
+        b->offset = 0;
+        b->size = 0;
+    }
+    c->x[0] = 0;
+}
+static void dec_send_input(Cpu *c) {
+    Decoder *d = self_state(c);
+    if (d) dec_signal_l(c, d, 1);  // output EOS ready
+    c->x[0] = 0;
+}
+static void dec_acquire_output(Cpu *c) {
+    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0;
+    if (c->x[2]) *(int64_t *)(uintptr_t)c->x[2] = 0;
+    if (c->x[3]) *(uint32_t *)(uintptr_t)c->x[3] = MOVIE_EOS;
+    c->x[0] = 1;  // EOS
+}
+static void dec_get_output_buffer(Cpu *c) {
+    MBuffer *b = BUF(c->x[2]);
+    if (b) { b->base = 0; b->capacity = 0; b->offset = 0; b->size = 0; }
+    c->x[0] = 1;
+}
 static void dec_release_output(Cpu *c) { (void)c; c->x[0] = 0; }
 static void dec_get_counts(Cpu *c) {
-    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0;
+    if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 1280 * 720 * 3 / 2;
     if (c->x[2]) *(int32_t *)(uintptr_t)c->x[2] = 32;
     c->x[0] = 0;
 }
-static void dec_get_output_buffer_format(Cpu *c) { (void)c; c->x[0] = 0; }
+static void dec_get_output_buffer_format(Cpu *c) { dec_output_fmt_l(self_state(c), md(c->x[2])); c->x[0] = 0; }
 RT_ON_RESET(movie_reset) { g_ex_vt = g_dec_vt = 0; g_movie_playing = 0; }
 
 #else

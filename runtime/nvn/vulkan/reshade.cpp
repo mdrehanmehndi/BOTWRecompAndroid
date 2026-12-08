@@ -1466,6 +1466,7 @@ void vk_reshade_init(void) {
     write_file_if_missing(fs::path(kDirShaders) / "ReShade.fxh", reshade_builtin::kReShade_fxh);
     write_file_if_missing(fs::path(kDirShaders) / "BOTW_Clarity.fx", reshade_builtin::kBOTW_Clarity_fx);
     write_file_if_missing(fs::path(kDirShaders) / "BOTW_DepthDebug.fx", reshade_builtin::kBOTW_DepthDebug_fx);
+    write_file_if_missing(fs::path(kDirShaders) / "qUINT_ssr.fx", reshade_builtin::kQUINT_ssr_fx);
     for (const auto &bp : reshade_builtin::kBuiltinPresets) {
         write_file_if_missing(fs::path(kDirPresets) / bp.filename, bp.contents);
     }
@@ -1490,6 +1491,18 @@ void vk_reshade_shutdown(void) {
     if (g_vk_rs.tex_set_layout) { vkDestroyDescriptorSetLayout(g_vk.dev, g_vk_rs.tex_set_layout, nullptr); g_vk_rs.tex_set_layout = VK_NULL_HANDLE; }
     g_preset.compiled.clear();
     g_initialized = false;
+}
+
+static void apply_ssr_stack_uniforms(CompiledEffect *fx, float intensity) {
+    if (!fx) return;
+    for (auto &u : fx->uniforms) {
+        if (u.name == "SSR_INTENSITY") {
+            u.fval[0] = intensity < 0.0f ? 0.0f : (intensity > 2.0f ? 2.0f : intensity);
+            if (u.offset + u.size <= fx->ubo_data.size()) {
+                std::memcpy(fx->ubo_data.data() + u.offset, u.fval, sizeof(float));
+            }
+        }
+    }
 }
 
 static void apply_clarity_stack_uniforms(CompiledEffect *fx, int profile) {
@@ -1642,6 +1655,9 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
 
         if (entry.effect_file == "BOTW_Clarity.fx" && g_settings.gfx_clarity_stack > 0) {
             apply_clarity_stack_uniforms(fx, g_settings.gfx_clarity_stack);
+        }
+        if (entry.effect_file == "qUINT_ssr.fx" && g_settings.gfx_ssr_stack) {
+            apply_ssr_stack_uniforms(fx, g_settings.gfx_ssr_intensity);
         }
         update_runtime_uniforms(fx);
         VkSpan ubo_span = fx->ubo_size ? vk_transient_copy(fx->ubo_data.data(), fx->ubo_size, 256) : VkSpan{};

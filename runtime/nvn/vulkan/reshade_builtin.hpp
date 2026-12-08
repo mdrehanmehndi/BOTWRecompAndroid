@@ -367,4 +367,115 @@ technique BOTW_DepthDebug
 }
 )fx";
 
+static const char *const kQUINT_ssr_fx = R"fx(
+#include "ReShade.fxh"
+
+uniform float SSR_INTENSITY <
+    ui_type = "slider";
+    ui_min = 0.0; ui_max = 2.0; ui_step = 0.05;
+    ui_label = "SSR Reflection Intensity";
+> = 1.00;
+
+uniform float SSR_FRESNEL_POWER <
+    ui_type = "slider";
+    ui_min = 1.0; ui_max = 6.0; ui_step = 0.1;
+    ui_label = "Fresnel Falloff";
+> = 2.5;
+
+uniform float SSR_RAY_STEP <
+    ui_type = "slider";
+    ui_min = 0.5; ui_max = 4.0; ui_step = 0.1;
+    ui_label = "Ray Step Scale";
+> = 1.4;
+
+float3 ssr_get_view_pos(float2 uv)
+{
+    float z = ReShade::GetLinearizedDepth(uv) * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE;
+    float2 ndc = uv * 2.0 - 1.0;
+    float aspect = BUFFER_WIDTH * BUFFER_RCP_HEIGHT;
+    float tan_half_fov = 0.52;
+    return float3(ndc.x * aspect * tan_half_fov * z, -ndc.y * tan_half_fov * z, z);
+}
+
+float3 ssr_get_normal(float2 uv)
+{
+    float2 px = BUFFER_PIXEL_SIZE;
+    float3 p0 = ssr_get_view_pos(uv);
+    float3 pr = ssr_get_view_pos(uv + float2(px.x, 0.0));
+    float3 pl = ssr_get_view_pos(uv - float2(px.x, 0.0));
+    float3 pu = ssr_get_view_pos(uv - float2(0.0, px.y));
+    float3 pd = ssr_get_view_pos(uv + float2(0.0, px.y));
+    float3 dx = (abs(pr.z - p0.z) < abs(p0.z - pl.z)) ? (pr - p0) : (p0 - pl);
+    float3 dy = (abs(pd.z - p0.z) < abs(p0.z - pu.z)) ? (pd - p0) : (p0 - pu);
+    return normalize(cross(dy, dx));
+}
+
+float3 SSR_PS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+    float3 base = tex2D(ReShade::BackBuffer, uv).rgb;
+    if (SSR_INTENSITY <= 0.001) return base;
+
+    float d0 = ReShade::GetLinearizedDepth(uv);
+    if (d0 >= 0.985 || d0 <= 0.0002) return base;
+
+    float3 P = ssr_get_view_pos(uv);
+    float3 N = ssr_get_normal(uv);
+    float3 V = normalize(-P);
+
+    // Favor horizontal/upward wet stone, puddles, and water surfaces
+    float up_mask = saturate(N.y * 1.35 + 0.15);
+    float fresnel = pow(saturate(1.0 - max(dot(N, V), 0.0)), SSR_FRESNEL_POWER);
+    float refl_w = up_mask * (0.22 + 0.78 * fresnel);
+    if (refl_w <= 0.01) return base;
+
+    float3 R = normalize(reflect(-V, N));
+    float aspect = BUFFER_WIDTH * BUFFER_RCP_HEIGHT;
+    float tan_half_fov = 0.52;
+    float step_len = max(0.35, P.z * 0.045) * SSR_RAY_STEP;
+
+    float2 hit_uv = float2(-1.0, -1.0);
+    float hit_w = 0.0;
+    float3 ray = P + N * (0.04 * max(1.0, P.z * 0.05));
+
+    [loop]
+    for (int i = 0; i < 24; i++)
+    {
+        ray += R * step_len;
+        step_len *= 1.08;
+        if (ray.z <= 0.1 || ray.z >= RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * 0.98) break;
+
+        float2 ruv = float2(
+            ray.x / (ray.z * aspect * tan_half_fov) * 0.5 + 0.5,
+            -ray.y / (ray.z * tan_half_fov) * 0.5 + 0.5
+        );
+        if (ruv.x <= 0.005 || ruv.x >= 0.995 || ruv.y <= 0.005 || ruv.y >= 0.995) break;
+
+        float scene_z = ReShade::GetLinearizedDepth(ruv) * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE;
+        float dz = ray.z - scene_z;
+        float thickness = max(0.45, step_len * 1.85);
+        if (dz > 0.02 && dz < thickness && scene_z < RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * 0.98)
+        {
+            hit_uv = ruv;
+            float2 edge = smoothstep(0.0, 0.10, ruv) * (1.0 - smoothstep(0.90, 1.0, ruv));
+            hit_w = edge.x * edge.y * saturate(1.0 - dz / thickness);
+            break;
+        }
+    }
+
+    if (hit_w <= 0.001) return base;
+    float3 refl = tex2D(ReShade::BackBuffer, hit_uv).rgb;
+    float blend = saturate(refl_w * hit_w * SSR_INTENSITY * 0.65);
+    return lerp(base, max(refl, base * 0.85), blend);
+}
+
+technique SSR
+{
+    pass
+    {
+        VertexShader = PostProcessVS;
+        PixelShader = SSR_PS;
+    }
+}
+)fx";
+
 }  // namespace reshade_builtin

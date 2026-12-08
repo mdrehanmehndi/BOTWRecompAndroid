@@ -5600,7 +5600,10 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     const float *fc = (const float *)(uintptr_t)st.ubuf[1][0].addr;
                     tr_dim_det = (fc[0] < 0.05f && fc[1] < 0.05f && fc[2] < 0.05f && fc[3] > 0.15f && fc[3] < 0.88f);
                 }
-                if (title_modal_det || tr_dim_det) {
+                bool title_save_det = framepace_on_title() && pane && (adapted || fixed) &&
+                                      f[132] >= 900.0f && f[132] <= 1100.0f && f[133] >= 55.0f && f[133] <= 90.0f &&
+                                      f[19] >= 350.0f && f[19] <= 580.0f;
+                if (title_modal_det || tr_dim_det || title_save_det) {
                     extern void widescreen_title_subscreen_seen(void);
                     widescreen_title_subscreen_seen();
                 }
@@ -5789,7 +5792,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             bool map_corner_bot = fabsf(lx) >= 480.0f && ly <= -285.0f && f[132] <= 360.0f && f[133] <= 220.0f;
                             bool map_top_bar = (hbar && my_hi >= 295.0f && my_lo >= 230.0f) || map_corner_top;
                             bool map_bot_bar = (hbar && my_lo <= -295.0f && my_hi <= -230.0f) || map_corner_bot;
-                            bool map_bg = (f[132] >= (ws ? ws->map_backdrop_min_w : 1490.0f) &&
+                            bool map_bg = (g_cur_fs_hash != 0xe91b1fb6e1eb920bull &&
+                                           f[132] >= (ws ? ws->map_backdrop_min_w : 1490.0f) &&
                                            f[133] >= (ws ? ws->map_backdrop_min_h : 600.0f)) ||
                                           (g_cur_fs_hash == 0xc94630386244616eull && full_width_pane(f) && f[133] >= 680.0f &&
                                            fabsf(f[19]) <= 60.0f);

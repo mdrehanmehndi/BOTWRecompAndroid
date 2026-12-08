@@ -51,6 +51,7 @@ Settings g_settings = {
     .gfx_depth_upside_down = false,
     .gfx_depth_far = 1000.0f,
     .gfx_depth_debug = false,
+    .gfx_ssr_intensity = 1.0f,
 #ifdef __ANDROID__
     .show_fps = true,  // (the performance overlay, ui/perf_overlay.mm: on until turned off in the menu)
     .touch_controls = true,
@@ -448,6 +449,10 @@ void settings_load(void) {
         else if (!strcmp(key, "gfx_mods_bypass")) g_settings.gfx_mods_bypass = atoi(val) != 0;
         else if (!strcmp(key, "gfx_clarity_stack")) { int v = atoi(val); g_settings.gfx_clarity_stack = (v >= 0 && v <= 5) ? v : 0; }
         else if (!strcmp(key, "gfx_ssr_stack")) g_settings.gfx_ssr_stack = atoi(val) != 0;
+        else if (!strcmp(key, "gfx_ssr_intensity")) {
+            float v = (float)atof(val);
+            g_settings.gfx_ssr_intensity = v < 0.0f ? 0.0f : (v > 2.0f ? 2.0f : v);
+        }
         else if (!strcmp(key, "gfx_mods_preset")) snprintf(g_settings.gfx_mods_preset, sizeof g_settings.gfx_mods_preset, "%s", val);
         else if (!strcmp(key, "gfx_depth_reversed")) g_settings.gfx_depth_reversed = atoi(val) != 0;
         else if (!strcmp(key, "gfx_depth_upside_down")) g_settings.gfx_depth_upside_down = atoi(val) != 0;
@@ -566,9 +571,10 @@ static void settings_save_locked(void) {
             g_settings.coop_addr);
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
-    fprintf(f, "gfx_mods_enabled = %d\ngfx_mods_bypass = %d\ngfx_clarity_stack = %d\ngfx_ssr_stack = %d\ngfx_mods_preset = %s\n",
+    fprintf(f, "gfx_mods_enabled = %d\ngfx_mods_bypass = %d\ngfx_clarity_stack = %d\ngfx_ssr_stack = %d\ngfx_ssr_intensity = %.2f\ngfx_mods_preset = %s\n",
             g_settings.gfx_mods_enabled ? 1 : 0, g_settings.gfx_mods_bypass ? 1 : 0,
-            g_settings.gfx_clarity_stack, g_settings.gfx_ssr_stack ? 1 : 0, g_settings.gfx_mods_preset);
+            g_settings.gfx_clarity_stack, g_settings.gfx_ssr_stack ? 1 : 0, g_settings.gfx_ssr_intensity,
+            g_settings.gfx_mods_preset);
     fprintf(f, "gfx_depth_reversed = %d\ngfx_depth_upside_down = %d\ngfx_depth_far = %.1f\ngfx_depth_debug = %d\n",
             g_settings.gfx_depth_reversed ? 1 : 0, g_settings.gfx_depth_upside_down ? 1 : 0, g_settings.gfx_depth_far,
             g_settings.gfx_depth_debug ? 1 : 0);

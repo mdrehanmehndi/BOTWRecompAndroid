@@ -405,7 +405,7 @@ bool widescreen_in_menu(void) {
     }
     uint64_t last = atomic_load_explicit(&menu_last, memory_order_acquire);
     if (!last || now >= last + 15) return false;
-    if (!framepace_paused() && (!framepace_in_menu() || popup) && !ENV("LARECOMP_MENU_WAIT_FULL") && sf + 1 >= last)
+    if (!framepace_paused() && (!framepace_in_menu() || popup) && !ENV("LARECOMP_MENU_WAIT_FULL"))
         return false;
     return true;
 }
@@ -508,7 +508,7 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
     if (y < -360.5f || y > 360.5f || fabsf(x) >= 640.0f) return 0;
     if (x >= 290.0f && y >= -315.0f && y <= -140.0f) return widescreen_hud_top(x, y) != 0 ? e : -e;
     if (y >= 260.0f && (x < -120.0f || x > 290.0f)) return e;
-    if (y >= 170.0f && x < -460.0f) return e;
+    if (y >= 20.0f && x < -460.0f) return e;
     if (y < -316.5f || (y < row && x > -440.0f && x < 440.0f)) return -e;
     return 0;
 }

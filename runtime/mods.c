@@ -159,6 +159,21 @@ void mods_scan(void) {
         for (int i = 0; i < nfiles; i++) free(files[i].rel), free(files[i].host);
         nfiles = 0;
     }
+    cur = 0;
+    {
+        const char *hub = getenv("LARECOMP_HOTFIX_DIR");
+        if (!hub || !*hub) hub = "/storage/emulated/0/Download/BOTWRecompHotfix";
+        char hub_romfs[1200];
+        snprintf(hub_romfs, sizeof hub_romfs, "%s/mods/romfs", hub);
+        int before = nfiles;
+        walk(hub_romfs, "", -2);
+        if (nfiles > before) LOG("[mods] hotfix/mods/romfs: %d direct override file(s)\n", nfiles - before);
+    }
+    {
+        int before = nfiles;
+        walk("mods/romfs", "", -1);
+        if (nfiles > before) LOG("[mods] mods/romfs: %d direct override file(s)\n", nfiles - before);
+    }
     ModInfo m[MODS_MAX];
     int n = mods_list(m, MODS_MAX);
     for (int i = 0; i < n; i++) {

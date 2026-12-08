@@ -322,8 +322,8 @@ static int scope_layout(Ctl *c) {
     float pr = (hc->crouch_whistle_radius_u > 0.5f ? hc->crouch_whistle_radius_u : 3.2f) * u;
     float py = disp_h - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
     int n = 0;
-    c[n++] = (Ctl){disp_w - 8.0f * u, py, pr, TB_A, "PIN", false, 0, 0, -1};
-    c[n++] = (Ctl){disp_w - 19.0f * u, py, cr, TB_B, "CLOSE", false, 0, 0, -1};
+    c[n++] = (Ctl){disp_w - 8.0f * u, py, cr, TB_B, "CLOSE", false, 0, 0, -1};
+    c[n++] = (Ctl){disp_w - 8.0f * u, py + 9.5f * u, cr * 0.90f, TB_MINUS, "EDIT", false, 0, 0, -1};
     return n;
 }
 
@@ -1068,8 +1068,8 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 fingers[f].sx = x, fingers[f].sy = y;
             }
         }
-        if (ui_touch_mode && fingers[f].ctl == C_UI_AREA && fingers[f].sy >= ui_header_y() && !ui_two_tap) {
-            const float step = 55.0f;
+        if (ui_touch_mode && fingers[f].ctl == C_UI_AREA && (ui_touch_mode == 1 || fingers[f].sy >= ui_header_y()) && !ui_two_tap) {
+            const float step = (ui_touch_mode == 1) ? 36.0f : 55.0f;
             ui_acc_x += x - px;
             ui_acc_y += y - py;
             while (ui_acc_x >= step) { ui_queue_step(TB_RIGHT, 0); ui_acc_x -= step; }
@@ -1124,9 +1124,15 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             stick_update(s);
         }
     } else if ((e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) && f >= 0) {
-        if (scope_touch_on && e->type == SDL_EVENT_FINGER_UP && fingers[f].ctl >= 0 && fingers[f].ctl < 16 &&
-            SDL_GetTicks() - fingers[f].t0 < PULSE_MS) {
-            pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
+        if (scope_touch_on && e->type == SDL_EVENT_FINGER_UP) {
+            uint64_t now = SDL_GetTicks();
+            if (fingers[f].ctl == C_RSTICK) {
+                float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+                if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 18.0f * 18.0f)
+                    pulse_until[TB_A] = now + PULSE_MS;
+            } else if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS) {
+                pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
+            }
         }
         if (!editing && !scope_touch_on && !ui_touch_mode && !map_touch_on && e->type == SDL_EVENT_FINGER_UP && widescreen_is_loading_tip_active()) {
             uint64_t now = SDL_GetTicks();
@@ -1723,6 +1729,15 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
                     dl->AddCircleFilled(ImVec2(ctr.x, ctr.y + r * 0.04f), fmaxf(1.8f, r * 0.09f), col, 12);
                     dl->PathArcTo(ctr, r * 0.56f, -2.35f, -0.79f, 12);
                     dl->PathStroke(col, 0, st);
+                } else if (!strcmp(c[i].label, "EDIT")) {
+                    // Minimalist Ghost Edit Pins glyph (pin + pencil diagonal)
+                    ImVec2 head(ctr.x - r * 0.14f, ctr.y - r * 0.14f);
+                    dl->AddCircle(head, r * 0.20f, col, 16, st);
+                    dl->AddTriangleFilled(ImVec2(ctr.x - r * 0.25f, ctr.y + r * 0.02f),
+                                          ImVec2(ctr.x - r * 0.03f, ctr.y + r * 0.02f),
+                                          ImVec2(ctr.x - r * 0.14f, ctr.y + r * 0.36f), col);
+                    dl->AddLine(ImVec2(ctr.x + r * 0.12f, ctr.y + r * 0.32f),
+                                ImVec2(ctr.x + r * 0.38f, ctr.y - r * 0.22f), col, st * 1.15f);
                 } else if (!strcmp(c[i].label, "PIN")) {
                     // Minimalist map/scope Pin marker glyph
                     ImVec2 head(ctr.x, ctr.y - r * 0.14f);
