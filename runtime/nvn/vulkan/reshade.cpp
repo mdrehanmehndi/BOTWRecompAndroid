@@ -1469,7 +1469,7 @@ void vk_reshade_init(void) {
     {
         fs::path ssr_p = fs::path(kDirShaders) / "qUINT_ssr.fx";
         std::string cur_ssr;
-        bool need_ssr = !read_file_str(ssr_p, cur_ssr) || cur_ssr.find("BOTW_SSR_V2") == std::string::npos;
+        bool need_ssr = !read_file_bytes(ssr_p, cur_ssr) || cur_ssr.find("BOTW_SSR_V2") == std::string::npos;
         if (need_ssr) {
             std::ofstream ofs(ssr_p, std::ios::binary | std::ios::trunc);
             if (ofs) {
