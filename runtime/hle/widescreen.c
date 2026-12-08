@@ -605,8 +605,20 @@ bool widescreen_is_map_active(void) {
     return framepace_paused() && frame_recent(renderer_present_count(), seen, 1) && widescreen_in_menu();
 }
 
+static _Atomic uint64_t title_seen_frame;
+
+void widescreen_title_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&title_seen_frame, renderer_present_count(), memory_order_release);
+}
+
 bool widescreen_is_title_active(void) {
-    return framepace_on_title();
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    if (framepace_on_title()) return true;
+    if (g_game_version < 182 || framepace_paused() || in_world()) return false;
+    uint64_t tf = atomic_load_explicit(&title_seen_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), tf, 6);
 }
 
 void widescreen_title_subscreen_seen(void) {
@@ -617,7 +629,7 @@ void widescreen_title_subscreen_seen(void) {
 bool widescreen_is_title_subscreen_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_title_has_subscreen(void);
-    if (!framepace_on_title()) return false;
+    if (!widescreen_is_title_active()) return false;
     if (framepace_title_has_subscreen()) return true;
     uint64_t sf = atomic_load_explicit(&title_sub_frame, memory_order_acquire);
     return frame_recent(renderer_present_count(), sf, 3);
@@ -631,7 +643,7 @@ void widescreen_pause_inventory_seen(void) {
 bool widescreen_is_inventory_tab(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_paused(void);
-    if (!framepace_paused() || widescreen_is_map_active() || framepace_on_title()) return false;
+    if (!framepace_paused() || widescreen_is_map_active() || widescreen_is_title_active()) return false;
     uint64_t pf = atomic_load_explicit(&pause_inv_frame, memory_order_acquire);
     return frame_recent(renderer_present_count(), pf, 3);
 }
@@ -639,7 +651,8 @@ bool widescreen_is_inventory_tab(void) {
 bool widescreen_is_scope_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_paused(void);
-    if (g_game_version < 182 || framepace_paused() || framepace_on_title()) {
+    if (g_game_version < 182 || framepace_paused() || widescreen_is_title_active() ||
+        widescreen_is_map_active() || widescreen_in_menu()) {
         atomic_store_explicit(&scope_frame, 0, memory_order_release);
         return false;
     }
@@ -650,7 +663,7 @@ bool widescreen_is_scope_active(void) {
 bool widescreen_is_loading_tip_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_paused(void);
-    if (g_game_version < 182 || framepace_paused() || framepace_on_title() || in_world()) return false;
+    if (g_game_version < 182 || framepace_paused() || widescreen_is_title_active() || in_world()) return false;
     uint64_t now = renderer_present_count();
     uint64_t bf = atomic_load_explicit(&band_frame, memory_order_acquire);
     return frame_recent(now, bf, 4);
@@ -658,7 +671,7 @@ bool widescreen_is_loading_tip_active(void) {
 
 bool widescreen_is_pause_menu_active(void) {
     extern bool framepace_paused(void);
-    return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !framepace_on_title();
+    return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !widescreen_is_title_active();
 }
 
 bool widescreen_cropped(void);

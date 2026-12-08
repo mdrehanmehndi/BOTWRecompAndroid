@@ -319,11 +319,8 @@ static int scope_layout(Ctl *c) {
     const UiHudConfig *hc = config_ui_hud();
     float u = disp_h / 100.0f;
     float cr = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
-    float pr = (hc->crouch_whistle_radius_u > 0.5f ? hc->crouch_whistle_radius_u : 3.2f) * u;
-    float py = disp_h - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
     int n = 0;
-    c[n++] = (Ctl){disp_w - 8.0f * u, py, cr, TB_B, "CLOSE", false, 0, 0, -1};
-    c[n++] = (Ctl){disp_w - 8.0f * u, py + 9.5f * u, cr * 0.90f, TB_MINUS, "EDIT", false, 0, 0, -1};
+    c[n++] = (Ctl){disp_w - 6.0f * u, 6.0f * u, cr, TB_B, "CLOSE", false, 0, 0, -1};
     return n;
 }
 
@@ -370,7 +367,12 @@ static float ui_header_y(void) {
 static void ui_queue_step(int bit, uint64_t delay_ms) {
     if (ui_step_n >= 16) return;
     uint64_t now = SDL_GetTicks();
-    ui_step_q[ui_step_n++] = {bit, now + delay_ms, now + delay_ms + 85};
+    uint64_t start = now + delay_ms;
+    for (int i = 0; i < ui_step_n; i++) {
+        if (ui_step_q[i].bit == bit && ui_step_q[i].until + 50 > start)
+            start = ui_step_q[i].until + 50;
+    }
+    ui_step_q[ui_step_n++] = {bit, start, start + 85};
 }
 
 static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its layout entry)
