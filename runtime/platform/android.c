@@ -42,8 +42,9 @@ uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve
 // the setting is read, or a later switch on) wait in a buffer, so the file starts with the driver's and the GPU's lines.
 static pthread_mutex_t g_logf_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_logf;
+static FILE *g_hotfix_logf;
 static bool g_logf_in_folder;               // g_logf is in the picked folder (else the data root)
-static bool g_folder_started, g_root_started;  // this run's file was made there (a later switch on appends)
+static bool g_folder_started, g_root_started, g_hotfix_started;  // this run's file was made there (a later switch on appends)
 static char g_early[64 << 10];
 static size_t g_early_n;
 
@@ -59,7 +60,12 @@ static void log_file_line(const char *line) {
     if (g_logf) {
         fprintf(g_logf, "%s%s\n", stamp, line);
         fflush(g_logf);
-    } else if (!g_folder_started && !g_root_started && g_early_n + (size_t)sn + ln + 1 <= sizeof g_early) {
+    }
+    if (g_hotfix_logf) {
+        fprintf(g_hotfix_logf, "%s%s\n", stamp, line);
+        fflush(g_hotfix_logf);
+    }
+    if (!g_folder_started && !g_root_started && g_early_n + (size_t)sn + ln + 1 <= sizeof g_early) {
         memcpy(g_early + g_early_n, stamp, (size_t)sn);
         memcpy(g_early + g_early_n + sn, line, ln);
         g_early_n += (size_t)sn + ln;
@@ -185,12 +191,37 @@ static void android_mirror_logs_to_hotfix(void) {
     char logs_dir[1100], dst_cur[1100], dst_prev[1100], src_cur[1100], src_prev[1100];
     snprintf(logs_dir, sizeof logs_dir, "%s/logs", hub);
     if (access(logs_dir, W_OK) != 0) return;
+    pthread_mutex_lock(&g_logf_lock);
+    if (g_hotfix_logf) {
+        fflush(g_hotfix_logf);
+        pthread_mutex_unlock(&g_logf_lock);
+        return;
+    }
+    pthread_mutex_unlock(&g_logf_lock);
     snprintf(src_cur, sizeof src_cur, "%s/botwrecomp.log", rt_data_root());
     snprintf(src_prev, sizeof src_prev, "%s/botwrecomp-previous.log", rt_data_root());
     snprintf(dst_cur, sizeof dst_cur, "%s/botwrecomp-log.txt", logs_dir);
     snprintf(dst_prev, sizeof dst_prev, "%s/botwrecomp-log-previous.txt", logs_dir);
     mirror_one_log(src_cur, dst_cur);
     mirror_one_log(src_prev, dst_prev);
+}
+
+static void open_hotfix_mirror_locked(void) {
+    if (g_hotfix_logf) return;
+    const char *hub = getenv("LARECOMP_HOTFIX_DIR");
+    if (!hub || !*hub) hub = "/storage/emulated/0/Download/BOTWRecompHotfix";
+    char logs_dir[1100], dst_cur[1100], dst_prev[1100];
+    snprintf(logs_dir, sizeof logs_dir, "%s/logs", hub);
+    if (access(logs_dir, W_OK) != 0) return;
+    snprintf(dst_cur, sizeof dst_cur, "%s/botwrecomp-log.txt", logs_dir);
+    snprintf(dst_prev, sizeof dst_prev, "%s/botwrecomp-log-previous.txt", logs_dir);
+    if (!g_hotfix_started) rename(dst_cur, dst_prev);
+    g_hotfix_logf = fopen(dst_cur, g_hotfix_started ? "a" : "w");
+    if (g_hotfix_logf && !g_hotfix_started && g_early_n > 0) {
+        fwrite(g_early, 1, g_early_n, g_hotfix_logf);
+        fflush(g_hotfix_logf);
+    }
+    g_hotfix_started |= (g_hotfix_logf != NULL);
 }
 
 void android_log_file(bool on) {
@@ -201,22 +232,27 @@ void android_log_file(bool on) {
     if (!on) {
         if (g_logf) fclose(g_logf);
         g_logf = NULL;
-    } else if (!g_logf || !g_logf_in_folder) {  // (a folder picked while the data root's file is open: it moves)
-        if (g_logf) fflush(g_logf);
-        int fd = picked_folder_log(!g_folder_started);
-        FILE *f = fd >= 0 ? fdopen(fd, "a") : NULL;
-        if (fd >= 0 && !f) close(fd);
-        if (f) {
-            if (!g_folder_started) log_file_begin(f, root);
-            if (g_logf) fclose(g_logf);
-            g_logf = f;
-            g_logf_in_folder = g_folder_started = true;
-        } else if (!g_logf) {
-            if (!g_root_started) rename(root, root_prev);  // (a crash's log survives the next start)
-            g_logf = fopen(root, g_root_started ? "a" : "w");
-            if (g_logf && !g_root_started) log_file_begin(g_logf, root);
-            g_root_started |= g_logf != NULL;
-            g_logf_in_folder = false;
+        if (g_hotfix_logf) fclose(g_hotfix_logf);
+        g_hotfix_logf = NULL;
+    } else {
+        open_hotfix_mirror_locked();
+        if (!g_logf || !g_logf_in_folder) {  // (a folder picked while the data root's file is open: it moves)
+            if (g_logf) fflush(g_logf);
+            int fd = picked_folder_log(!g_folder_started);
+            FILE *f = fd >= 0 ? fdopen(fd, "a") : NULL;
+            if (fd >= 0 && !f) close(fd);
+            if (f) {
+                if (!g_folder_started) log_file_begin(f, root);
+                if (g_logf) fclose(g_logf);
+                g_logf = f;
+                g_logf_in_folder = g_folder_started = true;
+            } else if (!g_logf) {
+                if (!g_root_started) rename(root, root_prev);  // (a crash's log survives the next start)
+                g_logf = fopen(root, g_root_started ? "a" : "w");
+                if (g_logf && !g_root_started) log_file_begin(g_logf, root);
+                g_root_started |= g_logf != NULL;
+                g_logf_in_folder = false;
+            }
         }
     }
     pthread_mutex_unlock(&g_logf_lock);
@@ -613,7 +649,11 @@ static void android_mark_hotfix_boot_ok(void) {
 
 void plat_init(void) {
     log_to_logcat();
+    // Called after SDL_main starts (never inside constructor functions) so crashed early init rolls back cleanly.
     android_mark_hotfix_boot_ok();
+    pthread_mutex_lock(&g_logf_lock);
+    open_hotfix_mirror_locked();
+    pthread_mutex_unlock(&g_logf_lock);
 }
 
 // "The executable": a file in the folder the app copies its shipped resources to (internal storage, files/res: the
@@ -671,6 +711,13 @@ void plat_fatal_notice(void) {
     extern void vk_pass_ring_dump(void);
     vk_pass_ring_dump();  // (the crashing thread's last passes, where kept: vulkan/rpcompat.c)
     fflush(stderr);
+    usleep(15000);
+    pthread_mutex_lock(&g_logf_lock);
+    open_hotfix_mirror_locked();
+    if (g_logf) fflush(g_logf);
+    if (g_hotfix_logf) fflush(g_hotfix_logf);
+    pthread_mutex_unlock(&g_logf_lock);
+    android_mirror_logs_to_hotfix();
     char message[1400];
     snprintf(message, sizeof message, "BOTWRecompAndroid stopped because of an error.\n\n%s\n\n"
              "Please include a screenshot of this message and your app/driver version in your bug report.\n"

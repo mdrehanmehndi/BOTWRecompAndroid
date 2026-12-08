@@ -21,3 +21,7 @@ tools/venv/
 venv/
 __pycache__/
 .DS_Store
+# signing keys: never committed
+*.jks
+*.keystore
+keystore.properties

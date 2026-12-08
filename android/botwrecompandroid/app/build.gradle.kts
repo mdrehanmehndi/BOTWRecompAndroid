@@ -21,7 +21,7 @@ android {
         applicationId = "com.botwrecomp.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 62
+        versionCode = 62 + (System.getenv("GITHUB_RUN_NUMBER")?.takeIf { it.isNotBlank() }?.toInt() ?: 0)
         versionName = "0.6.4-beta"
         ndk {
             abiFilters += "arm64-v8a"
@@ -67,12 +67,25 @@ android {
     }
 
     signingConfigs {
-        if (releaseKey.exists()) create("release") {
-            val p = Properties().apply { releaseKey.inputStream().use { load(it) } }
-            storeFile = file(p.getProperty("storeFile"))
-            storePassword = p.getProperty("storePassword")
-            keyAlias = p.getProperty("keyAlias")
-            keyPassword = p.getProperty("keyPassword")
+        val envStore = System.getenv("ANDROID_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+        val envPass = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        val envAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        val envKeyPass = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        if (envStore != null && envPass != null && envAlias != null && envKeyPass != null && file(envStore).exists()) {
+            create("release") {
+                storeFile = file(envStore)
+                storePassword = envPass
+                keyAlias = envAlias
+                keyPassword = envKeyPass
+            }
+        } else if (releaseKey.exists()) {
+            create("release") {
+                val p = Properties().apply { releaseKey.inputStream().use { load(it) } }
+                storeFile = file(p.getProperty("storeFile"))
+                storePassword = p.getProperty("storePassword")
+                keyAlias = p.getProperty("keyAlias")
+                keyPassword = p.getProperty("keyPassword")
+            }
         }
     }
 

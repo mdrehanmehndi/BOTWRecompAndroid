@@ -60,44 +60,56 @@ bool framepace_on(void) {
 }
 
 // ------------------------------------------------------------------ the frame rate
+static inline bool valid_guest_ptr(uint64_t p) {
+    return GUEST_LO && p >= GUEST_LO && p <= GUEST_HI - 0x40 && !(p & 7);
+}
+
 // The menus: the game is paused (pause menu, map), or the title screen's menu is up (screen 1 in the UI screen
 // manager [0x7001c05d88]: +0x28 count, +0x30 screens by id).
 static bool in_menu(void) {
+    if (!GUEST_LO) return false;
     if (*(uint32_t *)(uintptr_t)PAUSE_STATE) return true;
-    uint64_t mgr = *(uint64_t *)(uintptr_t)*(uint64_t *)(uintptr_t)UI_SCREENS;
-    return mgr && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
-           *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 8);
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    uint64_t mgr = valid_guest_ptr(holder) ? *(uint64_t *)(uintptr_t)holder : 0;
+    if (!valid_guest_ptr(mgr)) return false;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    return cnt > 1 && cnt < 64 && valid_guest_ptr(list) && *(uint64_t *)(uintptr_t)(list + 8);
 }
 
 // (widescreen.c: the HUD stays in place in the menus)
 bool framepace_in_menu(void) { return g_game_version >= 182 && in_menu(); }
-bool framepace_paused(void) { return g_game_version >= 182 && *(uint32_t *)(uintptr_t)PAUSE_STATE != 0; }
+bool framepace_paused(void) { return g_game_version >= 182 && GUEST_LO && *(uint32_t *)(uintptr_t)PAUSE_STATE != 0; }
 
 // The menu flag is only the UI screen stack (not the pause state): the title's menu, or a screen the game puts over the
 // world (an item pickup's popup, #620) - widescreen_in_menu tells them apart by the world being drawn.
-bool framepace_menu_screens_only(void) { return g_game_version >= 182 && !*(uint32_t *)(uintptr_t)PAUSE_STATE && in_menu(); }
+bool framepace_menu_screens_only(void) { return g_game_version >= 182 && GUEST_LO && !*(uint32_t *)(uintptr_t)PAUSE_STATE && in_menu(); }
 
 // (widescreen.c) the title screen's menu is up - screen 1 in the UI screen manager, as in_menu - and the game isn't paused
 bool framepace_on_title(void) {
-    if (g_game_version < 182) return false;
+    if (g_game_version < 182 || !GUEST_LO) return false;
     uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
-    uint64_t mgr = holder ? *(uint64_t *)(uintptr_t)holder : 0;
-    bool on = mgr && !*(uint32_t *)(uintptr_t)PAUSE_STATE && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
-              *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 8);
+    uint64_t mgr = valid_guest_ptr(holder) ? *(uint64_t *)(uintptr_t)holder : 0;
+    uint32_t cnt = valid_guest_ptr(mgr) ? VF(uint32_t, mgr, 0x28) : 0;
+    uint64_t list = valid_guest_ptr(mgr) ? VF(uint64_t, mgr, 0x30) : 0;
+    bool on = valid_guest_ptr(mgr) && !*(uint32_t *)(uintptr_t)PAUSE_STATE && cnt > 1 && cnt < 64 &&
+              valid_guest_ptr(list) && *(uint64_t *)(uintptr_t)(list + 8);
     static int last = -1;
     if (getenv("LARECOMP_LOG_TITLE") && on != last) {
         last = on;
-        LOG("[framepace] title screen %d (screens %u, menu %d)\n", on, mgr ? VF(uint32_t, mgr, 0x28) : 0, in_menu());
+        LOG("[framepace] title screen %d (screens %u, menu %d)\n", on, cnt, in_menu());
     }
     return on;
 }
 
 bool framepace_title_has_subscreen(void) {
-    if (g_game_version < 182) return false;
+    if (g_game_version < 182 || !GUEST_LO) return false;
     uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
-    uint64_t mgr = holder ? *(uint64_t *)(uintptr_t)holder : 0;
-    return mgr && !*(uint32_t *)(uintptr_t)PAUSE_STATE && VF(uint32_t, mgr, 0x28) > 2 && VF(uint64_t, mgr, 0x30) &&
-           *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 16);
+    uint64_t mgr = valid_guest_ptr(holder) ? *(uint64_t *)(uintptr_t)holder : 0;
+    if (!valid_guest_ptr(mgr) || *(uint32_t *)(uintptr_t)PAUSE_STATE) return false;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    return cnt > 2 && cnt < 64 && valid_guest_ptr(list) && *(uint64_t *)(uintptr_t)(list + 16);
 }
 
 // An event is running: a cutscene, a talk, an item fanfare (ksys::evt::Manager [0x7001cd8db8]: its active event at

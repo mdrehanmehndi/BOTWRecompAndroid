@@ -2022,7 +2022,11 @@ static void prelaunch_tab(float sc) {
     opt_section("Runtime Hotfix (libmain.so)");
     {
         const char *hst = getenv("LARECOMP_HOTFIX_STATUS");
-        opt_info("Active runtime", hst && *hst ? hst : "Bundled APK libmain.so",
+        const char *hbg = getenv("LARECOMP_HOTFIX_BADGE");
+        const char *badge = (hbg && *hbg) ? hbg : "[BUNDLED]";
+        opt_info("Runtime badge", badge,
+                 "Shows [HOTFIX <sha256>] when an external arm64-v8a libmain.so is loaded, or [BUNDLED] for the APK's built-in runtime.");
+        opt_info("Active runtime", hst && *hst ? hst : "Bundled APK libmain.so [BUNDLED]",
                  "Drops /storage/emulated/0/Download/BOTWRecompHotfix/libmain.so into app-private storage on boot "
                  "with auto-rollback on crash. No APK reinstall needed for runtime updates.");
         if (opt_button("Grant Hotfix Folder Access", "Opens All Files Access permission and initializes /storage/emulated/0/Download/BOTWRecompHotfix/.", "Grant"))
@@ -2594,14 +2598,31 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         text(dl, F_BADGE, ImVec2(tx, ty + l1 + 7 * k), UI_RGBA(0xC3, 0xCB, 0xB4, 0xFF), "ANDROID", 0, 0, 4.4f);
     }
     std::string ver = app_version();
+    float badge_right = B.x - hx;
     if (ver.find("beta") != std::string::npos) {
         SizeOverride so(11);
         const char *t = "BETA";
         ImVec2 ts = text_size(F_BADGE, t, 0, 0, 1.8f);
-        ImVec2 b1(B.x - hx, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
+        ImVec2 b1(badge_right, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
         dl->AddRectFilled(b0, b1, UI_RGBA(0x15, 0x2C, 0x35, 0x4D), 6 * k);
         dl->AddRect(b0, b1, UI_RGBA(0xE4, 0xCC, 0x89, 0x45), 6 * k, 0, fmaxf(1, k));
         text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), UI_RGBA(0xEA, 0xD8, 0xA1, 0xFF), t, 0, 0, 1.8f);
+        badge_right = b0.x - 8 * k;
+    }
+    {
+        const char *hbg = getenv("LARECOMP_HOTFIX_BADGE");
+        const char *ht = (hbg && *hbg) ? hbg : "[BUNDLED]";
+        bool is_hf = strncmp(ht, "[HOTFIX", 7) == 0;
+        SizeOverride so(11);
+        ImVec2 hts = text_size(F_BADGE, ht, 0, 0, 1.4f);
+        ImVec2 hb1(badge_right, A.y + hy + mark * 0.5f + (hts.y + 14 * k) * 0.5f);
+        ImVec2 hb0(hb1.x - hts.x - 20 * k, hb1.y - hts.y - 14 * k);
+        ImU32 hfill = is_hf ? UI_RGBA(0x10, 0x3A, 0x45, 0x80) : UI_RGBA(0x15, 0x2C, 0x35, 0x4D);
+        ImU32 hbrd = is_hf ? UI_RGBA(0x42, 0xD7, 0xF5, 0x99) : UI_RGBA(0xB1, 0xC3, 0xB6, 0x40);
+        ImU32 htxt = is_hf ? UI_RGBA(0x6B, 0xE7, 0xFF, 0xFF) : UI_RGBA(0xB1, 0xC3, 0xB6, 0xE6);
+        dl->AddRectFilled(hb0, hb1, hfill, 6 * k);
+        dl->AddRect(hb0, hb1, hbrd, 6 * k, 0, fmaxf(1, k));
+        text(dl, F_BADGE, ImVec2(hb0.x + 10 * k, hb0.y + 7 * k), htxt, ht, 0, 0, 1.4f);
     }
     float head_h = 2 * hy + mark;
 
