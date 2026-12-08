@@ -5552,6 +5552,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             extern bool widescreen_narrow_vert_plus(void);
             extern bool widescreen_in_menu(void);
             extern bool widescreen_cropped(void);
+            extern bool widescreen_is_scope_active(void);
             bool centred = widescreen_ui_centred();
             float g = centred ? widescreen_factor() : 1.0f, a = fabsf(f[5] / f[0]);
             bool tall = centred && g >= 9.0f / 16.0f && g < 0.999f;
@@ -5582,8 +5583,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (!told && fabsf(ly) < 80.0f) told = true, LOG("[widescreen] a message box in the middle (y %.0f)\n", ly);
             }
             if (pane && g_cur_fs_hash == 0x3911f651724ed296ull && fabsf(lx) < 1.0f &&
-                fabsf(fabsf(ly) - 304.0f) < 1.0f) {
-                extern void widescreen_scope_seen(void);  // (the scope's frame bars)
+                (fabsf(fabsf(ly) - 304.0f) < 1.0f || (fabsf(ly) < 1.0f && f[132] >= 1200.0f && f[133] >= 600.0f))) {
+                extern void widescreen_scope_seen(void);  // (the scope's frame bars or expanded W_Shadow_00)
                 widescreen_scope_seen();
             }
             if (pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && widescreen_in_menu())
@@ -5600,15 +5601,20 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     const float *fc = (const float *)(uintptr_t)st.ubuf[1][0].addr;
                     tr_dim_det = (fc[0] < 0.05f && fc[1] < 0.05f && fc[2] < 0.05f && fc[3] > 0.15f && fc[3] < 0.88f);
                 }
-                bool title_save_det = framepace_on_title() && pane && (adapted || fixed) &&
-                                      f[132] >= 900.0f && f[132] <= 1100.0f && f[133] >= 55.0f && f[133] <= 90.0f &&
-                                      f[19] >= 350.0f && f[19] <= 580.0f;
+                bool save_vis = true;
+                if (st.ubuf[1][0].addr >= 0x10000 && st.ubuf[1][0].size >= 16) {
+                    const float *fc = (const float *)(uintptr_t)st.ubuf[1][0].addr;
+                    save_vis = fc[3] > 0.10f;
+                }
+                bool title_save_det = framepace_on_title() && pane && (adapted || fixed) && save_vis &&
+                                      f[132] >= 800.0f && f[132] <= 1120.0f && f[133] >= 55.0f && f[133] <= 95.0f &&
+                                      fabsf(f[19]) <= 580.0f;
                 if (title_modal_det || tr_dim_det || title_save_det) {
                     extern void widescreen_title_subscreen_seen(void);
                     widescreen_title_subscreen_seen();
                 }
             }
-            if (!widescreen_in_menu() && pane && (adapted || fixed)) {
+            if (!widescreen_in_menu() && !widescreen_is_scope_active() && pane && (adapted || fixed)) {
                 bool cover_det = tall_full_cover(f);
                 bool band_det = full_width_pane(f) && fabsf(f[20]) < 0.01f && f[21] > 0.01f && fabsf(f[22]) < 0.01f &&
                                 f[133] >= 16.0f && f[133] < 719.5f;
@@ -5647,14 +5653,19 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (rx0 > rx1) { float t = rx0; rx0 = rx1; rx1 = t; }
                 if (ry0 > ry1) { float t = ry0; ry0 = ry1; ry1 = t; }
                 const WidescreenConfig *ws = ws_det;
-                bool title_dimmer_panel = ws && framepace_on_title() && pane && (adapted || fixed) &&
+                bool pre_expanded_title = (f[133] >= 1200.0f || fabsf(f[133] - 960.0f) < 2.0f ||
+                                           fabsf(f[133] - 1040.0f) < 2.0f || fabsf(f[133] - 1020.0f) < 2.0f ||
+                                           fabsf(f[133] - 920.0f) < 2.0f || fabsf(f[133] - 898.0f) < 2.0f ||
+                                           fabsf(f[133] - 829.0f) < 2.0f);
+                bool title_dimmer_panel = ws && framepace_on_title() && pane && (adapted || fixed) && !pre_expanded_title &&
                                           ((g_cur_fs_hash == 0xc94630386244616eull && f[132] >= 1200.0f && f[133] >= 680.0f && fabsf(f[19]) <= 60.0f) ||
                                            (f[132] >= 440.0f && f[132] <= 540.0f && (ry1 - ry0) >= 680.0f && f[19] >= -100.0f));
                 bool title_modal_sub = framepace_on_title() && pane && (adapted || fixed) &&
                                        f[132] >= 600.0f && f[132] <= 1220.0f && f[133] >= 250.0f && f[133] <= 690.0f &&
                                        fabsf(f[19]) <= 150.0f;
-                bool title_art = !cropped && ws && framepace_on_title() && pane && (adapted || fixed) && !title_dimmer_panel &&
-                                 !title_modal_sub && isfinite(rx0) && isfinite(rx1) && isfinite(ry0) && isfinite(ry1) &&
+                bool title_art = !cropped && ws && framepace_on_title() && pane && (adapted || fixed) && !pre_expanded_title &&
+                                 !title_dimmer_panel && !title_modal_sub &&
+                                 isfinite(rx0) && isfinite(rx1) && isfinite(ry0) && isfinite(ry1) &&
                                  (rx1 - rx0) >= ws->title_cover_min_w && (ry1 - ry0) >= ws->title_cover_min_h;
                 if (title_dimmer_panel) {
                     // Stretch Title Screen translucent gradient/dimmer panels vertically to full 3000x2120 height, keeping logo/buttons 1:1.
@@ -5705,18 +5716,20 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         for (int hi = 0; hi < ws->n_extra_backdrop_hashes; hi++)
                             if (g_cur_fs_hash == ws->extra_backdrop_hashes[hi]) { extra_hash = true; break; }
                     }
-                    bool menu_sliding_dimmer = pane && ws && widescreen_in_menu() && !widescreen_map_open(g) &&
+                    bool not_line02 = !(fabsf(f[132] - 4590.0f) < 12.0f && fabsf(f[133] - 574.0f) < 12.0f);
+                    bool menu_sliding_dimmer = pane && ws && not_line02 && widescreen_in_menu() && !widescreen_map_open(g) &&
                                                f[132] >= ws->dimmer_min_w && f[133] >= ws->dimmer_min_h &&
-                                               (fabsf(f[19]) - f[132] * 0.5f <= 640.0f);
-                    bool menu_dimmer = pane && ws && (framepace_in_menu() || framepace_on_title()) && !widescreen_map_open(g) &&
+                                               (fabsf(f[19]) <= 600.0f || fabsf(f[19]) - f[132] * 0.5f <= 640.0f);
+                    bool menu_dimmer = pane && ws && not_line02 && (framepace_in_menu() || framepace_on_title()) && !widescreen_map_open(g) &&
                                        f[132] >= ws->dimmer_min_w && f[133] >= ws->dimmer_min_h &&
                                        (fabsf(f[19]) <= ws->dimmer_max_center_x || menu_sliding_dimmer);
                     bool centered_or_sliding = pane && ((ws && fabsf(f[19]) <= ws->dimmer_max_center_x) || menu_sliding_dimmer);
-                    bool is_backdrop = pane && !widescreen_map_open(g) && (g_wide_backdrop || menu_dimmer || extra_hash) &&
-                                       centered_or_sliding &&
+                    bool is_backdrop = pane && not_line02 && !widescreen_map_open(g) && !widescreen_is_scope_active() &&
+                                       (g_wide_backdrop || menu_dimmer || extra_hash) && centered_or_sliding &&
                                        (full_width_pane(f) || tall_full_cover(f) || menu_dimmer || extra_hash ||
                                         g_cur_fs_hash == 0xc94630386244616eull || g_cur_fs_hash == 0xd4fa32dabc35066cull);
-                    bool is_cover = !cropped && !widescreen_map_open(g) && pane && (tall_full_cover(f) || menu_dimmer || extra_hash);
+                    bool is_cover = !cropped && not_line02 && !widescreen_map_open(g) && !widescreen_is_scope_active() && pane &&
+                                    (tall_full_cover(f) || menu_dimmer || extra_hash);
                     // Full-width edge bands (e.g. loading screen cream header & black footer) extend their outer edge to +-360/g.
                     float y_lo = 0, y_hi = 0, e_need = 0;
                     bool band_cand = !cropped && !widescreen_map_open(g) && pane && (adapted || fixed) && full_width_pane(f) &&
@@ -5790,8 +5803,8 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                         isfinite(my_lo) && isfinite(my_hi);
                             bool map_corner_top = fabsf(lx) >= 480.0f && ly >= 285.0f && f[132] <= 360.0f && f[133] <= 220.0f;
                             bool map_corner_bot = fabsf(lx) >= 480.0f && ly <= -285.0f && f[132] <= 360.0f && f[133] <= 220.0f;
-                            bool map_top_bar = (hbar && my_hi >= 295.0f && my_lo >= 230.0f) || map_corner_top;
-                            bool map_bot_bar = (hbar && my_lo <= -295.0f && my_hi <= -230.0f) || map_corner_bot;
+                            bool map_top_bar = fabsf(ly) < 380.0f && ((hbar && my_hi >= 295.0f && my_lo >= 230.0f) || map_corner_top);
+                            bool map_bot_bar = fabsf(ly) < 380.0f && ((hbar && my_lo <= -295.0f && my_hi <= -230.0f) || map_corner_bot);
                             bool map_bg = (g_cur_fs_hash != 0xe91b1fb6e1eb920bull &&
                                            f[132] >= (ws ? ws->map_backdrop_min_w : 1490.0f) &&
                                            f[133] >= (ws ? ws->map_backdrop_min_h : 600.0f)) ||
@@ -5806,9 +5819,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                 tall_fit_proj(m, g_fb, vert_plus, fixed);
                                 m[23] = f[23] + dy_bot;
                             } else if (map_bg) {
-                                // Stretch ONLY solid/backdrop dark vignettes across 7:5 height, leaving grid & tiles 1:1.
+                                // Expand ONLY stock <=720p dark vignettes across 7:5 height; pre-expanded 960p vignettes fit 1:1.
                                 tall_fit_proj(m, g_fb, vert_plus, fixed);
-                                for (int i = 20; i < 24; i++) m[i] /= g_fb;
+                                if (f[133] < 850.0f) for (int i = 20; i < 24; i++) m[i] /= g_fb;
                             } else {
                                 // Unified 1:1 square-pixel Vert+ projection (X=1.0, Y=g_fb) for map grid, shrines, stamps, Hero's Path, cursor.
                                 if (adapted && vert_plus) {
@@ -5926,7 +5939,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         g_cur_fs_hash == 0xe91b1fb6e1eb920bull ? " MAP TERRAIN" : "");
             }
             if (size >= 0x230 && f[15] == 0 && g_cur_fs_hash == 0x3911f651724ed296ull && fabsf(f[19]) < 1.0f &&
-                fabsf(fabsf(f[23]) - 304.0f) < 1.0f) {
+                (fabsf(fabsf(f[23]) - 304.0f) < 1.0f || (fabsf(f[23]) < 1.0f && f[132] >= 1200.0f && f[133] >= 600.0f))) {
                 extern void widescreen_scope_seen(void);  // (the scope's frame bars: the view keeps 16:9 with bars)
                 widescreen_scope_seen();
             }

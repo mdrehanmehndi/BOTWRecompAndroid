@@ -1069,13 +1069,14 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             }
         }
         if (ui_touch_mode && fingers[f].ctl == C_UI_AREA && (ui_touch_mode == 1 || fingers[f].sy >= ui_header_y()) && !ui_two_tap) {
-            const float step = (ui_touch_mode == 1) ? 36.0f : 55.0f;
+            const float step = (ui_touch_mode == 1) ? fmaxf(36.0f, disp_h * 0.025f) : fmaxf(48.0f, disp_h * 0.032f);
             ui_acc_x += x - px;
             ui_acc_y += y - py;
-            while (ui_acc_x >= step) { ui_queue_step(TB_RIGHT, 0); ui_acc_x -= step; }
-            while (ui_acc_x <= -step) { ui_queue_step(TB_LEFT, 0); ui_acc_x += step; }
-            while (ui_acc_y >= step) { ui_queue_step(TB_DOWN, 0); ui_acc_y -= step; }
-            while (ui_acc_y <= -step) { ui_queue_step(TB_UP, 0); ui_acc_y += step; }
+            uint64_t delay_ms = 0;
+            while (ui_acc_x >= step) { ui_queue_step(TB_RIGHT, delay_ms); delay_ms += 90; ui_acc_x -= step; }
+            while (ui_acc_x <= -step) { ui_queue_step(TB_LEFT, delay_ms); delay_ms += 90; ui_acc_x += step; }
+            while (ui_acc_y >= step) { ui_queue_step(TB_DOWN, delay_ms); delay_ms += 90; ui_acc_y -= step; }
+            while (ui_acc_y <= -step) { ui_queue_step(TB_UP, delay_ms); delay_ms += 90; ui_acc_y += step; }
         }
         if (map_touch_on && fingers[f].ctl == C_MAP_PAN) {
             if (map_popup_open) {
@@ -1204,6 +1205,16 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
             if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
                 pulse_until[TB_MINUS] = now + PULSE_MS;
+            }
+        }
+        if (!editing && !scope_touch_on && !ui_touch_mode && !map_touch_on && icons_on &&
+            e->type == SDL_EVENT_FINGER_UP && fingers[f].ctl == C_RSTICK) {
+            uint64_t now = SDL_GetTicks();
+            float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
+            if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 18.0f * 18.0f &&
+                fingers[f].sx >= disp_w * 0.45f && fingers[f].sx <= disp_w * 0.82f &&
+                fingers[f].sy >= disp_h * 0.62f && fingers[f].sy <= disp_h * 0.86f) {
+                pulse_until[TB_A] = now + PULSE_MS;
             }
         }
         if ((fingers[f].ctl == C_STICK || fingers[f].ctl == C_RSTICK) && !editing) stick_release(fingers[f].ctl == C_RSTICK);

@@ -498,9 +498,12 @@ bool widescreen_hud_suppressed(void) {
 // loading bands, and scope intact.
 static float hud_anchor_wide(float x, float y, float row, float wide) {
     extern uint64_t renderer_present_count(void);
+    extern uint64_t vk_scene_frame(void);
+    extern bool framepace_paused(void);
     if (!isfinite(wide) || wide < NARROW_MIN || wide >= 0.999f || !ui_centred_wide(wide) || !in_world()) return 0;
-    if (widescreen_in_menu()) return 0;
     uint64_t now = renderer_present_count();
+    bool map_covering = frame_recent(now, atomic_load_explicit(&map_frame, memory_order_acquire), 1);
+    if (framepace_paused() && (map_covering || (int64_t)now - (int64_t)vk_scene_frame() > 1)) return 0;
     if (frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
     if (frame_recent(now, atomic_load_explicit(&talk_frame, memory_order_acquire), 3)) return 0;
     if (frame_recent(now, atomic_load_explicit(&scope_frame, memory_order_acquire), 3)) return 0;
@@ -508,7 +511,7 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
     if (y < -360.5f || y > 360.5f || fabsf(x) >= 640.0f) return 0;
     if (x >= 290.0f && y >= -315.0f && y <= -140.0f) return widescreen_hud_top(x, y) != 0 ? e : -e;
     if (y >= 260.0f && (x < -120.0f || x > 290.0f)) return e;
-    if (y >= 20.0f && x < -460.0f) return e;
+    if (y >= -30.0f && x < -460.0f) return e;
     if (y < -316.5f || (y < row && x > -440.0f && x < 440.0f)) return -e;
     return 0;
 }

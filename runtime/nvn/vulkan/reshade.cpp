@@ -1463,18 +1463,28 @@ void vk_reshade_init(void) {
     fs::create_directories(kDirCache, ec);
 
     write_file_if_missing(fs::path(kDirShaders) / "ReShadeUI.fxh", reshade_builtin::kReShadeUI_fxh);
-    write_file_if_missing(fs::path(kDirShaders) / "ReShade.fxh", reshade_builtin::kReShade_fxh);
+    {
+        fs::path rs_p = fs::path(kDirShaders) / "ReShade.fxh";
+        std::string cur_rs;
+        if (!read_file_bytes(rs_p, cur_rs) || cur_rs.find("BOTW_RESHADE_V3") == std::string::npos) {
+            std::ofstream ofs(rs_p, std::ios::binary | std::ios::trunc);
+            if (ofs) {
+                ofs << reshade_builtin::kReShade_fxh;
+                LOG("[reshade] updated built-in ReShade.fxh (BOTW_RESHADE_V3)\n");
+            }
+        }
+    }
     write_file_if_missing(fs::path(kDirShaders) / "BOTW_Clarity.fx", reshade_builtin::kBOTW_Clarity_fx);
     write_file_if_missing(fs::path(kDirShaders) / "BOTW_DepthDebug.fx", reshade_builtin::kBOTW_DepthDebug_fx);
     {
         fs::path ssr_p = fs::path(kDirShaders) / "qUINT_ssr.fx";
         std::string cur_ssr;
-        bool need_ssr = !read_file_bytes(ssr_p, cur_ssr) || cur_ssr.find("BOTW_SSR_V2") == std::string::npos;
+        bool need_ssr = !read_file_bytes(ssr_p, cur_ssr) || cur_ssr.find("BOTW_SSR_V3") == std::string::npos;
         if (need_ssr) {
             std::ofstream ofs(ssr_p, std::ios::binary | std::ios::trunc);
             if (ofs) {
                 ofs << reshade_builtin::kQUINT_ssr_fx;
-                LOG("[reshade] updated built-in qUINT_ssr.fx (BOTW_SSR_V2)\n");
+                LOG("[reshade] updated built-in qUINT_ssr.fx (BOTW_SSR_V3)\n");
             }
         }
     }
@@ -1597,6 +1607,18 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
     VkImageView depth_in_view = (depth_in && depth_in->image)
         ? vk_image_view(depth_in, VK_IMAGE_VIEW_TYPE_2D, depth_in->format, 0, 1, 0, 1, id_sw, VK_IMAGE_ASPECT_DEPTH_BIT)
         : color_in_view;
+    {
+        static bool logged_depth = false;
+        if (!logged_depth) {
+            logged_depth = true;
+            LOG("[reshade] DepthTex: valid=%d %ux%u vkFmt=%d reversed=%d upside_down=%d far=%.1f color=%ux%u ssr=%d clarity=%d\n",
+                (depth_in && depth_in->image) ? 1 : 0,
+                depth_in ? depth_in->width : 0u, depth_in ? depth_in->height : 0u,
+                depth_in ? (int)depth_in->format : 0,
+                g_settings.gfx_depth_reversed ? 1 : 0, g_settings.gfx_depth_upside_down ? 1 : 0,
+                g_settings.gfx_depth_far, w, h, g_settings.gfx_ssr_stack ? 1 : 0, g_settings.gfx_clarity_stack);
+        }
+    }
 
     VkImageView ping_views[2] = {
         vk_image_view(&slot->ping[0], VK_IMAGE_VIEW_TYPE_2D, slot->fmt, 0, 1, 0, 1, id_sw, VK_IMAGE_ASPECT_COLOR_BIT),
