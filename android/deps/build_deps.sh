@@ -125,7 +125,7 @@ if [ ! -f "$P/lib/libavformat.a" ]; then
     (cd "$W/ffmpeg" && ./configure \
         --prefix="$P" --enable-cross-compile --arch=aarch64 --cpu=armv8-a --target-os=android \
         --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --strip="$STRIP" \
-        --enable-static --disable-shared --enable-pic \
+        --enable-static --disable-shared --enable-pic --disable-asm \
         --disable-programs --disable-doc --disable-network --disable-everything \
         --disable-avdevice --disable-swresample --disable-postproc --disable-avfilter \
         --enable-demuxer=matroska --enable-parser=vp8,vp9,vorbis,opus \
