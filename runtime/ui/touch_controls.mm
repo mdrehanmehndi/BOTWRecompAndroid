@@ -52,6 +52,8 @@ bool widescreen_is_title_active(void);                   // hle/widescreen.c
 bool widescreen_is_title_subscreen_active(void);         // hle/widescreen.c
 bool widescreen_is_loading_tip_active(void);             // hle/widescreen.c
 bool widescreen_is_pause_menu_active(void);              // hle/widescreen.c
+bool widescreen_is_inventory_tab(void);                  // hle/widescreen.c
+bool widescreen_is_scope_active(void);                   // hle/widescreen.c
 bool widescreen_hud_suppressed(void);                    // hle/widescreen.c
 void widescreen_ui_rect(float w, float h, float *rx, float *ry, float *rw, float *rh);
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r);
@@ -121,6 +123,7 @@ static uint64_t keep_icons_until;  // (icon layout) kept through a game menu unt
 static uint64_t block_up_ms, surf_a_at;
 static bool icons_on;  // the icon layout is the one in use (as of the last event or frame)
 static bool map_touch_on;  // full-touch Map mode active
+static bool scope_touch_on;  // full-touch Scope mode active
 static int ui_touch_mode;  // 0 = none, 1 = Title Screen, 2 = Pause/Backpack/Menus
 static bool pad_fallback_on;  // user toggled Classic pad fallback on a full-touch screen
 static int ui_sel_col, ui_sel_row, title_sel_row;
@@ -296,14 +299,13 @@ static int hit2(float x, float y, int *k) {
 static int map_layout(Ctl *c) {
     const UiHudConfig *hc = config_ui_hud();
     float u = disp_h / 100.0f;
-    float pw = 11.5f * u, ph = 5.2f * u;
     float cr = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
+    float sr = (hc->crouch_whistle_radius_u > 0.5f ? hc->crouch_whistle_radius_u : 3.2f) * u;
     float py = disp_h - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
     int n = 0;
     c[n++] = (Ctl){disp_w - 6.0f * u, 6.0f * u, cr, TB_B, map_popup_open ? "BACK" : "CLOSE", false, 0, 0, -1};
     if (hc->show_map_pills) {
-        c[n++] = (Ctl){disp_w - 8.5f * u, py, 0, TB_Y, "LINK", true, pw, ph, -1};
-        c[n++] = (Ctl){disp_w - 21.5f * u, py, 0, TB_X, "PATH", true, pw, ph, -1};
+        c[n++] = (Ctl){disp_w - 7.5f * u, py, sr, TB_Y, "SENSOR", false, 0, 0, -1};
     }
     return n;
 }
@@ -311,6 +313,23 @@ static int map_layout(Ctl *c) {
 static bool map_wanted(void) {
     if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return false;
     return widescreen_is_map_active();
+}
+
+static int scope_layout(Ctl *c) {
+    const UiHudConfig *hc = config_ui_hud();
+    float u = disp_h / 100.0f;
+    float cr = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
+    float pr = (hc->crouch_whistle_radius_u > 0.5f ? hc->crouch_whistle_radius_u : 3.2f) * u;
+    float py = disp_h - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
+    int n = 0;
+    c[n++] = (Ctl){disp_w - 8.0f * u, py, pr, TB_A, "PIN", false, 0, 0, -1};
+    c[n++] = (Ctl){disp_w - 19.0f * u, py, cr, TB_B, "CLOSE", false, 0, 0, -1};
+    return n;
+}
+
+static bool scope_wanted(void) {
+    if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return false;
+    return widescreen_is_scope_active();
 }
 
 static int ui_layout(Ctl *c) {
@@ -327,9 +346,8 @@ static int ui_layout(Ctl *c) {
         return n;
     }
     c[n++] = (Ctl){disp_w - 6.0f * u, 6.0f * u, cr, TB_B, "CLOSE", false, 0, 0, -1};
-    if (hc->show_pause_pills) {
+    if (hc->show_pause_pills && widescreen_is_inventory_tab()) {
         c[n++] = (Ctl){disp_w - 8.5f * u, py, 0, TB_Y, "SORT", true, pw, ph, -1};
-        c[n++] = (Ctl){disp_w - 21.5f * u, py, 0, TB_X, "ACT", true, pw, ph, -1};
     }
     return n;
 }
@@ -359,6 +377,13 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
     if (!editing && widescreen_is_loading_tip_active()) {
         *k = -1;
         return C_NONE;
+    }
+    if (scope_touch_on) {
+        *k = -1;
+        Ctl c[8];
+        int n = scope_layout(c);
+        for (int i = 0; i < n; i++) if (in_ctl(&c[i], x, y)) return c[i].bit;
+        return C_RSTICK;
     }
     if (ui_touch_mode) {
         *k = -1;
@@ -729,7 +754,7 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
     }
     else if (IC[k].bit >= 0 && IC[k].bit < 16 && now - fingers[f].t0 < PULSE_MS) pulse_until[IC[k].bit] = fingers[f].t0 + PULSE_MS;
     // (mode_check: the icon layout stays until the game is back in the world - at most 5 s - unless a real menu follows)
-    if (k == I_WEAPON || k == I_SHIELD || k == I_ARROWS || (k == I_POWER && fingers[f].wheel)) keep_icons_until = now + 5000;
+    if (k == I_WEAPON || k == I_SHIELD || k == I_ARROWS || (k == I_POWER && fingers[f].wheel)) keep_icons_until = now + 1500;
     if (k == I_INVENTORY || k == I_MAP) keep_icons_until = 0;
     if (k == I_BLOCK) block_up_ms = now;  // (a second touch soon: shield surfing)
     return false;
@@ -757,22 +782,35 @@ static void mode_check(void) {
     static uint64_t icon_latch_until;
     uint64_t now = SDL_GetTicks();
     bool m = icons_wanted();
-    bool mp = map_wanted();
-    int um = mp ? 0 : ui_wanted();
-    if (!mp && !um && !widescreen_is_map_active() && !widescreen_is_title_active() && !widescreen_is_pause_menu_active())
+    bool sc = scope_wanted();
+    bool mp = sc ? false : map_wanted();
+    int um = (sc || mp) ? 0 : ui_wanted();
+    if (!sc && !mp && !um && !widescreen_is_scope_active() && !widescreen_is_map_active() &&
+        !widescreen_is_title_active() && !widescreen_is_pause_menu_active())
         pad_fallback_on = false;
-    if (m) icon_latch_until = now + 350;
-    if (icons_on && !m && !mp && !um && !editing) {
+    if (m && !sc) icon_latch_until = now + 350;
+    // Keep Action HUD / quick-swap controls active while holding or releasing a quick-select carousel (weapon/shield/bow/arrows/rune wheel),
+    // even though PAUSE_STATE != 0 makes um == 2! Never flash Backpack ACT/SORT or release the held finger mid-swap.
+    if (icons_on && !sc && !mp && !editing) {
+        bool picker_or_wheel = rune_goal >= 0 || now < keep_icons_until || now < icon_latch_until;
         bool held = false;
         pthread_mutex_lock(&t_lock);
-        for (int i = 0; i < nfingers; i++) held |= fingers[i].ctl >= C_ICON && fingers[i].ctl < C_ICON + I_N;
+        for (int i = 0; i < nfingers; i++) {
+            int ic = fingers[i].ctl - C_ICON;
+            if (ic >= 0 && ic < I_N) {
+                held = true;
+                if (ic == I_WEAPON || ic == I_SHIELD || ic == I_BOW || ic == I_ARROWS || ic == I_POWER)
+                    picker_or_wheel = true;
+            }
+        }
         pthread_mutex_unlock(&t_lock);
-        if (held || rune_goal >= 0 || now < keep_icons_until || now < icon_latch_until) return;
+        if (picker_or_wheel || (held && !um)) return;
     }
     if (m && rune_goal < 0) keep_icons_until = 0;  // (back in the world: the picker has closed)
-    if (m != icons_on || mp != map_touch_on || um != ui_touch_mode) {
+    if (m != icons_on || sc != scope_touch_on || mp != map_touch_on || um != ui_touch_mode) {
         release_all();
         icons_on = m;
+        scope_touch_on = sc;
         map_touch_on = mp;
         ui_touch_mode = um;
         ui_sel_col = ui_sel_row = title_sel_row = ui_step_n = 0;
@@ -1086,7 +1124,11 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             stick_update(s);
         }
     } else if ((e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) && f >= 0) {
-        if (!editing && !ui_touch_mode && !map_touch_on && e->type == SDL_EVENT_FINGER_UP && widescreen_is_loading_tip_active()) {
+        if (scope_touch_on && e->type == SDL_EVENT_FINGER_UP && fingers[f].ctl >= 0 && fingers[f].ctl < 16 &&
+            SDL_GetTicks() - fingers[f].t0 < PULSE_MS) {
+            pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
+        }
+        if (!editing && !scope_touch_on && !ui_touch_mode && !map_touch_on && e->type == SDL_EVENT_FINGER_UP && widescreen_is_loading_tip_active()) {
             uint64_t now = SDL_GetTicks();
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
             if (now - fingers[f].t0 < 250 && dx * dx + dy * dy < 20.0f * 20.0f) {
@@ -1637,7 +1679,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     load_touch_skin();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     Ctl c[32];
-    int n = (map_touch_on ? map_layout(c) : ui_touch_mode ? ui_layout(c) : icons_on ? (editing ? edit_bar(c) : 0) : layout(c));  // (the icon layout's controls: draw_icons)
+    int n = (scope_touch_on ? scope_layout(c) : map_touch_on ? map_layout(c) : ui_touch_mode ? ui_layout(c) : icons_on ? (editing ? edit_bar(c) : 0) : layout(c));
     uint64_t held = g_touch_buttons;
     float u = disp_h / 100.0f;
     float op = g_settings.touch_opacity > 0.05f ? g_settings.touch_opacity : 1.0f;
@@ -1657,32 +1699,51 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, tip);
         dl->AddText(font, fs, ImVec2(disp_w / 2 - ts.x / 2, 20 * u), IM_COL32(255, 255, 255, 230), tip);
     }
-    if (icons_on) draw_icons(dl, font, alpha, op_eff, fill, fill_on, line, text);
-    // Ghost pill & compact circular X styling for map_touch_on and ui_touch_mode
-    if (map_touch_on || ui_touch_mode) {
-        ImU32 m_ivory = IM_COL32(hc->ivory_r, hc->ivory_g, hc->ivory_b, (int)(185 * alpha));
-        ImU32 m_cyan = IM_COL32(hc->cyan_r, hc->cyan_g, hc->cyan_b, (int)(230 * op));
+    if (icons_on && !scope_touch_on) draw_icons(dl, font, alpha, op_eff, fill, fill_on, line, text);
+    // Ghost pill & circular vector icon styling for scope_touch_on, map_touch_on, and ui_touch_mode
+    if (scope_touch_on || map_touch_on || ui_touch_mode) {
+        ImU32 m_ivory = IM_COL32(hc->ivory_r, hc->ivory_g, hc->ivory_b, (int)(195 * alpha));
+        ImU32 m_cyan = IM_COL32(hc->cyan_r, hc->cyan_g, hc->cyan_b, (int)(235 * op));
         int fill_a = (int)(fmaxf(0.0f, fminf(255.0f, (float)hc->right_fill_alpha)) * alpha);
         ImU32 m_fill = IM_COL32(10, 14, 16, fill_a);
         ImU32 m_fill_on = IM_COL32(hc->cyan_r, hc->cyan_g, hc->cyan_b, (int)(fmaxf(0.0f, fminf(255.0f, (float)hc->cyan_fill_alpha)) * op));
         float st = hc->stroke_width > 0.4f ? hc->stroke_width : 1.5f;
         for (int i = 0; i < n; i++) {
             bool on = c[i].bit >= 0 && c[i].bit < 16 && (held >> c[i].bit & 1);
+            ImU32 col = on ? m_cyan : m_ivory;
             if (!c[i].rect) {
                 ImVec2 ctr(c[i].x, c[i].y);
                 float r = c[i].r;
                 dl->AddCircleFilled(ctr, r, on ? m_fill_on : m_fill, 32);
-                dl->AddCircle(ctr, r, on ? m_cyan : m_ivory, 32, st);
-                float xr = r * 0.36f;
-                dl->AddLine(ImVec2(ctr.x - xr, ctr.y - xr), ImVec2(ctr.x + xr, ctr.y + xr), on ? m_cyan : m_ivory, st);
-                dl->AddLine(ImVec2(ctr.x - xr, ctr.y + xr), ImVec2(ctr.x + xr, ctr.y - xr), on ? m_cyan : m_ivory, st);
+                dl->AddCircle(ctr, r, col, 32, st);
+                if (!strcmp(c[i].label, "SENSOR")) {
+                    // Minimalist Sheikah Shrine / Sensor radar glyph
+                    dl->AddQuad(ImVec2(ctr.x, ctr.y - r * 0.34f), ImVec2(ctr.x + r * 0.28f, ctr.y + r * 0.04f),
+                                ImVec2(ctr.x, ctr.y + r * 0.34f), ImVec2(ctr.x - r * 0.28f, ctr.y + r * 0.04f), col, st);
+                    dl->AddCircleFilled(ImVec2(ctr.x, ctr.y + r * 0.04f), fmaxf(1.8f, r * 0.09f), col, 12);
+                    dl->PathArcTo(ctr, r * 0.56f, -2.35f, -0.79f, 12);
+                    dl->PathStroke(col, 0, st);
+                } else if (!strcmp(c[i].label, "PIN")) {
+                    // Minimalist map/scope Pin marker glyph
+                    ImVec2 head(ctr.x, ctr.y - r * 0.14f);
+                    dl->AddCircle(head, r * 0.26f, col, 18, st);
+                    dl->AddCircleFilled(head, fmaxf(1.6f, r * 0.09f), col, 12);
+                    dl->AddTriangleFilled(ImVec2(ctr.x - r * 0.15f, ctr.y + r * 0.06f),
+                                          ImVec2(ctr.x + r * 0.15f, ctr.y + r * 0.06f),
+                                          ImVec2(ctr.x, ctr.y + r * 0.48f), col);
+                } else {
+                    // Minimalist X cross for CLOSE / BACK
+                    float xr = r * 0.36f;
+                    dl->AddLine(ImVec2(ctr.x - xr, ctr.y - xr), ImVec2(ctr.x + xr, ctr.y + xr), col, st);
+                    dl->AddLine(ImVec2(ctr.x - xr, ctr.y + xr), ImVec2(ctr.x + xr, ctr.y - xr), col, st);
+                }
             } else {
                 float fs = c[i].h * 0.44f;
                 ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, c[i].label);
                 ImVec2 a(c[i].x - c[i].w / 2, c[i].y - c[i].h / 2), b(c[i].x + c[i].w / 2, c[i].y + c[i].h / 2);
                 dl->AddRectFilled(a, b, on ? m_fill_on : m_fill, c[i].h * 0.45f);
-                dl->AddRect(a, b, on ? m_cyan : m_ivory, c[i].h * 0.45f, 0, st);
-                dl->AddText(font, fs, ImVec2(c[i].x - ts.x / 2, c[i].y - ts.y / 2), on ? m_cyan : m_ivory, c[i].label);
+                dl->AddRect(a, b, col, c[i].h * 0.45f, 0, st);
+                dl->AddText(font, fs, ImVec2(c[i].x - ts.x / 2, c[i].y - ts.y / 2), col, c[i].label);
             }
         }
         return;

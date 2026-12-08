@@ -913,6 +913,9 @@ static void tab_display(void) {
         if (opt_choice("Stack BOTW Clarity", &g_settings.gfx_clarity_stack, clarity_stack_opts, 6, 0,
                        "Stacks built-in Cemu BOTW Clarity grading on top of any active ReShade preset."))
             settings_save();
+        if (opt_toggle("Stack SSR Reflections (qUINT_ssr.fx)", &g_settings.gfx_ssr_stack, false,
+                       "Stacks qUINT_ssr.fx screen-space reflections using DepthTex on top of any active Clarity or ReShade preset."))
+            settings_save();
         const char *rs_err = vk_reshade_last_error();
         if (rs_err && *rs_err) opt_info("Last shader error", "", rs_err);
         int np = vk_reshade_preset_count();

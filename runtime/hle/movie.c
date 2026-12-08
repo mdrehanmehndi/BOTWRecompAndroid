@@ -219,7 +219,7 @@ static void movie_track(int kind, void *obj, bool add) { (void)kind; (void)obj; 
 typedef struct { int unused; } Extractor;
 typedef struct { pthread_mutex_t lock; uint32_t out_cap; bool video; } Decoder;
 
-static void ex_dtor_l(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; c->x[0] = 0; }
+static void ex_dtor_l(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; }
 static void ex_set_data_source_path_l(Cpu *c) {
     LOG("[movie] no-ffmpeg stub SetDataSource('%s') -> clean skip\n", c->x[1] ? (const char *)(uintptr_t)c->x[1] : "");
     c->x[0] = 0;
@@ -228,7 +228,7 @@ static void ex_set_data_source_l(Cpu *c) {
     LOG("[movie] no-ffmpeg stub SetDataSource(ds, '%s') -> clean skip\n", c->x[2] ? (const char *)(uintptr_t)c->x[2] : "");
     c->x[0] = 0;
 }
-static void ex_get_track_count_l(Cpu *c) { if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0; c->x[0] = (uint64_t)-1; }
+static void ex_get_track_count_l(Cpu *c) { if (c->x[1]) *(int32_t *)(uintptr_t)c->x[1] = 0; c->x[0] = 0; }
 static void ex_get_track_config_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
 static void ex_select_track_l(Cpu *c) { (void)c; c->x[0] = 0; }
 static void ex_seek_l(Cpu *c) { (void)c; c->x[0] = 0; }
@@ -238,7 +238,7 @@ static void ex_advance_l(Cpu *c) { (void)c; c->x[0] = (uint64_t)-1; }
 static void ex_get_sample_time_l(Cpu *c) { if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 0; c->x[0] = (uint64_t)-1; }
 static void ex_cached_duration_l(Cpu *c) { if (c->x[1]) *(int64_t *)(uintptr_t)c->x[1] = 0; if (c->x[2]) *(uint8_t *)(uintptr_t)c->x[2] = 1; c->x[0] = 0; }
 
-static void dec_dtor(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; c->x[0] = 0; }
+static void dec_dtor(Cpu *c) { free(self_state(c)); ((uint64_t *)(uintptr_t)c->x[0])[1] = 0; }
 static void dec_configure(Cpu *c) { (void)c; c->x[0] = 0; }
 static void dec_register_events(Cpu *c) { (void)c; c->x[0] = 0; }
 static void dec_get_output_format(Cpu *c) { (void)c; c->x[0] = 0; }
@@ -570,22 +570,6 @@ EX_LOCKED(ex_get_sample_time)
 EX_LOCKED(ex_cached_duration)
 EX_LOCKED(ex_set_data_source)
 EX_LOCKED(ex_set_data_source_path)
-
-HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", movie_extractor_ctor) {
-    uint64_t vt = g_ex_vt;
-    if (!vt) {
-        HostFn f[16] = {ex_dtor_l, ex_dtor_l, ex_set_data_source_path_l, movie_log_slot, ex_get_track_count_l,
-                        ex_get_track_config_l, ex_select_track_l, movie_log_slot, ex_seek_l, ex_get_sample_track_l,
-                        ex_read_l, ex_advance_l, ex_get_sample_time_l, movie_log_slot, ex_cached_duration_l,
-                        ex_set_data_source_l};
-        vt = g_ex_vt = make_vtable(f, 16, "Extractor");
-    }
-    uint64_t *self = (uint64_t *)(uintptr_t)c->x[0];
-    self[0] = vt;
-    Extractor *e = calloc(1, sizeof(Extractor));
-    self[1] = (uint64_t)(uintptr_t)e;
-    movie_track(0, e, true);
-}
 
 // ------------------------------------------------------------------ Decoder
 #define NIN 4
@@ -1050,6 +1034,23 @@ static void dec_get_counts(Cpu *c) {  // slot 14: GetOutputBufferSize(int *size,
 
 #endif  // !LARECOMP_NO_FFMPEG
 
+HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", movie_extractor_ctor) {
+    uint64_t vt = g_ex_vt;
+    if (!vt) {
+        HostFn f[16] = {ex_dtor_l, ex_dtor_l, ex_set_data_source_path_l, movie_log_slot, ex_get_track_count_l,
+                        ex_get_track_config_l, ex_select_track_l, movie_log_slot, ex_seek_l, ex_get_sample_track_l,
+                        ex_read_l, ex_advance_l, ex_get_sample_time_l, movie_log_slot, ex_cached_duration_l,
+                        ex_set_data_source_l};
+        vt = g_ex_vt = make_vtable(f, 16, "Extractor");
+    }
+    uint64_t *self = (uint64_t *)(uintptr_t)c->x[0];
+    self[0] = vt;
+    Extractor *e = calloc(1, sizeof(Extractor));
+    self[1] = (uint64_t)(uintptr_t)e;
+    movie_track(0, e, true);
+}
+HLE_FUNC("_ZN5movie9ExtractorC2ENS_13ContainerTypeE", movie_extractor_ctor_c2) { movie_extractor_ctor(c); }
+
 HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", movie_decoder_ctor) {
     uint64_t vt = g_dec_vt;
     if (!vt) {
@@ -1071,3 +1072,4 @@ HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11Dec
 // BOTW's 2017 SDK: no mode / thread arguments (the constructor above doesn't use them). Its decoder's virtual methods
 // are assumed to be in the same slots as the 2019 SDK's: not checked yet (docs/BOTW-PORT.md, Fase 5).
 HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE", movie_decoder_ctor_old) { movie_decoder_ctor(c); }
+HLE_FUNC("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", movie_decoder_ctor_c2) { movie_decoder_ctor(c); }

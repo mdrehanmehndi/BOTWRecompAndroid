@@ -3077,11 +3077,15 @@ static VkRect2D scissor_rect(void) {
             if (x + sw > b1) sw = b1 - x;
         } else if (t0 && g < 0.999f && widescreen_ui_centred() && widescreen_in_menu() &&
                    vk_texture_scale_group(t0) == RS_OUT) {
-            // Free-aspect 7:5 menu/map page slides & backdrops: expand full-height scissors to full viewport height
+            // Free-aspect 7:5 menu/map page slides & backdrops: expand any edge-touching scissor to full viewport height
             int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
-            if (y <= b0 + 24 && y + sh >= b1 - 24) { y = 0; sh = h; }
+            if (y <= b0 + 28) { sh += y; y = 0; }
+            if (y + sh >= b1 - 28) { sh = h - y; }
         }
     }
+    NvnTexture *t0s = st.rt.ncolor ? st.rt.color[0] : NULL;
+    if (x == 0 && w - sw > 0 && w - sw <= 2 && st.scissor[0][0] <= 0 && st.scissor[0][2] >= (t0s ? (int)t0s->width : 0)) sw = w;
+    if (y == 0 && h - sh > 0 && h - sh <= 2 && st.scissor[0][1] <= 0 && st.scissor[0][3] >= (t0s ? (int)t0s->height : 0)) sh = h;
     if (x >= w || y >= h) { x = y = 0; sw = sh = 0; }
     if (x + sw > w) sw = w - x;
     if (y + sh > h) sh = h - y;
@@ -5583,55 +5587,97 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     widescreen_map_seen();  // (the map's terrain)
                 bool cropped = widescreen_cropped();
                 extern bool framepace_on_title(void);
+                extern bool widescreen_is_scope_active(void);
+                float g_fb = g;
+                if (pass_w && pass_h) {
+                    float gf = ((float)pass_w / (float)pass_h) / (16.0f / 9.0f);
+                    if (gf >= 0.56f && gf <= 1.0f) g_fb = gf;
+                }
                 float rx0 = pane ? f[19] + f[16] * f[134] : 0, rx1 = pane ? f[19] + f[16] * (f[134] + f[132]) : 0;
                 float ry0 = pane ? f[23] + f[21] * (f[135] - f[133]) : 0, ry1 = pane ? f[23] + f[21] * f[135] : 0;
                 if (rx0 > rx1) { float t = rx0; rx0 = rx1; rx1 = t; }
                 if (ry0 > ry1) { float t = ry0; ry0 = ry1; ry1 = t; }
                 const WidescreenConfig *ws = config_widescreen();
-                bool title_art = !cropped && framepace_on_title() && pane && (adapted || fixed) &&
-                                 isfinite(rx0) && isfinite(rx1) && isfinite(ry0) && isfinite(ry1) &&
+                bool title_dimmer_panel = framepace_on_title() && pane && (adapted || fixed) &&
+                                          ((g_cur_fs_hash == 0xc94630386244616eull && f[132] >= 1200.0f && f[133] >= 680.0f && fabsf(f[19]) <= 60.0f) ||
+                                           (f[132] >= 440.0f && f[132] <= 540.0f && (ry1 - ry0) >= 680.0f && f[19] >= -100.0f));
+                bool title_modal_sub = framepace_on_title() && pane && (adapted || fixed) &&
+                                       f[132] >= 600.0f && f[132] <= 1220.0f && f[133] >= 250.0f && f[133] <= 690.0f &&
+                                       fabsf(f[19]) <= 150.0f;
+                if (framepace_on_title() && pane) {
+                    bool tr_dim = false;
+                    if (g_cur_fs_hash == 0xc94630386244616eull && f[132] >= 1200.0f && f[133] >= 680.0f &&
+                        st.ubuf[1][0].addr && st.ubuf[1][0].size >= 16) {
+                        const float *fc = (const float *)(uintptr_t)st.ubuf[1][0].addr;
+                        tr_dim = (fc[0] < 0.05f && fc[1] < 0.05f && fc[2] < 0.05f && fc[3] > 0.15f && fc[3] < 0.88f);
+                    }
+                    if (title_modal_sub || tr_dim) {
+                        extern void widescreen_title_subscreen_seen(void);
+                        widescreen_title_subscreen_seen();
+                    }
+                }
+                bool title_art = !cropped && framepace_on_title() && pane && (adapted || fixed) && !title_dimmer_panel &&
+                                 !title_modal_sub && isfinite(rx0) && isfinite(rx1) && isfinite(ry0) && isfinite(ry1) &&
                                  (rx1 - rx0) >= ws->title_cover_min_w && (ry1 - ry0) >= ws->title_cover_min_h;
-                if (title_art) {
+                if (title_dimmer_panel) {
+                    // Stretch Title Screen translucent gradient/dimmer panels vertically to full 3000x2120 height, keeping logo/buttons 1:1.
+                    panefix_log("tall-title-dimmer", f);
+                    VkSpan c = vk_transient_copy(f, size, 256);
+                    float *m = (float *)c.ptr;
+                    if (adapted) {
+                        if (vert_plus) { for (int i = 4; i < 8; i++) m[i] /= g_fb; }
+                        else { for (int i = 0; i < 4; i++) m[i] *= g_fb; }
+                    } else {
+                        tall_fit_proj(m, g_fb, vert_plus, fixed);
+                        for (int i = 20; i < 24; i++) m[i] /= g_fb;
+                    }
+                    return ubo_span(c, size);
+                } else if (title_art) {
                     // Title Screen artwork slides on 7:5: 1:1 aspect-preserving cover-fill (zero black bars, zero stretching),
                     // keeping Zelda logo and Continue/New Game buttons untouched at 1:1.
                     panefix_log("tall-title-cover", f);
                     VkSpan c = vk_transient_copy(f, size, 256);
                     float *m = (float *)c.ptr;
                     if (adapted) {
-                        for (int i = 0; i < 4; i++) m[i] /= g;
-                        for (int i = 4; i < 8; i++) m[i] /= g;
+                        for (int i = 0; i < 4; i++) m[i] /= g_fb;
+                        for (int i = 4; i < 8; i++) m[i] /= g_fb;
                     } else {
-                        for (int i = 0; i < 4; i++) m[i] /= g;
+                        for (int i = 0; i < 4; i++) m[i] /= g_fb;
                     }
                     return ubo_span(c, size);
                 } else if (!cropped && widescreen_in_menu() && pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull) {
-                    // True 1:1 Vert+ map terrain: X scale = 1.0 (uncropped 16:9 width), Y scale = g (square 1:1 pixels).
+                    // True 1:1 Vert+ map terrain: X scale = 1.0, Y scale = g_fb matching exact fb_w/fb_h square pixels.
                     panefix_log("tall-map-terrain", f);
-                    if (adapted && vert_plus) return ubo_span(vk_transient_copy(f, size, 256), size);
                     VkSpan c = vk_transient_copy(f, size, 256);
                     float *m = (float *)c.ptr;
-                    tall_fit_proj(m, g, true, fixed);
+                    if (adapted && vert_plus) {
+                        if (fabsf(g_fb - g) > 0.002f) {
+                            float s = g_fb / g;
+                            for (int i = 4; i < 8; i++) m[i] *= s;
+                        }
+                    } else {
+                        tall_fit_proj(m, g_fb, true, fixed);
+                    }
                     return ubo_span(c, size);
                 } else {
-                    // Preserve full-height covers (fades, blurred pause world, vignettes, scanlines, 4542-wide dimmers)
-                    // while leaving scope unstretched so present_crop letterboxes it cleanly.
+                    // Preserve full-height covers (fades, blurred pause world, vignettes, scanlines, sliding 1280/4542 dimmers)
+                    // while leaving map canvas/grid 1:1 unstretched.
                     extern void widescreen_loading_or_fade_seen(void);
-                    extern void widescreen_title_subscreen_seen(void);
                     bool extra_hash = false;
                     for (int hi = 0; hi < ws->n_extra_backdrop_hashes; hi++)
                         if (g_cur_fs_hash == ws->extra_backdrop_hashes[hi]) { extra_hash = true; break; }
+                    bool menu_sliding_dimmer = widescreen_in_menu() && !widescreen_map_open(g) &&
+                                               f[132] >= ws->dimmer_min_w && f[133] >= ws->dimmer_min_h &&
+                                               (fabsf(f[19]) - f[132] * 0.5f <= 640.0f);
                     bool menu_dimmer = (framepace_in_menu() || framepace_on_title()) && !widescreen_map_open(g) &&
                                        f[132] >= ws->dimmer_min_w && f[133] >= ws->dimmer_min_h &&
-                                       fabsf(f[19]) <= ws->dimmer_max_center_x;
-                    if (framepace_on_title() && pane && !title_art &&
-                        (menu_dimmer || (f[132] >= 640.0f && f[133] >= 360.0f && fabsf(f[19]) <= ws->dimmer_max_center_x))) {
-                        widescreen_title_subscreen_seen();
-                    }
-                    bool is_backdrop = pane && (g_wide_backdrop || menu_dimmer || extra_hash) &&
-                                       fabsf(f[19]) <= ws->dimmer_max_center_x &&
+                                       (fabsf(f[19]) <= ws->dimmer_max_center_x || menu_sliding_dimmer);
+                    bool centered_or_sliding = fabsf(f[19]) <= ws->dimmer_max_center_x || menu_sliding_dimmer;
+                    bool is_backdrop = !widescreen_map_open(g) && pane && (g_wide_backdrop || menu_dimmer || extra_hash) &&
+                                       centered_or_sliding &&
                                        (full_width_pane(f) || tall_full_cover(f) || menu_dimmer || extra_hash ||
                                         g_cur_fs_hash == 0xc94630386244616eull || g_cur_fs_hash == 0xd4fa32dabc35066cull);
-                    bool is_cover = !cropped && pane && (tall_full_cover(f) || menu_dimmer || extra_hash);
+                    bool is_cover = !cropped && !widescreen_map_open(g) && pane && (tall_full_cover(f) || menu_dimmer || extra_hash);
                     // Full-width edge bands (e.g. loading screen cream header & black footer) extend their outer edge to +-360/g.
                     float y_lo = 0, y_hi = 0, e_need = 0;
                     bool band_cand = !cropped && !widescreen_map_open(g) && pane && (adapted || fixed) && full_width_pane(f) &&
@@ -5694,7 +5740,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                         panefix_log(pane ? "tall-map-pane" : "tall-map-text", f);
                         VkSpan c = vk_transient_copy(f, size, 256);
                         float *m = (float *)c.ptr;
-                        float e = 360.0f * (1.0f / g - 1.0f);
+                        float e = 360.0f * (1.0f / g_fb - 1.0f);
                         float dy_top = e + ws->map_top_bar_y_offset;
                         float dy_bot = -e + ws->map_bottom_bar_y_offset;
                         if (pane) {
@@ -5703,40 +5749,73 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             bool hbar = fabsf(f[20]) < 0.01f && f[21] > 0.01f && fabsf(f[22]) < 0.01f &&
                                         f[132] >= 600.0f && f[133] >= 12.0f && f[133] <= 220.0f &&
                                         isfinite(my_lo) && isfinite(my_hi);
-                            bool map_top_bar = (hbar && my_hi >= 260.0f && my_lo > -200.0f) || (ly >= 260.0f);
-                            bool map_bot_bar = (hbar && my_lo <= -260.0f && my_hi < 200.0f) ||
-                                               (ly <= -260.0f && f[133] <= 220.0f);
+                            bool map_corner_top = fabsf(lx) >= 480.0f && ly >= 285.0f && f[132] <= 360.0f && f[133] <= 220.0f;
+                            bool map_corner_bot = fabsf(lx) >= 480.0f && ly <= -285.0f && f[132] <= 360.0f && f[133] <= 220.0f;
+                            bool map_top_bar = (hbar && my_hi >= 295.0f && my_lo >= 230.0f) || map_corner_top;
+                            bool map_bot_bar = (hbar && my_lo <= -295.0f && my_hi <= -230.0f) || map_corner_bot;
                             bool map_bg = (f[132] >= ws->map_backdrop_min_w && f[133] >= ws->map_backdrop_min_h) ||
-                                          (full_width_pane(f) && f[133] >= 719.0f) ||
-                                          (g_wide_backdrop && full_width_pane(f));
-                            bool map_corner_gauge = (fabsf(lx) >= 520.0f && ly <= -140.0f && ly >= -290.0f && f[132] <= 320.0f);
+                                          (g_cur_fs_hash == 0xc94630386244616eull && full_width_pane(f) && f[133] >= 680.0f &&
+                                           fabsf(f[19]) <= 60.0f);
+                            bool map_corner_gauge = (fabsf(lx) >= 520.0f && ly <= -140.0f && ly >= -360.0f && f[132] <= 340.0f);
                             if (map_top_bar) {
-                                tall_fit_proj(m, g, vert_plus, fixed);
+                                tall_fit_proj(m, g_fb, vert_plus, fixed);
                                 m[23] = f[23] + dy_top;
                             } else if (map_bot_bar || map_corner_gauge) {
-                                // Lock bottom calligraphy border, legend icons, clock/temp, and Shrine together at bottom 7:5 edge.
-                                tall_fit_proj(m, g, vert_plus, fixed);
+                                // Lock all 4 ornate Sheikah corners, bottom border, legend icons, clock/temp, and Shrine 1:1 to edges.
+                                tall_fit_proj(m, g_fb, vert_plus, fixed);
                                 m[23] = f[23] + dy_bot;
                             } else if (map_bg) {
-                                // Stretch only map backdrops / vignettes (Black8_01, W_Shadow_00, P_MapCapture_00) to full 7:5 height.
-                                tall_fit_proj(m, g, vert_plus, fixed);
-                                for (int i = 20; i < 24; i++) m[i] /= g;
+                                // Stretch ONLY solid/backdrop dark vignettes across 7:5 height, leaving grid & tiles 1:1.
+                                tall_fit_proj(m, g_fb, vert_plus, fixed);
+                                for (int i = 20; i < 24; i++) m[i] /= g_fb;
                             } else {
-                                // Unified 1:1 Vert+ projection matching terrain 1:1 (X=1.0, Y=g) for all pins, stamps, Hero's Path, cursor.
-                                tall_fit_proj(m, g, true, fixed);
+                                // Unified 1:1 square-pixel Vert+ projection (X=1.0, Y=g_fb) for map grid, shrines, stamps, Hero's Path, cursor.
+                                if (adapted && vert_plus) {
+                                    if (fabsf(g_fb - g) > 0.002f) {
+                                        float s = g_fb / g;
+                                        for (int i = 4; i < 8; i++) m[i] *= s;
+                                    }
+                                } else {
+                                    tall_fit_proj(m, g_fb, true, fixed);
+                                }
                             }
                         } else {
-                            bool top_bar_txt = (ly >= 260.0f);
-                            bool bot_bar_txt = (ly <= -260.0f) ||
-                                               (fabsf(lx) >= 520.0f && ly <= -140.0f && ly >= -290.0f);
+                            bool top_bar_txt = (ly >= 295.0f);
+                            bool bot_bar_txt = (ly <= -295.0f) ||
+                                               (fabsf(lx) >= 520.0f && ly <= -140.0f && ly >= -360.0f);
                             if (top_bar_txt) {
-                                tall_fit_proj(m, g, vert_plus, fixed);
-                                for (int i = 0; i < 4; i++) m[4 + i] += dy_top * (fixed ? 1.0f : g) / 360.0f * m[12 + i];
+                                tall_fit_proj(m, g_fb, vert_plus, fixed);
+                                for (int i = 0; i < 4; i++) m[4 + i] += dy_top * (fixed ? 1.0f : g_fb) / 360.0f * m[12 + i];
                             } else if (bot_bar_txt) {
-                                tall_fit_proj(m, g, vert_plus, fixed);
-                                for (int i = 0; i < 4; i++) m[4 + i] += dy_bot * (fixed ? 1.0f : g) / 360.0f * m[12 + i];
+                                tall_fit_proj(m, g_fb, vert_plus, fixed);
+                                for (int i = 0; i < 4; i++) m[4 + i] += dy_bot * (fixed ? 1.0f : g_fb) / 360.0f * m[12 + i];
+                            } else if (adapted && vert_plus) {
+                                if (fabsf(g_fb - g) > 0.002f) {
+                                    float s = g_fb / g;
+                                    for (int i = 4; i < 8; i++) m[i] *= s;
+                                }
                             } else if (fixed) {
-                                for (int i = 4; i < 8; i++) m[i] *= g;
+                                for (int i = 4; i < 8; i++) m[i] *= g_fb;
+                            }
+                        }
+                        return ubo_span(c, size);
+                    } else if (widescreen_is_scope_active() && ((pane && (adapted || fixed)) || text)) {
+                        // Keep Scope full 3000x2120 edge-to-edge with 1:1 circular reticle and edge-anchored bars/corners.
+                        VkSpan c = vk_transient_copy(f, size, 256);
+                        float *m = (float *)c.ptr;
+                        float e = 360.0f * (1.0f / g_fb - 1.0f);
+                        bool sc_top = (pane && ((g_cur_fs_hash == 0x3911f651724ed296ull && fabsf(lx) < 1.0f && ly > 280.0f) ||
+                                                (fabsf(lx) >= 480.0f && ly >= 270.0f && f[132] <= 360.0f))) || (text && ly >= 295.0f);
+                        bool sc_bot = (pane && ((g_cur_fs_hash == 0x3911f651724ed296ull && fabsf(lx) < 1.0f && ly < -280.0f) ||
+                                                (fabsf(lx) >= 480.0f && ly <= -270.0f && f[132] <= 360.0f))) || (text && ly <= -290.0f);
+                        float dy_sc = sc_top ? e : sc_bot ? -e : 0.0f;
+                        if (pane) {
+                            tall_fit_proj(m, g_fb, true, fixed);
+                            if (dy_sc != 0.0f) m[23] = f[23] + dy_sc;
+                        } else {
+                            if (fixed) { for (int i = 4; i < 8; i++) m[i] *= g_fb; }
+                            if (dy_sc != 0.0f) {
+                                for (int i = 0; i < 4; i++) m[4 + i] += dy_sc * (fixed ? 1.0f : g_fb) / 360.0f * m[12 + i];
                             }
                         }
                         return ubo_span(c, size);
@@ -9164,6 +9243,13 @@ static void draw_(CmdRec *r, bool indexed) {
     float *vp = st.viewport[0];
     float zn = st.depth_range[0][0], zf = st.depth_range[0][1];
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
+    {
+        extern bool framepace_paused(void);
+        extern void widescreen_pause_inventory_seen(void);
+        if (st.rt.depth && st.rt.ncolor >= 1 && st.rt.color[0] &&
+            vk_texture_scale_group(st.rt.color[0]) == RS_OUT && framepace_paused())
+            widescreen_pause_inventory_seen();
+    }
     float tint[8] = {0};  // per-draw tint (ShaderInfo.uses_tint; strength 0: untouched): no game feature sets one yet
     // fragment textures are bound before deciding the viewport (tex_sc / tex_wh), rscale depends on the decision:
     // build the vertex set now and the fragment set after the decision (stage_set fills tex_sc for stage 1).
@@ -9267,9 +9353,13 @@ static void draw_(CmdRec *r, bool indexed) {
     {   // camera-attached effects sized for 16:9 are widened with the view (runtime/hle/widescreen.c)
         extern float widescreen_effect_stretch(uint64_t fs_hash);
         float k = widescreen_effect_stretch(g_cur_fs_hash);
-        float vx = vp[0] * vp_sx + vp_ox, vw = vp[2] * vp_sx;
+        float vx = vp[0] * vp_sx + vp_ox, vy = vp[1] * vp_sy + vp_oy, vw = vp[2] * vp_sx, vh = vp[3] * vp_sy;
         if (k > 1.0f) { vx -= vw * (k - 1) / 2; vw *= k; }
-        set_viewport(vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, zn, zf);
+        if (vp_ox == 0 && vp_oy == 0 && vp[0] == 0 && vp[1] == 0) {
+            if (fabsf(vw - (float)pass_w) <= 2.5f) vw = (float)pass_w;
+            if (fabsf(vh - (float)pass_h) <= 2.5f) vh = (float)pass_h;
+        }
+        set_viewport(vx, vy, vw, vh, zn, zf);
         if (g_debug_frame) {
             VkRect2D sr = scissor_rect();
             LOG("[draw]   vp %.2f %.2f %.2f %.2f (stretch %.3f, fs hash %016llx) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",

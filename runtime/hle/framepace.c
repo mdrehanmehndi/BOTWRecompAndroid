@@ -92,6 +92,14 @@ bool framepace_on_title(void) {
     return on;
 }
 
+bool framepace_title_has_subscreen(void) {
+    if (g_game_version < 182) return false;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    uint64_t mgr = holder ? *(uint64_t *)(uintptr_t)holder : 0;
+    return mgr && !*(uint32_t *)(uintptr_t)PAUSE_STATE && VF(uint32_t, mgr, 0x28) > 2 && VF(uint64_t, mgr, 0x30) &&
+           *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 16);
+}
+
 // An event is running: a cutscene, a talk, an item fanfare (ksys::evt::Manager [0x7001cd8db8]: its active event at
 // +0x1d2b8). Some of their waits count frames: the new game's opening gave Link control 2 s early at 60 fps.
 static bool in_event(void) {

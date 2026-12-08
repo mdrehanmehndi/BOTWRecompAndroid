@@ -1527,7 +1527,7 @@ static void apply_clarity_stack_uniforms(CompiledEffect *fx, int profile) {
 
 bool vk_reshade_active(void) {
     if (!g_settings.gfx_mods_enabled || g_settings.gfx_mods_bypass) return false;
-    if (g_settings.gfx_depth_debug || g_settings.gfx_clarity_stack > 0) return true;
+    if (g_settings.gfx_depth_debug || g_settings.gfx_clarity_stack > 0 || g_settings.gfx_ssr_stack) return true;
     std::lock_guard<std::mutex> lk(g_mtx);
     if (!g_initialized) return false;
     for (const auto &t : g_preset.techniques) {
@@ -1538,7 +1538,7 @@ bool vk_reshade_active(void) {
 
 bool vk_reshade_needs_depth(void) {
     if (!g_settings.gfx_mods_enabled || g_settings.gfx_mods_bypass) return false;
-    if (g_settings.gfx_depth_debug) return true;
+    if (g_settings.gfx_depth_debug || g_settings.gfx_ssr_stack) return true;
     std::lock_guard<std::mutex> lk(g_mtx);
     for (const auto &t : g_preset.techniques) {
         if (!t.enabled) continue;
@@ -1593,6 +1593,19 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
         run_list.push_back({"BOTW_DepthDebug", "BOTW_DepthDebug.fx", true});
     } else {
         run_list = g_preset.techniques;
+        if (g_settings.gfx_ssr_stack) {
+            bool has_ssr = false;
+            for (const auto &t : run_list) {
+                if (t.enabled && t.effect_file == "qUINT_ssr.fx") { has_ssr = true; break; }
+            }
+            if (!has_ssr) {
+                CompiledEffect *ssr_fx = get_or_compile_effect("qUINT_ssr.fx", w, h);
+                std::string tname = (ssr_fx && ssr_fx->valid && !ssr_fx->techniques.empty())
+                                        ? ssr_fx->techniques[0].name
+                                        : "SSR";
+                run_list.push_back({tname, "qUINT_ssr.fx", true});
+            }
+        }
         if (g_settings.gfx_clarity_stack > 0 && g_settings.gfx_clarity_stack <= 5) {
             bool has_clarity = false;
             for (const auto &t : run_list) {
@@ -1602,8 +1615,9 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
         }
     }
 
-    static int s_log_p = -1, s_log_stack = -1, s_log_preset = -2, s_log_dbg = -1;
+    static int s_log_p = -1, s_log_stack = -1, s_log_ssr = -1, s_log_preset = -2, s_log_dbg = -1;
     bool log_techs = (g_settings.gfx_clarity_stack != s_log_stack ||
+                      (int)g_settings.gfx_ssr_stack != s_log_ssr ||
                       g_preset.active_preset_idx != s_log_preset ||
                       (int)g_settings.gfx_depth_debug != s_log_dbg);
 
@@ -1796,11 +1810,11 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
     g_last_frame_ns = t_now;
     if (!ran_any || !cur_dst_tex) return VK_NULL_HANDLE;
     if (log_techs || active_passes != s_log_p) {
-        LOG("[reshade] active output: %dx%u, %d BB pass(es), clarity_stack=%d, view=%p\n",
-            (int)w, h, active_passes, g_settings.gfx_clarity_stack, (void *)cur_src_view);
+        LOG("[reshade] active output: %dx%u, %d BB pass(es), clarity_stack=%d, ssr=%d, view=%p\n",
+            (int)w, h, active_passes, g_settings.gfx_clarity_stack, g_settings.gfx_ssr_stack ? 1 : 0, (void *)cur_src_view);
         s_log_p = active_passes;
-        s_log_stack = g_settings.gfx_clarity_stack; s_log_preset = g_preset.active_preset_idx;
-        s_log_dbg = (int)g_settings.gfx_depth_debug;
+        s_log_stack = g_settings.gfx_clarity_stack; s_log_ssr = (int)g_settings.gfx_ssr_stack;
+        s_log_preset = g_preset.active_preset_idx; s_log_dbg = (int)g_settings.gfx_depth_debug;
     }
     vk_full_barrier(cb);
     if (out_tex) *out_tex = cur_dst_tex;

@@ -116,7 +116,7 @@ static _Atomic uintptr_t g_persp_vtables[PERSP_VTABLES];
 static uint64_t log_seen[256];
 static int log_nseen, log_vert_n, log_wide_n;
 
-static _Atomic uint64_t minimap_frame, talk_frame, band_frame, fade_load_frame, scope_frame, map_frame, menu_last, title_sub_frame;
+static _Atomic uint64_t minimap_frame, talk_frame, band_frame, fade_load_frame, scope_frame, map_frame, menu_last, title_sub_frame, pause_inv_frame;
 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
@@ -132,6 +132,7 @@ RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&map_frame, 0, memory_order_release);
     atomic_store_explicit(&menu_last, 0, memory_order_release);
     atomic_store_explicit(&title_sub_frame, 0, memory_order_release);
+    atomic_store_explicit(&pause_inv_frame, 0, memory_order_release);
     pthread_mutex_lock(&vert_mu);
     memset(seen_vert, 0, sizeof seen_vert);
     vert_tick = 0;
@@ -611,8 +612,31 @@ void widescreen_title_subscreen_seen(void) {
 
 bool widescreen_is_title_subscreen_active(void) {
     extern uint64_t renderer_present_count(void);
+    extern bool framepace_title_has_subscreen(void);
     if (!framepace_on_title()) return false;
+    if (framepace_title_has_subscreen()) return true;
     uint64_t sf = atomic_load_explicit(&title_sub_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), sf, 3);
+}
+
+void widescreen_pause_inventory_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&pause_inv_frame, renderer_present_count(), memory_order_release);
+}
+
+bool widescreen_is_inventory_tab(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    if (!framepace_paused() || widescreen_is_map_active() || framepace_on_title()) return false;
+    uint64_t pf = atomic_load_explicit(&pause_inv_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), pf, 3);
+}
+
+bool widescreen_is_scope_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    if (g_game_version < 182 || framepace_paused() || framepace_on_title()) return false;
+    uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     return frame_recent(renderer_present_count(), sf, 3);
 }
 
@@ -679,7 +703,9 @@ bool widescreen_cropped(void) {
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
-    bool r = scope || (framepace_on_title() && wide > 1.001f) || (widescreen_center_map() && widescreen_map_open(wide));
+    bool r = (scope && (wide > 1.001f || ENV("LARECOMP_FORCE_SCOPE_BARS"))) ||
+             (framepace_on_title() && wide > 1.001f) ||
+             (widescreen_center_map() && widescreen_map_open(wide));
     log_map_inputs(wide, r);
     return r;
 }
