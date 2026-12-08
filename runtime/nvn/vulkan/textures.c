@@ -455,7 +455,7 @@ static uint8_t tex_scale_group(const NvnTexture *t) {
     if ((t->target != 1 && t->target != 4) || t->samples > 1 || !(t->flags & 9) || t->width < 32 || t->height < 16) return RS_NONE;
     float a = (float)t->width / (float)t->height;
     if (a < 1.74f || a > 1.81f) {
-        if (renderer_format_is_depth(t->format) && (t->flags & 8) && t->width >= 512 && t->height >= 512 && !(t->flags & 1))
+        if (g_rs[RS_SHADOW][0] < 0.999f && renderer_format_is_depth(t->format) && (t->flags & 8) && t->width >= 512 && t->height >= 512 && !(t->flags & 1))
             return RS_SHADOW;
         return RS_NONE;
     }

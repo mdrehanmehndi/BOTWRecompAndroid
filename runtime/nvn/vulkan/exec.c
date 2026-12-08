@@ -6039,12 +6039,6 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     stat_cb_n[dk]++, stat_cb_bytes[dk] += size;
     if (dk && ct_on()) LOG("[ct] dyncbuf stage %d k %d addr %llx size %llx (bound %llx) fs %016llx\n", stage, k, (unsigned long long)r.addr,
                            (unsigned long long)size, (unsigned long long)r.size, (unsigned long long)g_cur_fs_hash);
-#ifdef __ANDROID__
-    if (!dk) {
-        VkDescriptorBufferInfo dbuf_info;
-        if (ubo_direct(r.addr, size, &dbuf_info)) return dbuf_info;
-    }
-#endif
     return ubo_span(guest_copy(r.addr, size), size);
 }
 
@@ -6060,10 +6054,7 @@ static _Atomic bool gmem_placed;  // (gmem_buf is the guest heap itself, usable 
 
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
     static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("LARECOMP_UBO_DIRECT");
-        on = e ? atoi(e) : 1;  // default on when placed guest heap is active
-    }
+    if (on < 0) on = getenv("LARECOMP_UBO_DIRECT") && atoi(getenv("LARECOMP_UBO_DIRECT"));
     extern int vk_ab(const char *what);
     if (!(on || AB("ubo") == 1) || !atomic_load_explicit(&gmem_placed, memory_order_relaxed) ||
         addr < HEAP_BASE || addr + size > HEAP_BASE + gmem_size)
@@ -8037,7 +8028,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     static int planned = -1;
     if (planned < 0) {
         const char *e = getenv("LARECOMP_VK_DESCRIPTOR_PLAN");
-        planned = e ? atoi(e) != 0 : 1;  // default on for O(1) descriptor planning
+        planned = e && atoi(e) != 0;  // experimental: keep the measured stable path as the default
     }
     const DescriptorPlan *plan = &p->descriptor_plans[set];
 #endif
@@ -8172,9 +8163,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             else { DS_MIX((uintptr_t)w[i].pBufferInfo->buffer); DS_MIX(w[i].pBufferInfo->offset); DS_MIX(w[i].pBufferInfo->range); }
         }
 #undef DS_MIX
-        static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } cache[16384];
+        static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } cache[4096];
         uint64_t seq = vk_pending_seq();
-        uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 16383;
+        uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
         if (!off && cache[slot].seq == seq && cache[slot].h1 == h1 && cache[slot].h2 == h2) {
             prof_set_hits++;
             return cache[slot].ds;
