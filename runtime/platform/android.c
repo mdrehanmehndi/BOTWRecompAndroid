@@ -48,6 +48,8 @@ static bool g_folder_started, g_root_started, g_hotfix_started;  // this run's f
 static char g_early[64 << 10];
 static size_t g_early_n;
 
+static uint64_t g_hotfix_last_flush_ns;
+
 static void log_file_line(const char *line) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -56,6 +58,13 @@ static void log_file_line(const char *line) {
     char stamp[24];
     int sn = snprintf(stamp, sizeof stamp, "%02d:%02d:%02d.%03ld ", tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000);
     size_t ln = strlen(line);
+    uint64_t now_ns = 0;
+    {
+        struct timespec mts;
+        clock_gettime(CLOCK_MONOTONIC, &mts);
+        now_ns = (uint64_t)mts.tv_sec * 1000000000ull + (uint64_t)mts.tv_nsec;
+    }
+    bool urgent = !strncmp(line, "FATAL:", 6) || strstr(line, "*** SIG") != NULL;
     pthread_mutex_lock(&g_logf_lock);
     if (g_logf) {
         fprintf(g_logf, "%s%s\n", stamp, line);
@@ -63,7 +72,10 @@ static void log_file_line(const char *line) {
     }
     if (g_hotfix_logf) {
         fprintf(g_hotfix_logf, "%s%s\n", stamp, line);
-        fflush(g_hotfix_logf);
+        if (urgent || now_ns - g_hotfix_last_flush_ns >= 500000000ull) {
+            fflush(g_hotfix_logf);
+            g_hotfix_last_flush_ns = now_ns;
+        }
     }
     if (!g_folder_started && !g_root_started && g_early_n + (size_t)sn + ln + 1 <= sizeof g_early) {
         memcpy(g_early + g_early_n, stamp, (size_t)sn);
@@ -232,8 +244,6 @@ void android_log_file(bool on) {
     if (!on) {
         if (g_logf) fclose(g_logf);
         g_logf = NULL;
-        if (g_hotfix_logf) fclose(g_hotfix_logf);
-        g_hotfix_logf = NULL;
     } else {
         open_hotfix_mirror_locked();
         if (!g_logf || !g_logf_in_folder) {  // (a folder picked while the data root's file is open: it moves)

@@ -654,14 +654,17 @@ bool widescreen_is_pause_menu_active(void) {
     return widescreen_in_menu() && framepace_paused() && !widescreen_is_map_active() && !framepace_on_title();
 }
 
+bool widescreen_cropped(void);
+
 void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh) {
     float g = (disp_w > 0 && disp_h > 0) ? (disp_w / disp_h) / (16.0f / 9.0f) : 1.0f;
-    if (g < 0.999f) {
+    bool tall_full = widescreen_ui_centred() && widescreen_factor() < 0.999f && !widescreen_cropped();
+    if (g < 0.999f && !tall_full) {
         *rw = disp_w;
         *rh = disp_w * (9.0f / 16.0f);
         *rx = 0.0f;
         *ry = (disp_h - *rh) * 0.5f;
-    } else if (g > 1.001f) {
+    } else if (g > 1.001f && (!widescreen_ui_centred() || widescreen_cropped())) {
         *rh = disp_h;
         *rw = disp_h * (16.0f / 9.0f);
         *rx = (disp_w - *rw) * 0.5f;

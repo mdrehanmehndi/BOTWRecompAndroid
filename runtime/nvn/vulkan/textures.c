@@ -655,9 +655,6 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         }
         if (tw < 1) tw = 1;
         if (th < 1) th = 1;
-        // Keep texture scale exact to the allocated pixel dimensions so RS_SCENE viewports fill 100% of mod-4 targets with zero right/bottom unshaded border.
-        b->sx = (float)tw / (float)(t->width ? t->width : 1);
-        b->sy = (float)th / (float)(t->height ? t->height : 1);
     }
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t layers = 1, depth = 1;
