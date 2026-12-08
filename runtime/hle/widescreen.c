@@ -579,7 +579,8 @@ void widescreen_scene_ubo(const float *u, uint64_t size) { (void)u, (void)size; 
 // 16:9 part. Loading screens keep 16:9 proportions via layout scaling; the scope's view uses the same 16:9 crop with bars (#262, #349).
 void widescreen_scope_seen(void) {
     extern uint64_t renderer_present_count(void);
-    if (!ENV("LARECOMP_NO_SCOPE_BARS") && !framepace_in_menu())
+    extern bool framepace_paused(void);
+    if (!ENV("LARECOMP_NO_SCOPE_BARS") && !framepace_paused() && !framepace_on_title())
         atomic_store_explicit(&scope_frame, renderer_present_count(), memory_order_release);
 }
 
@@ -638,7 +639,10 @@ bool widescreen_is_inventory_tab(void) {
 bool widescreen_is_scope_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_paused(void);
-    if (g_game_version < 182 || framepace_paused() || framepace_on_title()) return false;
+    if (g_game_version < 182 || framepace_paused() || framepace_on_title()) {
+        atomic_store_explicit(&scope_frame, 0, memory_order_release);
+        return false;
+    }
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     return frame_recent(renderer_present_count(), sf, 3);
 }

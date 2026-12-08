@@ -135,7 +135,7 @@ static uint64_t map_inertia_until;
 static bool map_popup_open;
 static float map_pop_acc_x, map_pop_acc_y;
 static float ui_acc_x, ui_acc_y;
-static bool ui_two_tap;
+static bool ui_two_tap, ui_dragged;
 static float map_prev_pinch_d, map_two_avg_x0;
 static bool map_two_active;
 static int nfingers;
@@ -370,7 +370,7 @@ static float ui_header_y(void) {
 static void ui_queue_step(int bit, uint64_t delay_ms) {
     if (ui_step_n >= 16) return;
     uint64_t now = SDL_GetTicks();
-    ui_step_q[ui_step_n++] = {bit, now + delay_ms, now + delay_ms + 45};
+    ui_step_q[ui_step_n++] = {bit, now + delay_ms, now + delay_ms + 85};
 }
 
 static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its layout entry)
@@ -820,7 +820,7 @@ static void mode_check(void) {
         map_popup_open = false;
         map_pop_acc_x = map_pop_acc_y = 0;
         ui_acc_x = ui_acc_y = 0;
-        ui_two_tap = false;
+        ui_two_tap = ui_dragged = false;
         map_two_active = false;
     }
 }
@@ -1021,7 +1021,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (ui_touch_mode && ctl == C_UI_AREA) {
             int n_ui = 0;
             for (int i = 0; i < nfingers; i++) if (fingers[i].ctl == C_UI_AREA) n_ui++;
-            if (n_ui == 1) { ui_acc_x = ui_acc_y = 0; ui_two_tap = false; }
+            if (n_ui == 1) { ui_acc_x = ui_acc_y = 0; ui_two_tap = ui_dragged = false; }
             else if (n_ui == 2) ui_two_tap = true;
         }
         if (map_touch_on) {
@@ -1073,10 +1073,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             ui_acc_x += x - px;
             ui_acc_y += y - py;
             uint64_t delay_ms = 0;
-            while (ui_acc_x >= step) { ui_queue_step(TB_RIGHT, delay_ms); delay_ms += 90; ui_acc_x -= step; }
-            while (ui_acc_x <= -step) { ui_queue_step(TB_LEFT, delay_ms); delay_ms += 90; ui_acc_x += step; }
-            while (ui_acc_y >= step) { ui_queue_step(TB_DOWN, delay_ms); delay_ms += 90; ui_acc_y -= step; }
-            while (ui_acc_y <= -step) { ui_queue_step(TB_UP, delay_ms); delay_ms += 90; ui_acc_y += step; }
+            while (ui_acc_x >= step) { ui_queue_step(TB_RIGHT, delay_ms); delay_ms += 130; ui_acc_x -= step; ui_dragged = true; }
+            while (ui_acc_x <= -step) { ui_queue_step(TB_LEFT, delay_ms); delay_ms += 130; ui_acc_x += step; ui_dragged = true; }
+            while (ui_acc_y >= step) { ui_queue_step(TB_DOWN, delay_ms); delay_ms += 130; ui_acc_y -= step; ui_dragged = true; }
+            while (ui_acc_y <= -step) { ui_queue_step(TB_UP, delay_ms); delay_ms += 130; ui_acc_y += step; ui_dragged = true; }
         }
         if (map_touch_on && fingers[f].ctl == C_MAP_PAN) {
             if (map_popup_open) {
@@ -1150,7 +1150,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 if (ui_two_tap) {
                     if (now - fingers[f].t0 < 260 && dx * dx + dy * dy < 20.0f * 20.0f)
                         pulse_until[TB_B] = now + PULSE_MS;
-                    ui_two_tap = false;
+                    ui_two_tap = ui_dragged = false;
                 } else if (fingers[f].sy < hy && ui_touch_mode == 2) {
                     if (fabsf(dx) > 45.0f && fabsf(dx) > fabsf(dy) * 1.4f) {
                         pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
@@ -1158,9 +1158,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                                x > disp_w * 0.16f && x < disp_w * 0.84f) {
                         pulse_until[x < disp_w * 0.5f ? TB_L : TB_R] = now + PULSE_MS;
                     }
-                } else if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
+                } else if (!ui_dragged && now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
                     pulse_until[TB_A] = now + PULSE_MS;
                 }
+                ui_dragged = false;
             } else if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS) {
                 pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
             }

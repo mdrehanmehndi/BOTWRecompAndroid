@@ -26,9 +26,15 @@ set_target_properties(shaderc_shared PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/li
 
 file(GLOB RT_SRC CONFIGURE_DEPENDS ${R}/runtime/*.c ${R}/runtime/hle/*.c ${R}/runtime/services/*.c ${R}/runtime/nvn/*.c
      ${R}/runtime/nvn/maxwell/*.c)
-# FFmpeg (android/deps/build_ffmpeg.sh): the game's movies and the start screen's background; without it, neither
+# FFmpeg (android/deps/build_deps.sh): the game's movies and the start screen's background
 set(HAVE_FFMPEG FALSE)
-if(EXISTS ${DEPS}/lib/libavformat.so)
+if(EXISTS ${DEPS}/lib/libavformat.a)
+    set(HAVE_FFMPEG TRUE)
+    foreach(l avformat avcodec swscale avutil)
+        add_library(${l} STATIC IMPORTED)
+        set_target_properties(${l} PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/lib${l}.a)
+    endforeach()
+elseif(EXISTS ${DEPS}/lib/libavformat.so)
     set(HAVE_FFMPEG TRUE)
     foreach(l avcodec avformat avutil swscale)
         add_library(${l} SHARED IMPORTED)
@@ -80,7 +86,11 @@ target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
     VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 if(HAVE_FFMPEG)
-    target_link_libraries(main PRIVATE avcodec avformat avutil swscale)
+    if(EXISTS ${DEPS}/lib/libavformat.a)
+        target_link_libraries(main PRIVATE avformat avcodec swscale avutil z)
+    else()
+        target_link_libraries(main PRIVATE avcodec avformat avutil swscale)
+    endif()
 else()
     target_compile_definitions(main PRIVATE LARECOMP_NO_FFMPEG)
 endif()

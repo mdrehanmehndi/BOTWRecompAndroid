@@ -109,5 +109,30 @@ if [ ! -f "$P/lib/libshaderc_shared.so" ]; then
     cp "$W/shaderc/build/libshaderc/libshaderc_shared.so" "$P/lib/"
 fi
 
+# FFmpeg (lightweight static arm64-v8a: matroska/webm demuxer + vp8/vp9/vorbis/opus decoders for cutscenes)
+if [ ! -f "$P/lib/libavformat.a" ]; then
+    fetch https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz \
+          733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1 ffmpeg-7.1.1.tar.xz
+    unpack ffmpeg-7.1.1.tar.xz ffmpeg
+    HOST_TAG=$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)
+    TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG"
+    [ -d "$TOOLCHAIN" ] || TOOLCHAIN=$(ls -d "$NDK/toolchains/llvm/prebuilt/"* | head -n1)
+    CC="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+    CXX="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
+    AR="$TOOLCHAIN/bin/llvm-ar"
+    RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+    STRIP="$TOOLCHAIN/bin/llvm-strip"
+    (cd "$W/ffmpeg" && ./configure \
+        --prefix="$P" --enable-cross-compile --arch=aarch64 --cpu=armv8-a --target-os=android \
+        --cc="$CC" --cxx="$CXX" --ar="$AR" --ranlib="$RANLIB" --strip="$STRIP" \
+        --enable-static --disable-shared --enable-pic \
+        --disable-programs --disable-doc --disable-network --disable-everything \
+        --disable-avdevice --disable-swresample --disable-postproc --disable-avfilter \
+        --enable-demuxer=matroska --enable-parser=vp8,vp9,vorbis,opus \
+        --enable-decoder=vp8,vp9,vorbis,opus --enable-protocol=file \
+        --extra-cflags="-O2 -fPIC" && \
+        make -j"$JOBS" && make install)
+fi
+
 echo "deps: $P"
 ls "$P/lib"
