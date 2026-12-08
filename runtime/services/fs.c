@@ -510,6 +510,7 @@ static void rom_index(int fd) {
         ov[ov_n].mem = NULL;
         ov[ov_n].raw = raw;
         ov_n++;
+        LOG("[mods] romfs override active: %s (%llu bytes)\n", rom_files[i].path, (unsigned long long)size);
         ov_end = (ov_end + size + 0xF) & ~0xFull;
     }
     if (ov_n) LOG("[fs] mods: %d romfs files replaced\n", ov_n);

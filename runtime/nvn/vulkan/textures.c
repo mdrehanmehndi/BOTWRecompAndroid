@@ -433,11 +433,12 @@ static void bc_decode(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t 
 //             HUD and menus are drawn sharp
 //   RS_SCENE  the 3D scene's targets (1600x900 docked, the game's dynamic sizes down to 1280x720, their fractions):
 //             the internal resolution (Video > Internal resolution)
-static float g_rs[3][2] = {{1, 1}, {1, 1}, {1, 1}};
+static float g_rs[4][2] = {{1, 1}, {1, 1}, {1, 1}, {1, 1}};
 void renderer_get_scale(float *sx, float *sy) { *sx = g_rs[RS_OUT][0]; *sy = g_rs[RS_OUT][1]; }
 void renderer_set_scale(float sx, float sy) { g_rs[RS_OUT][0] = sx; g_rs[RS_OUT][1] = sy; }
 void renderer_get_scene_scale(float *sx, float *sy) { *sx = g_rs[RS_SCENE][0]; *sy = g_rs[RS_SCENE][1]; }
 void renderer_set_scene_scale(float sx, float sy) { g_rs[RS_SCENE][0] = sx; g_rs[RS_SCENE][1] = sy; }
+void renderer_set_shadow_scale(float s) { g_rs[RS_SHADOW][0] = s; g_rs[RS_SHADOW][1] = s; }
 uint64_t renderer_present_count(void);
 static bool rs_stale(const TexBackend *b) {
     return b->rs_group && (b->sx != g_rs[b->rs_group][0] || b->sy != g_rs[b->rs_group][1]);
@@ -453,7 +454,11 @@ static uint8_t tex_scale_group(const NvnTexture *t) {
     if (!on) return RS_NONE;
     if ((t->target != 1 && t->target != 4) || t->samples > 1 || !(t->flags & 9) || t->width < 32 || t->height < 16) return RS_NONE;
     float a = (float)t->width / (float)t->height;
-    if (a < 1.74f || a > 1.81f) return RS_NONE;
+    if (a < 1.74f || a > 1.81f) {
+        if (renderer_format_is_depth(t->format) && (t->flags & 8) && t->width >= 512 && t->height >= 512 && !(t->flags & 1))
+            return RS_SHADOW;
+        return RS_NONE;
+    }
     if (t->flags & 1) return RS_OUT;  // NVN_TEXTURE_FLAGS_DISPLAY: the images the game presents
     for (int k = 0; k < 4; k++)       // the final image's 1920x1080 and its halves (rounded either way)
         if ((t->width == 1920u >> k || t->width == (1920u + (1u << k) - 1) >> k) &&

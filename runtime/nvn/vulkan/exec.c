@@ -2254,8 +2254,8 @@ static uint64_t wb_max(void) {  // (LARECOMP_WRITEBACK_MAX=<bytes>: a larger lim
 // slots of 512 KB each - all of them sized for a terrain tile - were full every frame once its previous one was still
 // on the GPU: the CPU waited for the GPU ~12 times a second, and the game stuttered (2026-10-27, 8,700 waits in 20
 // minutes). Now four frames of small ones fit, in about as much memory as before.
-#define WB_SMALL 128
-#define WB_BIG 32
+#define WB_SMALL 512
+#define WB_BIG 128
 #define WB_SLOTS (WB_SMALL + WB_BIG)
 typedef struct { uint64_t seq, addr, pitch, off, order; uint32_t wb, hb, bpb, bh, fmt, size; bool busy; } WbEntry;  // (pitch: linear rows, 0: block-linear; off, size: its slot in wb_buf; order: when queued)
 static WbEntry wb_ent[WB_SLOTS];
@@ -6039,6 +6039,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     stat_cb_n[dk]++, stat_cb_bytes[dk] += size;
     if (dk && ct_on()) LOG("[ct] dyncbuf stage %d k %d addr %llx size %llx (bound %llx) fs %016llx\n", stage, k, (unsigned long long)r.addr,
                            (unsigned long long)size, (unsigned long long)r.size, (unsigned long long)g_cur_fs_hash);
+#ifdef __ANDROID__
+    if (!dk) {
+        VkDescriptorBufferInfo dbuf_info;
+        if (ubo_direct(r.addr, size, &dbuf_info)) return dbuf_info;
+    }
+#endif
     return ubo_span(guest_copy(r.addr, size), size);
 }
 
@@ -6054,7 +6060,10 @@ static _Atomic bool gmem_placed;  // (gmem_buf is the guest heap itself, usable 
 
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
     static int on = -1;
-    if (on < 0) on = getenv("LARECOMP_UBO_DIRECT") && atoi(getenv("LARECOMP_UBO_DIRECT"));
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_UBO_DIRECT");
+        on = e ? atoi(e) : 1;  // default on when placed guest heap is active
+    }
     extern int vk_ab(const char *what);
     if (!(on || AB("ubo") == 1) || !atomic_load_explicit(&gmem_placed, memory_order_relaxed) ||
         addr < HEAP_BASE || addr + size > HEAP_BASE + gmem_size)
@@ -8028,7 +8037,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     static int planned = -1;
     if (planned < 0) {
         const char *e = getenv("LARECOMP_VK_DESCRIPTOR_PLAN");
-        planned = e && atoi(e) != 0;  // experimental: keep the measured stable path as the default
+        planned = e ? atoi(e) != 0 : 1;  // default on for O(1) descriptor planning
     }
     const DescriptorPlan *plan = &p->descriptor_plans[set];
 #endif
@@ -8163,9 +8172,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             else { DS_MIX((uintptr_t)w[i].pBufferInfo->buffer); DS_MIX(w[i].pBufferInfo->offset); DS_MIX(w[i].pBufferInfo->range); }
         }
 #undef DS_MIX
-        static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } cache[4096];
+        static struct { uint64_t seq, h1, h2; VkDescriptorSet ds; } cache[16384];
         uint64_t seq = vk_pending_seq();
-        uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
+        uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 16383;
         if (!off && cache[slot].seq == seq && cache[slot].h1 == h1 && cache[slot].h2 == h2) {
             prof_set_hits++;
             return cache[slot].ds;
@@ -10433,6 +10442,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         VkImageView src_view = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
         TexBackend *rs_out = NULL;
         if (run_reshade_now) {
+            if (!g_scene_depth_snap_valid && g_scene_depth_tex) snapshot_scene_depth_if_needed();
             TexBackend *depth_b = g_scene_depth_snap_valid ? &g_scene_depth_snap
                                 : (g_scene_depth_tex ? vk_tex(g_scene_depth_tex, false) : NULL);
             if (depth_b && (!depth_b->image || !(depth_b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))) depth_b = NULL;

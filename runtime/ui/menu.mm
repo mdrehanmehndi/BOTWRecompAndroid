@@ -773,6 +773,11 @@ static void tab_display(void) {
             snprintf(d + n, sizeof d - n, tr(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
         if (opt_choice("Internal resolution", &ri, res, NRES, RES_MATCH_AT, d, false)) g_settings.res_mode = res_mode[ri];
     }
+    {
+        static const char *sres[] = {"100% Native", "50% Fast", "25% Ultra-Fast"};
+        opt_choice("Shadow resolution", &g_settings.shadow_res, sres, 3, 0,
+                   "Scales shadow-map depth render targets cleanly to cut GPU time and SoC heat.");
+    }
     {   // bilinear next to each OS's own upscaler (MetalFX on macOS) or AMD FSR 1 and Snapdragon GSR 1 (Vulkan)
 #ifdef __APPLE__
         static const char *ups[] = {"Bilinear", "MetalFX"};

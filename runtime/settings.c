@@ -90,7 +90,8 @@ Settings g_settings = {
     .event_fps_unlock = false,  // (some events count frames: hle/framepace.c in_event)
     .fps_mode = 1,  // (30: the game's own choice dropped the overworld to 20, where the GPU's clocks settled low)
     .thermal_cap = true,  // (hle/framepace.c: 60 / 45 fps drop to 30 while the phone is too hot)
-    .res_mode = 1,  // (1x: the Switch's 900p scene, the HUD at the screen's resolution - Match display drew the scene at
+    .res_mode = 1,
+    .shadow_res = 0,  // (1x: the Switch's 900p scene, the HUD at the screen's resolution - Match display drew the scene at
                     // 2560x1440 on the POCO F7 Ultra: 22 fps)
 #else
     .show_fps = false,
@@ -447,6 +448,7 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
         else if (!strcmp(key, "mods_romfs_enabled")) g_settings.mods_romfs_enabled = atoi(val) != 0;
+        else if (!strcmp(key, "shadow_res")) { int v = atoi(val); g_settings.shadow_res = (v >= 0 && v <= 2) ? v : 0; }
         else if (!strcmp(key, "gfx_mods_enabled")) g_settings.gfx_mods_enabled = atoi(val) != 0;
         else if (!strcmp(key, "gfx_mods_bypass")) g_settings.gfx_mods_bypass = atoi(val) != 0;
         else if (!strcmp(key, "gfx_clarity_stack")) { int v = atoi(val); g_settings.gfx_clarity_stack = (v >= 0 && v <= 5) ? v : 0; }
@@ -574,6 +576,7 @@ static void settings_save_locked(void) {
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     fprintf(f, "mods_romfs_enabled = %d\n", g_settings.mods_romfs_enabled ? 1 : 0);
+    fprintf(f, "shadow_res = %d\n", g_settings.shadow_res);
     fprintf(f, "gfx_mods_enabled = %d\ngfx_mods_bypass = %d\ngfx_clarity_stack = %d\ngfx_ssr_stack = %d\ngfx_ssr_intensity = %.2f\ngfx_mods_preset = %s\n",
             g_settings.gfx_mods_enabled ? 1 : 0, g_settings.gfx_mods_bypass ? 1 : 0,
             g_settings.gfx_clarity_stack, g_settings.gfx_ssr_stack ? 1 : 0, g_settings.gfx_ssr_intensity,

@@ -1466,7 +1466,18 @@ void vk_reshade_init(void) {
     write_file_if_missing(fs::path(kDirShaders) / "ReShade.fxh", reshade_builtin::kReShade_fxh);
     write_file_if_missing(fs::path(kDirShaders) / "BOTW_Clarity.fx", reshade_builtin::kBOTW_Clarity_fx);
     write_file_if_missing(fs::path(kDirShaders) / "BOTW_DepthDebug.fx", reshade_builtin::kBOTW_DepthDebug_fx);
-    write_file_if_missing(fs::path(kDirShaders) / "qUINT_ssr.fx", reshade_builtin::kQUINT_ssr_fx);
+    {
+        fs::path ssr_p = fs::path(kDirShaders) / "qUINT_ssr.fx";
+        std::string cur_ssr;
+        bool need_ssr = !read_file_str(ssr_p, cur_ssr) || cur_ssr.find("BOTW_SSR_V2") == std::string::npos;
+        if (need_ssr) {
+            std::ofstream ofs(ssr_p, std::ios::binary | std::ios::trunc);
+            if (ofs) {
+                ofs << reshade_builtin::kQUINT_ssr_fx;
+                LOG("[reshade] updated built-in qUINT_ssr.fx (BOTW_SSR_V2)\n");
+            }
+        }
+    }
     for (const auto &bp : reshade_builtin::kBuiltinPresets) {
         write_file_if_missing(fs::path(kDirPresets) / bp.filename, bp.contents);
     }

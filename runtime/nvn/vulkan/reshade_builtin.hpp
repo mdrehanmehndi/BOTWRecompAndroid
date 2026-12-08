@@ -368,6 +368,7 @@ technique BOTW_DepthDebug
 )fx";
 
 static const char *const kQUINT_ssr_fx = R"fx(
+// BOTW_SSR_V2
 #include "ReShade.fxh"
 
 uniform float SSR_INTENSITY <
@@ -407,7 +408,9 @@ float3 ssr_get_normal(float2 uv)
     float3 pd = ssr_get_view_pos(uv + float2(0.0, px.y));
     float3 dx = (abs(pr.z - p0.z) < abs(p0.z - pl.z)) ? (pr - p0) : (p0 - pl);
     float3 dy = (abs(pd.z - p0.z) < abs(p0.z - pu.z)) ? (pd - p0) : (p0 - pu);
-    return normalize(cross(dy, dx));
+    float3 N = normalize(cross(dx, dy));
+    if (dot(N, normalize(-p0)) < 0.0) N = -N;
+    return N;
 }
 
 float3 SSR_PS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
@@ -416,16 +419,16 @@ float3 SSR_PS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     if (SSR_INTENSITY <= 0.001) return base;
 
     float d0 = ReShade::GetLinearizedDepth(uv);
-    if (d0 >= 0.985 || d0 <= 0.0002) return base;
+    if (d0 >= 0.992 || d0 <= 0.0001) return base;
 
     float3 P = ssr_get_view_pos(uv);
     float3 N = ssr_get_normal(uv);
     float3 V = normalize(-P);
 
     // Favor horizontal/upward wet stone, puddles, and water surfaces
-    float up_mask = saturate(N.y * 1.35 + 0.15);
+    float up_mask = saturate(N.y * 1.45 + 0.10);
     float fresnel = pow(saturate(1.0 - max(dot(N, V), 0.0)), SSR_FRESNEL_POWER);
-    float refl_w = up_mask * (0.22 + 0.78 * fresnel);
+    float refl_w = up_mask * (0.28 + 0.72 * fresnel);
     if (refl_w <= 0.01) return base;
 
     float3 R = normalize(reflect(-V, N));
@@ -442,7 +445,7 @@ float3 SSR_PS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
     {
         ray += R * step_len;
         step_len *= 1.08;
-        if (ray.z <= 0.1 || ray.z >= RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * 0.98) break;
+        if (ray.z <= 0.1 || ray.z >= RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * 0.99) break;
 
         float2 ruv = float2(
             ray.x / (ray.z * aspect * tan_half_fov) * 0.5 + 0.5,
@@ -452,8 +455,8 @@ float3 SSR_PS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 
         float scene_z = ReShade::GetLinearizedDepth(ruv) * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE;
         float dz = ray.z - scene_z;
-        float thickness = max(0.45, step_len * 1.85);
-        if (dz > 0.02 && dz < thickness && scene_z < RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * 0.98)
+        float thickness = max(0.65, step_len * 2.1);
+        if (dz > 0.02 && dz < thickness && scene_z < RESHADE_DEPTH_LINEARIZATION_FAR_PLANE * 0.99)
         {
             hit_uv = ruv;
             float2 edge = smoothstep(0.0, 0.10, ruv) * (1.0 - smoothstep(0.90, 1.0, ruv));
@@ -464,8 +467,8 @@ float3 SSR_PS(float4 pos : SV_Position, float2 uv : TEXCOORD) : SV_Target
 
     if (hit_w <= 0.001) return base;
     float3 refl = tex2D(ReShade::BackBuffer, hit_uv).rgb;
-    float blend = saturate(refl_w * hit_w * SSR_INTENSITY * 0.65);
-    return lerp(base, max(refl, base * 0.85), blend);
+    float blend = saturate(refl_w * hit_w * SSR_INTENSITY * 0.72);
+    return lerp(base, refl, blend);
 }
 
 technique SSR

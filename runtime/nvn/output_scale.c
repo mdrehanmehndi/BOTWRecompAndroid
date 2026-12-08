@@ -152,4 +152,6 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     if (reshape) { o->vw = dw; o->vh = dh; }
     else { o->vw = 1920.0 * fit; o->vh = 1080.0 * fit; }
     o->vx = ox + (dw - o->vw) / 2; o->vy = oy + (dh - o->vh) / 2;
+    extern void renderer_set_shadow_scale(float s);
+    renderer_set_shadow_scale(g_settings.shadow_res == 2 ? 0.25f : g_settings.shadow_res == 1 ? 0.5f : 1.0f);
 }
