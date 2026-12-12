@@ -3086,6 +3086,7 @@ static VkRect2D scissor_rect(void) {
     {   // The minimap group up top (widescreen.c widescreen_hud_top) and narrow world HUD edge anchors
         // (widescreen_hud_anchor): move scissors alongside their panes in guest target coordinates before scaling.
         extern float widescreen_hud_top(float x, float y);
+        extern float widescreen_hud_top_dx(float x, float y);
         extern float widescreen_hud_anchor(float x, float y);
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
         if (t0 && vk_texture_scale_group(t0) == RS_OUT && sw < 16384 && sh < 16384 &&
@@ -3093,7 +3094,9 @@ static VkRect2D scissor_rect(void) {
             float k = t0->height / 720.0f;  // (target pixels a layout unit)
             float lx = (x + sw * 0.5f - t0->width * 0.5f) / k, ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;
             float dy = widescreen_hud_top(lx, ly) + widescreen_hud_anchor(lx, ly);
+            float dx = widescreen_hud_top_dx(lx, ly);
             if (dy != 0) y -= (int)lroundf(dy * k);
+            if (dx != 0) x += (int)lroundf(dx * k);
         }
     }
     {   // Widescreen (1.8.2): the HUD's camera widens with the scene's (widescreen.c rt_persp_update), which puts the 16:9
@@ -5747,22 +5750,29 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     } else if (pane || text) {
                         // Fit regular 2D UI (including condensed !fixed text) and anchor perimeter HUD groups to edges.
                         extern float widescreen_hud_anchor(float x, float y), widescreen_hud_anchor_text(float x, float y);
+                        extern float widescreen_hud_top_dx(float x, float y);
                         float dy = widescreen_hud_top(lx, ly) +
                                    (text ? widescreen_hud_anchor_text(lx, ly) : widescreen_hud_anchor(lx, ly));
+                        float dx = widescreen_hud_top_dx(lx, ly);
                         if (vert_plus) {
                             if (!fixed) {
-                                if (dy != 0) {
+                                if (dy != 0 || dx != 0) {
                                     VkSpan c = vk_transient_copy(f, size, 256);
                                     float *m = (float *)c.ptr;
-                                    if (pane) m[23] += dy;
-                                    else for (int i = 0; i < 4; i++) m[4 + i] += dy * g / 360.0f * m[12 + i];
+                                    if (pane) { m[23] += dy; m[19] += dx; }
+                                    else {
+                                        if (dy != 0) for (int i = 0; i < 4; i++) m[4 + i] += dy * g / 360.0f * m[12 + i];
+                                        if (dx != 0) for (int i = 0; i < 4; i++) m[i] += dx / 640.0f * m[12 + i];
+                                    }
                                     return ubo_span(c, size);
                                 }
                             } else {
                                 VkSpan c = vk_transient_copy(f, size, 256);
                                 float *m = (float *)c.ptr;
                                 if (pane && dy != 0) m[23] += dy;
+                                if (pane && dx != 0) m[19] += dx;
                                 if (text && dy != 0) for (int i = 0; i < 4; i++) m[4 + i] += dy / 360.0f * m[12 + i];
+                                if (text && dx != 0) for (int i = 0; i < 4; i++) m[i] += dx / 640.0f * m[12 + i];
                                 for (int i = 4; i < 8; i++) m[i] *= g;
                                 return ubo_span(c, size);
                             }
@@ -5770,18 +5780,23 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             VkSpan c = vk_transient_copy(f, size, 256);
                             float *m = (float *)c.ptr;
                             if (pane && dy != 0) m[23] += dy;
+                            if (pane && dx != 0) m[19] += dx;
                             if (text && dy != 0) for (int i = 0; i < 4; i++) m[4 + i] += dy / 360.0f * m[12 + i];
+                            if (text && dx != 0) for (int i = 0; i < 4; i++) m[i] += dx / (fixed ? 640.0f : 640.0f * g) * m[12 + i];
                             tall_fit_proj(m, g, false, fixed);
                             return ubo_span(c, size);
                         }
                     }
                 }
             } else {
+                extern float widescreen_hud_top_dx(float x, float y);
                 float dy = pane || text ? widescreen_hud_top(lx, ly) : 0;
                 if (dy != 0) {
                     VkSpan c = vk_transient_copy(f, size, 256);
                     extern float widescreen_hud_shift_text(float x, float y);
-                    float *m = (float *)c.ptr, dx = !centred ? 0 : pane ? widescreen_hud_shift(lx, ly) : widescreen_hud_shift_text(lx, ly);
+                    float *m = (float *)c.ptr;
+                    float dx = (!centred ? 0 : pane ? widescreen_hud_shift(lx, ly) : widescreen_hud_shift_text(lx, ly)) +
+                               widescreen_hud_top_dx(lx, ly);
                     if (pane) m[23] += dy, m[19] += dx;
                     else {
                         for (int i = 0; i < 4; i++) m[4 + i] += dy / 360.0f * m[12 + i];

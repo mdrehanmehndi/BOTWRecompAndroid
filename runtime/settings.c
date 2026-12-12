@@ -31,6 +31,7 @@ const char *settings_file(void) {
 
 Settings g_settings = {
     .aspect = ASPECT_UNLOCKED,
+    .mods_romfs_enabled = true,
     .center_world_map = false,
     .fullscreen = false,
     .color_saturation = 1.0f, .color_contrast = 1.0f, .color_brightness = 1.0f,
@@ -62,6 +63,7 @@ Settings g_settings = {
     .touch_drag_sens = 1.0f,
     .touch_cam_direct = true,
     .touch_cam_sens = 1.0f,
+    .map_pan_sens = 1.0f,
     .touch_cam_sens_y = 0.75f,
     .touch_cam_aim = 0.7f,
     .touch_aim_sens = 1.0f,
@@ -301,7 +303,13 @@ void settings_load(void) {
         char val[128] = "";
         if (sscanf(line, " %63[^= ] = %127[^\r\n]", key, val) < 1) continue; val[strcspn(val, "\r\n")] = 0;
 #endif
-        if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
+        if (!strcmp(key, "aspect")) {
+            g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL :
+                !strcmp(val, "4:3") ? ASPECT_4_3 : !strcmp(val, "7:5") ? ASPECT_7_5 :
+                !strcmp(val, "3:2") ? ASPECT_3_2 : !strcmp(val, "16:10") ? ASPECT_16_10 :
+                !strcmp(val, "18:9") ? ASPECT_18_9 : !strcmp(val, "19.5:9") ? ASPECT_195_9 :
+                !strcmp(val, "20:9") ? ASPECT_20_9 : !strcmp(val, "21:9") ? ASPECT_21_9 : ASPECT_UNLOCKED;
+        }
         else if (!strcmp(key, "center_world_map")) g_settings.center_world_map = atoi(val) != 0, LOG("[settings] center_world_map = '%s' read\n", val);
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
         else if (!strcmp(key, "color_saturation")) g_settings.color_saturation = (float)atof(val);
@@ -360,6 +368,7 @@ void settings_load(void) {
         else if (!strcmp(key, "touch_cam_sens")) g_settings.touch_cam_sens = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "touch_cam_aim")) g_settings.touch_cam_aim = fminf(fmaxf((float)atof(val), 0.1f), 5);
         else if (!strcmp(key, "touch_cam_sens_y")) g_settings.touch_cam_sens_y = fminf(fmaxf((float)atof(val), 0.1f), 5);
+        else if (!strcmp(key, "map_pan_sens")) g_settings.map_pan_sens = fminf(fmaxf((float)atof(val), 0.25f), 4.0f);
         else if (!strcmp(key, "stick_deadzone")) g_settings.stick_deadzone = fminf(fmaxf((float)atof(val), 0), 0.4f);
         else if (!strcmp(key, "stick_anti_deadzone")) g_settings.stick_anti_deadzone = fminf(fmaxf((float)atof(val), 0), 0.3f);
         else if (!strcmp(key, "vibration")) g_settings.vibration = atoi(val) < 0 ? 0 : atoi(val) > 100 ? 100 : atoi(val);
@@ -435,6 +444,7 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_room")) snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", val);
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "mods_order")) snprintf(g_settings.mods_order, sizeof g_settings.mods_order, "%s", val);
+        else if (!strcmp(key, "mods_romfs_enabled")) g_settings.mods_romfs_enabled = atoi(val) != 0;
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
@@ -460,7 +470,9 @@ static void settings_save_locked(void) {
     FILE *f = fopen(SETTINGS_FILE, "w");
     if (!f) { LOG("[settings] cannot write %s\n", SETTINGS_FILE); return; }
     fprintf(f, "# BOTWRecompAndroid settings (edited from the in-game menu: F1, Esc, or Minus+Plus on a controller)\n");
-    fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "unlocked");
+    static const char *asp_names[] = {"unlocked","original","4:3","7:5","3:2","16:10","18:9","19.5:9","20:9","21:9"};
+    int ai = (g_settings.aspect >= 0 && g_settings.aspect < ASPECT_COUNT) ? g_settings.aspect : 0;
+    fprintf(f, "aspect = %s\n", asp_names[ai]);
     fprintf(f, "center_world_map = %d\n", g_settings.center_world_map);
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
@@ -550,6 +562,8 @@ static void settings_save_locked(void) {
             g_settings.coop_enabled, g_settings.coop_pc, g_settings.coop_tint, g_settings.coop_port, g_settings.coop_name, g_settings.coop_room,
             g_settings.coop_addr);
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
+    fprintf(f, "mods_romfs_enabled = %d\n", g_settings.mods_romfs_enabled ? 1 : 0);
+    fprintf(f, "map_pan_sens = %.2f\n", g_settings.map_pan_sens);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     fprintf(f, "mods_order = %s\n", g_settings.mods_order);
     bind_settings_save(f);

@@ -5,7 +5,12 @@ enum { OVERLAY_FPS = 1, OVERLAY_THROTTLE = 2, OVERLAY_GPU = 4, OVERLAY_CPU = 8, 
        OVERLAY_ALL = 63 };
 #include <stdbool.h>
 
-enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
+enum {
+    ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1,
+    ASPECT_4_3 = 2, ASPECT_7_5 = 3, ASPECT_3_2 = 4, ASPECT_16_10 = 5,
+    ASPECT_18_9 = 6, ASPECT_195_9 = 7, ASPECT_20_9 = 8, ASPECT_21_9 = 9,
+    ASPECT_COUNT = 10
+};
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
@@ -115,6 +120,7 @@ typedef struct {
     // and touch_cam_aim of both while aiming (the bow, a throw, the scope)
     bool touch_cam_direct;
     float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
+    float map_pan_sens;
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
     float stick_anti_deadzone;  // 0-0.3: past the dead zone a stick reads at least this much (hle/input.c), for games that
@@ -138,6 +144,7 @@ typedef struct {
     char coop_room[24];
     char coop_addr[128];
     char mods_order[1024];  // game mods' order, the top one first (runtime/mods.c: folder names, separated by '|'); it wins ties
+    bool mods_romfs_enabled;
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
 } Settings;
 

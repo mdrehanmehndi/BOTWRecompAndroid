@@ -45,7 +45,7 @@ static uint64_t find_flag(uint64_t tp, int arr, int hoff, uint32_t hash) {
     return 0;
 }
 
-static uint64_t rune_flag, got_flag[8];
+static uint64_t rune_flag, rune_flag_copy, got_flag[8];
 static uint64_t last_try_ms;
 
 // The live flag buffer: the first TriggerParam pointer past +0xb00 whose s32 array holds the rune flag (1.9.0: +0xc00;
@@ -58,18 +58,28 @@ static bool lookup(uint64_t now_ms) {
     uint64_t inst = RD64(ref - 0x7000000000ull + GUEST_LO);
     if (!in_window(inst)) return false;
     uint64_t found = 0;
-    for (int o = 0xb00; o < 0xd80 && !found; o += 8) {
+    rune_flag = 0;
+    rune_flag_copy = 0;
+    for (int o = 0xb00; o < 0xd80; o += 8) {
         uint64_t p = RD64(inst + o);
-        if (in_window(p) && (rune_flag = find_flag(p, 0x18, 0x1C, RUNE_FLAG))) found = p;
+        if (!in_window(p)) continue;
+        uint64_t rf = find_flag(p, 0x18, 0x1C, RUNE_FLAG);
+        if (!rf) continue;
+        if (!found) {
+            found = p;
+            rune_flag = rf;
+        } else if (rf != rune_flag && !rune_flag_copy) {
+            rune_flag_copy = rf;
+        }
     }
     if (!found) return false;
     for (int i = 0; i < 8; i++) got_flag[i] = find_flag(found, 0x08, 0x0C, rune_got[i]);
     return true;
 }
 
-// The selected rune (0-7, as above), or -1 unknown. *owned: a bit per rune the player has (all 8 if unknown).
+// The selected rune (0-7, as above), or -1 unknown. *owned: a bit per rune the player genuinely owns (0 if unknown/uninitialized).
 int gdt_rune(uint32_t *owned) {
-    *owned = 0xFF;
+    *owned = 0;
     if (!rune_flag || RD32(rune_flag + 0x1C) != RUNE_FLAG) {
         rune_flag = 0;
         if (!lookup(plat_now_ns() / 1000000)) return -1;
@@ -77,11 +87,11 @@ int gdt_rune(uint32_t *owned) {
     uint32_t m = 0;
     bool all = true;
     for (int i = 0; i < 8; i++) {
-        if (!got_flag[i] || RD32(got_flag[i] + 0xC) != rune_got[i]) { all = false; break; }
+        if (!got_flag[i] || RD32(got_flag[i] + 0xC) != rune_got[i]) { all = false; continue; }
         if (*(volatile uint8_t *)(uintptr_t)(got_flag[i] + 0xB)) m |= 1u << i;
     }
     if (m & 1) m |= 2;  // (the cube bomb comes with the round one: its own IsGet flag stays false, 2026-11-02)
-    if (all && m) *owned = m;
+    *owned = m;
     int32_t v = (int32_t)RD32(rune_flag + 0x18);
     static int32_t last_v = -2;
     static uint32_t last_m;
@@ -90,4 +100,21 @@ int gdt_rune(uint32_t *owned) {
         LOG("[gdt] rune %d, runes %#x%s\n", v, *owned, all ? "" : " (which ones not read: all shown)");
     }
     return v >= 0 && v < 8 ? v : -1;
+}
+
+// Direct native C rune equip: writes BOTW's GDT SelectedRune (0xa439d800) flag directly
+// in both the live TriggerParam and mirror copy buffer — zero fake stick flicks, zero pause.
+bool gdt_set_rune(int rune) {
+    if (rune < 0 || rune >= 8) return false;
+    if (!rune_flag || RD32(rune_flag + 0x1C) != RUNE_FLAG) {
+        rune_flag = 0;
+        rune_flag_copy = 0;
+        if (!lookup(plat_now_ns() / 1000000)) return false;
+    }
+    if (!rune_flag || RD32(rune_flag + 0x1C) != RUNE_FLAG) return false;
+    *(volatile uint32_t *)(uintptr_t)(rune_flag + 0x18) = (uint32_t)rune;
+    if (rune_flag_copy && RD32(rune_flag_copy + 0x1C) == RUNE_FLAG) {
+        *(volatile uint32_t *)(uintptr_t)(rune_flag_copy + 0x18) = (uint32_t)rune;
+    }
+    return true;
 }

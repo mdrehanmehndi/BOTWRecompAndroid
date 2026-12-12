@@ -423,6 +423,9 @@ static void style_init(void) {
 #ifdef __APPLE__
 static void init(id<MTLDevice> dev) {
 #else
+static ImFont *g_hub_font = NULL;
+extern "C" ImFont *menu_hub_font(void) { return g_hub_font; }
+
 static void init(void) {
 #endif
     extern float g_menu_init_h;  // (the target's height: the v2 fonts are baked for its density)
@@ -461,6 +464,7 @@ static void init(void) {
         if (FILE *f = fopen(p, "rb")) fclose(f);
         else continue;
         g_overlay_font = io.Fonts->AddFontFromFileTTF(p, 48, &cfg);
+        for (const char *hp : {"/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/DK_Sensory_Overload.ttf", "/storage/emulated/0/Download/DK Sensory Overload.ttf"}) { FILE *hf = fopen(hp, "rb"); if (hf) { fclose(hf); g_hub_font = io.Fonts->AddFontFromFileTTF(hp, 46, &cfg); break; } }
         break;
     }
 #endif

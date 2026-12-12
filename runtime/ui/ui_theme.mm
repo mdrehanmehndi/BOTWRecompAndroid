@@ -14,6 +14,7 @@
 #include "imgui_internal.h"
 
 #include "i18n.h"
+#include "botw_font.h"
 #include "../paths.h"
 
 #ifdef __ANDROID__
@@ -179,14 +180,20 @@ static const char *next_utf8(const char *s, const char *end) {
 }
 
 // One line with tracking (letter by letter) or without
-static float line_width(ImFont *ft, float sz, const char *s, const char *e, float tr) {
+static float line_width(ImFont *ft, float sz, const char *s, const char *e, float tr, bool use_botw) {
+    if (use_botw) return botw_font_calc_size(sz * 0.92f, s, e, tr).x;
     if (tr == 0) return ft->CalcTextSizeA(sz, FLT_MAX, 0, s, e).x;
     float w = 0;
     int n = 0;
     for (const char *c = s; c < e; c = next_utf8(c, e), n++) w += ft->CalcTextSizeA(sz, FLT_MAX, 0, c, next_utf8(c, e)).x + tr;
     return n ? w - tr : 0;
 }
-static void line_draw(ImDrawList *dl, ImFont *ft, float sz, ImVec2 p, ImU32 c, const char *s, const char *e, float tr) {
+static void line_draw(ImDrawList *dl, ImFont *ft, float sz, ImVec2 p, ImU32 c, const char *s, const char *e, float tr,
+                      bool use_botw) {
+    if (use_botw) {
+        botw_font_draw_text(dl, p, sz * 0.92f, c, s, false, e, tr);
+        return;
+    }
     if (tr == 0) { dl->AddText(ft, sz, p, c, s, e); return; }
     for (const char *ch = s; ch < e; ch = next_utf8(ch, e)) {
         const char *n = next_utf8(ch, e);
@@ -195,9 +202,10 @@ static void line_draw(ImDrawList *dl, ImFont *ft, float sz, ImVec2 p, ImU32 c, c
     }
 }
 
-// Lays the text out (paragraphs at '\n', words wrapped at `wrap`), calling fn(line start, end, x offset 0, y) per line
+// Lays the text out (paragraphs at '\n', words wrapped at `wrap`), calling fn(line start, end, y) per line
 template <class F>
-static ImVec2 layout(Font f, const char *s, const char *end, float wrap, float lh, float tracking, F fn) {
+static ImVec2 layout(Font f, const char *s, const char *end, float wrap, float lh, float tracking, F fn,
+                     bool *out_botw = NULL) {
     ImFont *ft = font(f);
     float sz = size(f), tr = tracking * k;
     // (CSS: each line `lh` x the size tall, the font's ascent + descent centred in it - a line height under the font's
@@ -205,6 +213,8 @@ static ImVec2 layout(Font f, const char *s, const char *end, float wrap, float l
     float css = (g_size_ov > 0 ? g_size_ov : k_role[f].css) * k, adv = lh > 0 ? lh * css : sz;
     float lead = (adv - sz) * 0.5f;
     if (!end) end = s + strlen(s);
+    bool use_botw = botw_font_ready() && botw_font_has_glyphs(s, end);
+    if (out_botw) *out_botw = use_botw;
     float y = 0, w = 0;
     const char *p = s;
     while (true) {
@@ -214,12 +224,13 @@ static ImVec2 layout(Font f, const char *s, const char *end, float wrap, float l
         do {
             const char *le = pe;
             if (wrap > 0 && tr == 0) {
-                le = ft->CalcWordWrapPositionA(sz / ft->FontSize, l, pe, wrap);
+                le = use_botw ? botw_font_word_wrap(sz * 0.92f, l, pe, wrap)
+                              : ft->CalcWordWrapPositionA(sz / ft->FontSize, l, pe, wrap);
                 if (le <= l) le = next_utf8(l, pe);
             }
             const char *te = le;
             while (te > l && (te[-1] == ' ' || te[-1] == '\t')) te--;
-            float lw = line_width(ft, sz, l, te, tr);
+            float lw = line_width(ft, sz, l, te, tr, use_botw);
             w = fmaxf(w, lw);
             fn(l, te, y + lead);
             y += adv;
@@ -241,9 +252,10 @@ float text(ImDrawList *dl, Font f, ImVec2 p, ImU32 c, const char *s, float wrap,
     if (!s) return 0;
     ImFont *ft = font(f);
     float sz = size(f), tr = tracking * k;
+    bool use_botw = false;
     return layout(f, s, end, wrap, lh, tracking, [&](const char *l, const char *e, float y) {
-               line_draw(dl, ft, sz, ImVec2(roundf(p.x), roundf(p.y + y)), c, l, e, tr);
-           }).y;
+               line_draw(dl, ft, sz, ImVec2(roundf(p.x), roundf(p.y + y)), c, l, e, tr, use_botw);
+           }, &use_botw).y;
 }
 
 // ------------------------------------------------------------------ textures

@@ -311,6 +311,19 @@ void mods_scan(void) {
         walk(cur ? BNP_DLC_DIR "/romfs" : BNP_GAME_DIR "/romfs", "", -1);
         if (nfiles > before) LOG("[mods] BCML mods: %d merged files%s\n", nfiles - before, cur ? " (the DLC's)" : "");
     }
+    cur = 0;
+    if (g_settings.mods_romfs_enabled) {
+        const char *hub = getenv("LARECOMP_HOTFIX_DIR");
+        if (!hub || !*hub) hub = "/storage/emulated/0/Download/BOTWRecompHotfix";
+        char hub_romfs[1200];
+        snprintf(hub_romfs, sizeof hub_romfs, "%s/mods/romfs", hub);
+        int before = nfiles;
+        walk(hub_romfs, "", -2);
+        if (nfiles > before) LOG("[mods] hotfix/mods/romfs: %d direct override file(s)\n", nfiles - before);
+        before = nfiles;
+        walk("mods/romfs", "", -1);
+        if (nfiles > before) LOG("[mods] mods/romfs: %d direct override file(s)\n", nfiles - before);
+    }
     for (int i = 0; i < n; i++) {
         snprintf(wiiu_name[i], sizeof wiiu_name[i], "%s", m[i].name);
         if (!m[i].on) { LOG("[mods] %s: off\n", m[i].name); continue; }

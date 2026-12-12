@@ -21,3 +21,6 @@ tools/venv/
 venv/
 __pycache__/
 .DS_Store
+
+android/build-local-arm64/
+android/build-local-gen/

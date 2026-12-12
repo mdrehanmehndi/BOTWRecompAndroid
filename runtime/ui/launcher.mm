@@ -32,6 +32,7 @@
 #include "imgui_internal.h"  // (SetKeyOwner)
 #include "option_rows.h"
 #include "ui_theme.h"
+#include "botw_font.h"
 #include "osk.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
@@ -49,6 +50,9 @@ extern "C" {
 #include "platform.h"
 #include "paths.h"
 #include "codemods.h"
+#include "mods.h"
+void mods_scan(void);
+void mods_clear_synced(void);
 #include "gamebuild.h"
 #include "gamelib.h"
 #include "romfs_build.h"
@@ -630,6 +634,67 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     if (result == 0) vk_fg_dll_imported();
     pthread_mutex_lock(&g_lock);
     g_lsfg_msg = msg;
+    pthread_mutex_unlock(&g_lock);
+}
+
+static std::string g_hotfix_msg;
+static bool g_hotfix_restart;
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeHotfixImported(JNIEnv *env, jclass,
+                                                                                                       jint result, jstring detail) {
+    const char *s = detail ? env->GetStringUTFChars(detail, nullptr) : nullptr;
+    std::string d = s ? s : "";
+    if (s) env->ReleaseStringUTFChars(detail, s);
+    pthread_mutex_lock(&g_lock);
+    if (result == 0) {
+        g_hotfix_msg = d.empty() ? tr("Hotfix updated. Restart to apply.") : d;
+        g_hotfix_restart = true;
+    } else if (result == 2) {
+        g_hotfix_msg = std::string(tr("Hotfix failed: ")) + d;
+        g_hotfix_restart = false;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+// Video > Graphics Mods > Import Graphics Mod (.zip / .fx / .ini)
+static void vk_reshade_reload(void) {}
+static void vk_reshade_select_preset_by_name(const char *filename) { (void)filename; }
+static std::string g_gfx_mod_msg;
+void launcher_pick_graphics_mod(void) { android_call("pickGraphicsMod"); }
+std::string launcher_gfx_mod_import_msg(void) {
+    pthread_mutex_lock(&g_lock);
+    std::string m = g_gfx_mod_msg;
+    pthread_mutex_unlock(&g_lock);
+    return m;
+}
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeReshadeDir(JNIEnv *env, jclass) {
+    char cwd[1024] = {};
+    if (getcwd(cwd, sizeof cwd - 16)) {
+        strcat(cwd, "/reshade");
+        return env->NewStringUTF(cwd);
+    }
+    return env->NewStringUTF("");
+}
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeGfxModImported(JNIEnv *env, jclass,
+                                                                                                           jint result, jstring detail) {
+    const char *t = env->GetStringUTFChars(detail, NULL);
+    std::string d = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(detail, t);
+    char msg[700] = {};
+    if (result == 0) {
+        size_t bar = d.find('|');
+        std::string preset = (bar != std::string::npos) ? d.substr(0, bar) : "";
+        std::string counts = (bar != std::string::npos) ? d.substr(bar + 1) : d;
+        vk_reshade_reload();
+        if (!preset.empty()) vk_reshade_select_preset_by_name(preset.c_str());
+        snprintf(msg, sizeof msg, tr("Imported: %s"), counts.c_str());
+    } else if (result == 1) {
+        msg[0] = 0;
+    } else {
+        snprintf(msg, sizeof msg, tr("Import failed: %s"), d.c_str());
+    }
+    fprintf(stderr, "[reshade] import: %s\n", result == 0 ? d.c_str() : result == 1 ? "cancelled" : msg);
+    pthread_mutex_lock(&g_lock);
+    g_gfx_mod_msg = msg;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -1608,12 +1673,27 @@ static bool aspect_prompt(float s) {
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0, 14 * s));
         float bw = 300 * s, gap = 20 * s;
-        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 2 * bw - gap) * 0.5f);
+        float row_w = 2 * bw + gap;
+        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - row_w) * 0.5f);
         int pick = -1;
         ImGui::SetItemDefaultFocus();
         if (ImGui::Button(tr("Authentic 16:9"), ImVec2(bw, 44 * s))) pick = ASPECT_ORIGINAL;
         ImGui::SameLine(0, gap);
         if (ImGui::Button(tr("Unlocked (fill the screen)"), ImVec2(bw, 44 * s))) pick = ASPECT_UNLOCKED;
+        ImGui::Dummy(ImVec2(0, 10 * s));
+        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - row_w) * 0.5f);
+        ImGui::TextDisabled("%s", tr("Or pick a fixed aspect ratio:"));
+        ImGui::Dummy(ImVec2(0, 4 * s));
+        static const struct { const char *lbl; int mode; } kPresets[8] = {
+            {"4:3", ASPECT_4_3}, {"7:5", ASPECT_7_5}, {"3:2", ASPECT_3_2}, {"16:10", ASPECT_16_10},
+            {"18:9", ASPECT_18_9}, {"19.5:9", ASPECT_195_9}, {"20:9", ASPECT_20_9}, {"21:9", ASPECT_21_9}
+        };
+        float sg = 12 * s, sw = (row_w - 3 * sg) * 0.25f;
+        for (int i = 0; i < 8; i++) {
+            if (i % 4 == 0) ImGui::SetCursorPosX((ImGui::GetWindowWidth() - row_w) * 0.5f);
+            else ImGui::SameLine(0, sg);
+            if (ImGui::Button(kPresets[i].lbl, ImVec2(sw, 38 * s))) pick = kPresets[i].mode;
+        }
         if (pick >= 0) {
             g_settings.aspect = pick;
             g_settings.aspect_asked = true;
@@ -1951,6 +2031,53 @@ static void prelaunch_tab(float sc) {
         if (!msg.empty()) {
             ui::notice(msg.c_str());
             if (restart) {
+                ui::actions_begin();
+                ui::actions_next("Restart now", ui::B_PRIMARY);
+                if (ui::button("Restart now", ui::B_PRIMARY)) android_call("restartApp");
+                ui::actions_end();
+            }
+        }
+    }
+    opt_section("Mods & Hotfix Overrides");
+    {
+        if (opt_toggle("Enable mods/romfs overrides", &g_settings.mods_romfs_enabled, true,
+                       "Applies non-destructive romfs overrides from Download/BOTWRecompHotfix/mods/romfs/.")) {
+            settings_save();
+            mods_scan();
+        }
+        if (opt_button("Clear synced mods",
+                       "Deletes synced mods/romfs and any stale mod folders inside app storage.", "Clear")) {
+            mods_clear_synced();
+            mods_scan();
+        }
+    }
+    opt_section("Runtime Hotfix (libmain.so)");
+    {
+        const char *hst = getenv("LARECOMP_HOTFIX_STATUS");
+        const char *hbg = getenv("LARECOMP_HOTFIX_BADGE");
+        const char *hpath = getenv("LARECOMP_HOTFIX_SO_PATH");
+        const char *badge = (hbg && *hbg) ? hbg : "[BUNDLED]";
+        std::string active_desc = std::string(hst && *hst ? hst : "Bundled APK libmain.so [BUNDLED]");
+        if (hpath && *hpath) active_desc += std::string(" (") + hpath + ")";
+        opt_info("Runtime badge", badge,
+                 "Shows [HOTFIX <sha256>] only when dladdr(&SDL_main) proves execution from /files/hotfix/libmain.so.");
+        opt_info("Active runtime", active_desc.c_str(),
+                 "Drops /storage/emulated/0/Download/BOTWRecompHotfix/libmain.so into app-private storage on boot "
+                 "with auto-rollback on crash. No APK reinstall needed for runtime updates.");
+        if (opt_button("Grant Hotfix Folder Access", "Opens All Files Access permission and initializes /storage/emulated/0/Download/BOTWRecompHotfix/.", "Grant"))
+            android_call("requestHotfixFolderAccess");
+        if (opt_button("Import hotfix libmain.so", "SAF picker fallback to import a standalone arm64-v8a libmain.so.", "Import"))
+            android_call("pickHotfixSo");
+        if (opt_button("Reset to bundled libmain.so", "Removes any staged/imported hotfix and restores the APK's bundled runtime.", "Reset"))
+            android_call("resetHotfixSo");
+        opt_group_end();
+        pthread_mutex_lock(&g_lock);
+        std::string hmsg = g_hotfix_msg;
+        bool hrestart = g_hotfix_restart;
+        pthread_mutex_unlock(&g_lock);
+        if (!hmsg.empty()) {
+            ui::notice(hmsg.c_str());
+            if (hrestart) {
                 ui::actions_begin();
                 ui::actions_next("Restart now", ui::B_PRIMARY);
                 if (ui::button("Restart now", ui::B_PRIMARY)) android_call("restartApp");
@@ -2506,14 +2633,31 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         text(dl, F_BADGE, ImVec2(tx, ty + l1 + 7 * k), UI_RGBA(0xC3, 0xCB, 0xB4, 0xFF), "ANDROID", 0, 0, 4.4f);
     }
     std::string ver = app_version();
+    float badge_right = B.x - hx;
     if (ver.find("beta") != std::string::npos) {
         SizeOverride so(11);
         const char *t = "BETA";
         ImVec2 ts = text_size(F_BADGE, t, 0, 0, 1.8f);
-        ImVec2 b1(B.x - hx, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
+        ImVec2 b1(badge_right, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
         dl->AddRectFilled(b0, b1, UI_RGBA(0x15, 0x2C, 0x35, 0x4D), 6 * k);
         dl->AddRect(b0, b1, UI_RGBA(0xE4, 0xCC, 0x89, 0x45), 6 * k, 0, fmaxf(1, k));
         text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), UI_RGBA(0xEA, 0xD8, 0xA1, 0xFF), t, 0, 0, 1.8f);
+        badge_right = b0.x - 8 * k;
+    }
+    {
+        const char *hbg = getenv("LARECOMP_HOTFIX_BADGE");
+        const char *ht = (hbg && *hbg) ? hbg : "[BUNDLED]";
+        bool is_hf = strncmp(ht, "[HOTFIX", 7) == 0;
+        SizeOverride so(11);
+        ImVec2 hts = text_size(F_BADGE, ht, 0, 0, 1.4f);
+        ImVec2 hb1(badge_right, A.y + hy + mark * 0.5f + (hts.y + 14 * k) * 0.5f);
+        ImVec2 hb0(hb1.x - hts.x - 20 * k, hb1.y - hts.y - 14 * k);
+        ImU32 hfill = is_hf ? UI_RGBA(0x10, 0x3A, 0x45, 0x80) : UI_RGBA(0x15, 0x2C, 0x35, 0x4D);
+        ImU32 hbrd = is_hf ? UI_RGBA(0x42, 0xD7, 0xF5, 0x99) : UI_RGBA(0xB1, 0xC3, 0xB6, 0x40);
+        ImU32 htxt = is_hf ? UI_RGBA(0x6B, 0xE7, 0xFF, 0xFF) : UI_RGBA(0xB1, 0xC3, 0xB6, 0xE6);
+        dl->AddRectFilled(hb0, hb1, hfill, 6 * k);
+        dl->AddRect(hb0, hb1, hbrd, 6 * k, 0, fmaxf(1, k));
+        text(dl, F_BADGE, ImVec2(hb0.x + 10 * k, hb0.y + 7 * k), htxt, ht, 0, 0, 1.4f);
     }
     float head_h = 2 * hy + mark;
 
@@ -2699,6 +2843,8 @@ extern "C" void launcher_run(const char *root) {
     g_start_screen = 1;
     // (once per launch, not again after a "Title screen" reboot; on Android this app's own releases, for the start
     // screen's carousel)
+    // Also reload runtime BOTW font if already installed on disk
+    botw_font_reload();
     static bool update_checked;
     if (!update_checked && !getenv("LARECOMP_NO_UPDATE_CHECK")) {
         update_checked = true;
@@ -2881,7 +3027,11 @@ extern "C" void launcher_run(const char *root) {
             // (a failure stays on the page with its cause: with this version's files ready, a setup of another folder
             // that failed went back to the start screen without a word)
             // (the DLC's files mixed in: it stays too, saying so)
-            if (status.empty() && !g_switching_to && !failed) { load_background(dev); if (!dlc_mixed_in(g_root, true)) page = MAIN; }
+            if (status.empty() && !g_switching_to && !failed) {
+                botw_font_reload();
+                load_background(dev);
+                if (!dlc_mixed_in(g_root, true)) page = MAIN;
+            }
         }
         was_busy = busy;
         banner_upload(dev);

@@ -69,9 +69,48 @@ bool widescreen_allowed(void) {
                                                     memory_order_acquire))
             boot_aspect = want;
     }
-    bool game = g_game_version >= 160 && hooked && boot_aspect == ASPECT_UNLOCKED;
-    bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect == ASPECT_UNLOCKED;
+    bool game = g_game_version >= 160 && hooked && boot_aspect != ASPECT_ORIGINAL;
+    bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect != ASPECT_ORIGINAL;
     return (game || test) && !ENV("LARECOMP_NO_WIDESCREEN");
+}
+
+float widescreen_target_aspect(void) {
+    int a = atomic_load_explicit(&g_boot_aspect, memory_order_acquire);
+    if (a < 0) a = g_settings.aspect;
+    switch (a) {
+    case ASPECT_ORIGINAL: return 16.0f / 9.0f;
+    case ASPECT_4_3:      return 4.0f / 3.0f;
+    case ASPECT_7_5:      return 7.0f / 5.0f;
+    case ASPECT_3_2:      return 3.0f / 2.0f;
+    case ASPECT_16_10:    return 16.0f / 10.0f;
+    case ASPECT_18_9:     return 18.0f / 9.0f;
+    case ASPECT_195_9:    return 19.5f / 9.0f;
+    case ASPECT_20_9:     return 20.0f / 9.0f;
+    case ASPECT_21_9:     return 21.0f / 9.0f;
+    default:              return 0.0f;  // ASPECT_UNLOCKED: fill physical display
+    }
+}
+
+void widescreen_fit_box(float disp_w, float disp_h, float target_ar,
+                        float *fx, float *fy, float *fw, float *fh) {
+    if (!(disp_w > 0.0f && disp_h > 0.0f) || !(target_ar > 0.1f)) {
+        *fx = 0.0f; *fy = 0.0f; *fw = disp_w; *fh = disp_h;
+        return;
+    }
+    float disp_ar = disp_w / disp_h;
+    if (disp_ar > target_ar + 0.001f) {
+        *fh = disp_h;
+        *fw = disp_h * target_ar;
+        *fx = (disp_w - *fw) * 0.5f;
+        *fy = 0.0f;
+    } else if (disp_ar < target_ar - 0.001f) {
+        *fw = disp_w;
+        *fh = disp_w / target_ar;
+        *fx = 0.0f;
+        *fy = (disp_h - *fh) * 0.5f;
+    } else {
+        *fx = 0.0f; *fy = 0.0f; *fw = disp_w; *fh = disp_h;
+    }
 }
 void widescreen_set_allowed(bool on) { g_allowed = on; }
 bool widescreen_narrow_vert_plus(void) { return widescreen_allowed() && shape_vert_plus(load_wide()); }
@@ -119,7 +158,7 @@ static _Atomic uintptr_t g_persp_vtables[PERSP_VTABLES];
 static uint64_t log_seen[256];
 static int log_nseen, log_vert_n, log_wide_n;
 
-static _Atomic uint64_t minimap_frame, talk_frame, band_frame, scope_frame, map_frame, menu_last;
+static _Atomic uint64_t minimap_frame, talk_frame, band_frame, fade_load_frame, scope_frame, map_frame, menu_last, title_sub_frame, pause_inv_frame;
 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
@@ -130,9 +169,12 @@ RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&minimap_frame, 0, memory_order_release);
     atomic_store_explicit(&talk_frame, 0, memory_order_release);
     atomic_store_explicit(&band_frame, 0, memory_order_release);
+    atomic_store_explicit(&fade_load_frame, 0, memory_order_release);
     atomic_store_explicit(&scope_frame, 0, memory_order_release);
     atomic_store_explicit(&map_frame, 0, memory_order_release);
     atomic_store_explicit(&menu_last, 0, memory_order_release);
+    atomic_store_explicit(&title_sub_frame, 0, memory_order_release);
+    atomic_store_explicit(&pause_inv_frame, 0, memory_order_release);
     pthread_mutex_lock(&vert_mu);
     memset(seen_vert, 0, sizeof seen_vert);
     vert_tick = 0;
@@ -387,27 +429,26 @@ bool widescreen_ui_centred(void) { return ui_centred_wide(load_wide()); }
 bool widescreen_in_menu(void) {
     extern uint64_t renderer_present_count(void);
     extern uint64_t vk_scene_frame(void);
+    extern bool framepace_paused(void);
     uint64_t now = renderer_present_count();
-    // The UI screen stack alone (not paused) with the world drawn this frame, off the title: a popup over the game - an item
-    // pickup - not a menu page (those don't draw the 3D scene). Counted as a menu, the hearts and minimap jumped to their
-    // 16:9 positions for the popup's duration, then back to the edges (#620). LARECOMP_MENU_POPUP_IS_MENU=1: the old way.
     extern bool framepace_menu_screens_only(void);
-    bool popup = framepace_menu_screens_only() && !framepace_on_title() && vk_scene_frame() + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
-    if (framepace_in_menu() && !popup) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
+    uint64_t sf = vk_scene_frame();
+    bool live_scene = !framepace_paused() && !framepace_on_title() && sf + 1 >= now;
+    if (live_scene && !ENV("LARECOMP_MENU_WAIT_FULL")) return false;
+    bool popup = framepace_menu_screens_only() && !framepace_on_title() && sf + 1 >= now && !ENV("LARECOMP_MENU_POPUP_IS_MENU");
+    if ((framepace_in_menu() && !popup) || framepace_paused()) atomic_store_explicit(&menu_last, now + 1, memory_order_release);
     if (ENV("LARECOMP_LOG_MENU")) {  // (a test: per frame, the game's menu flag and whether the world was drawn)
         static _Atomic uint64_t logged;
         uint64_t prev = atomic_load_explicit(&logged, memory_order_relaxed);
         if (now != prev && atomic_compare_exchange_strong_explicit(&logged, &prev, now, memory_order_relaxed,
                                                                    memory_order_relaxed))
             LOG("[widescreen] frame %llu: menu %d, world drawn at %llu\n", (unsigned long long)now, framepace_in_menu(),
-                (unsigned long long)vk_scene_frame());
+                (unsigned long long)sf);
     }
     uint64_t last = atomic_load_explicit(&menu_last, memory_order_acquire);
-    if (!last || now >= last + 30) return false;
-    // The world drawn again since: the menu has closed, not turned a page (its pages don't draw the 3D scene). Waiting
-    // the whole 30 frames, the HUD sat in the 16:9 middle for a second after each pause, then jumped out to the edges
-    // (#261, #259). LARECOMP_MENU_WAIT_FULL=1: the old wait.
-    if (!ENV("LARECOMP_MENU_WAIT_FULL") && vk_scene_frame() >= last) return false;
+    if (!last || now >= last + 15) return false;
+    if (!framepace_paused() && (!framepace_in_menu() || popup) && !ENV("LARECOMP_MENU_WAIT_FULL"))
+        return false;
     return true;
 }
 
@@ -440,14 +481,36 @@ void widescreen_talk_seen(void) {
 float widescreen_hud_top(float x, float y) {
     extern bool touch_hud_top(void);
     extern uint64_t renderer_present_count(void);
-    if (x < 290.0f || y > -140.0f || y < -315.0f || !touch_hud_top()) return 0;
-    // Not before 1.8.2: the menus (pause, map) are told apart only on 1.8.2 and 1.9.0 (framepace.c PAUSE_STATE,
-    // UI_SCREENS; tools/port_addrs.py finds no 1.6.0 counterpart), and on 1.6.0 the group stayed up over the map and
-    // the menus, then didn't come back (#273)
+    extern uint64_t vk_scene_frame(void);
+    extern bool framepace_paused(void);
+    extern bool framepace_hud_active_190(void), framepace_fade_active_190(void), framepace_screen_active_190(int);
+    extern bool widescreen_is_scope_active(void), widescreen_is_title_active(void), widescreen_is_modal_eui_active(void);
+    if (x < 290.0f || y > -140.0f || y < -316.0f || !touch_hud_top()) return 0;
     if (g_game_version < 182) return 0;
     uint64_t now = renderer_present_count();
     uint64_t mf = atomic_load_explicit(&minimap_frame, memory_order_acquire);
-    int why = !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) ? 3 : 0;
+    int why = 0;
+    if (g_game_version >= 190) {
+        // Use live engine screen state so Overworld, Divine Beast, and Hyrule Castle minimaps stay locked
+        // to top-right with zero 1-frame snap-back when closing the Map or Pause Menu.
+        extern bool framepace_in_event(void);
+        bool covering = framepace_paused() || framepace_in_event() ||
+                        framepace_screen_active_190(44) ||
+                        framepace_screen_active_190(46) || framepace_screen_active_190(47) ||
+                        framepace_screen_active_190(4)  || framepace_screen_active_190(17) ||
+                        framepace_screen_active_190(68) || framepace_screen_active_190(74) ||
+                        framepace_screen_active_190(76) || framepace_screen_active_190(84) ||
+                        framepace_fade_active_190() || widescreen_is_scope_active() ||
+                        widescreen_is_title_active() || widescreen_is_modal_eui_active() ||
+                        frame_recent(now, atomic_load_explicit(&talk_frame, memory_order_acquire), 3) ||
+                        frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3);
+        bool hud_on = framepace_hud_active_190() || framepace_screen_active_190(34) || framepace_screen_active_190(45);
+        why = !in_world() ? 1 : covering ? 2 : !hud_on ? 3 : 0;
+    } else {
+        bool menu_covering = framepace_paused() && (frame_recent(now, atomic_load_explicit(&map_frame, memory_order_acquire), 3) ||
+                                                    (int64_t)now - (int64_t)vk_scene_frame() > 2);
+        why = !in_world() ? 1 : menu_covering ? 2 : !frame_recent(now, mf, 5) ? 3 : 0;
+    }
     if (ENV("LARECOMP_LOG_HUDTOP")) {  // (a test: each change of the group's place, and why)
         static int last = -1;
         if (why != last) {
@@ -457,7 +520,24 @@ float widescreen_hud_top(float x, float y) {
             last = why;
         }
     }
-    return why ? 0 : 490.0f;
+    if (why) return 0;
+    if (g_game_version >= 190 && !framepace_paused() && framepace_screen_active_190(34)) {
+        // Hyrule Castle 3D hologram (pane xy=(410,-218) + its sub-scissor): keep 55 units lower so top spires never clip
+        if (x >= 370.0f && x <= 455.0f && y >= -260.0f && y <= -175.0f) return 435.0f;
+        // Companion UI (clock, weather, temp, sound, sensor at x=502..602): align cleanly beside Castle
+        if (x >= 460.0f) return 480.0f;
+    }
+    return 490.0f;
+}
+
+float widescreen_hud_top_dx(float x, float y) {
+    extern bool framepace_paused(void), framepace_screen_active_190(int);
+    if (g_game_version < 190 || framepace_paused() || !framepace_screen_active_190(34)) return 0;
+    if (widescreen_hud_top(x, y) == 0) return 0;
+    // Nudge Castle 3D hologram right into the corner, and shift Companion UI left of it (matching Overworld layout)
+    if (x >= 370.0f && x <= 455.0f && y >= -260.0f && y <= -175.0f) return 70.0f;
+    if (x >= 460.0f) return -250.0f;
+    return 0;
 }
 
 // A pane as wide as the screen (vulkan/exec.c full_width_pane: a loading screen's band and its black, the Game Over's
@@ -469,15 +549,59 @@ void widescreen_band_seen(void) {
     atomic_store_explicit(&band_frame, renderer_present_count(), memory_order_release);
 }
 
+void widescreen_loading_or_fade_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&fade_load_frame, renderer_present_count(), memory_order_release);
+}
+
+bool widescreen_is_modal_eui_active(void);
+bool widescreen_is_closable_menu_active(void);
+bool widescreen_hud_suppressed(void) {
+    extern uint64_t vk_scene_frame(void);
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void), framepace_hud_active_190(void), framepace_fade_active_190(void);
+    extern bool widescreen_is_title_active(void);
+    extern bool widescreen_is_map_active(void);
+    extern bool widescreen_is_pause_menu_active(void);
+    extern bool widescreen_is_scope_active(void);
+    if (g_game_version == 0) return true;
+    if (g_game_version >= 190) {
+        if (framepace_fade_active_190() && !widescreen_is_title_active()) return true;
+        if (framepace_hud_active_190() || widescreen_is_scope_active() || widescreen_is_modal_eui_active()) return false;
+        uint64_t scene = vk_scene_frame();
+        if (!scene && !framepace_on_title()) return true;
+        if (!in_world() && !widescreen_is_title_active() && !widescreen_is_map_active() && !widescreen_is_pause_menu_active())
+            return true;
+        return false;
+    }
+    uint64_t now = renderer_present_count();
+    uint64_t scene = vk_scene_frame();
+    if (!scene && !framepace_on_title()) return true;
+    uint64_t fl = atomic_load_explicit(&fade_load_frame, memory_order_acquire);
+    if (!framepace_paused() && frame_recent(now, fl, 4)) return true;
+    if (!in_world() && !widescreen_is_title_active() && !widescreen_is_map_active() && !widescreen_is_pause_menu_active())
+        return true;
+    return false;
+}
+
 // Vertical edge anchor for narrow landscape screens (g < 1): fitted 16:9 UI edge groups sit 360*(1/g - 1) layout
 // units inside the top/bottom edges; push perimeter world HUD groups out while keeping menus, dialogs, talks,
 // loading bands, and scope intact.
 static float hud_anchor_wide(float x, float y, float row, float wide) {
     extern uint64_t renderer_present_count(void);
     if (g_game_version < 182) return 0;  // (1.6.0: no menu detection, the HUD stays where the layout camera puts it)
+    extern uint64_t vk_scene_frame(void);
+    extern bool framepace_paused(void);
     if (!isfinite(wide) || wide < NARROW_MIN || wide >= 0.999f || !ui_centred_wide(wide) || !in_world()) return 0;
-    if (widescreen_in_menu()) return 0;
     uint64_t now = renderer_present_count();
+    if (g_game_version >= 190) {
+        extern bool framepace_screen_active_190(int);
+        if (framepace_screen_active_190(44) || framepace_screen_active_190(46) ||
+            framepace_screen_active_190(47) || framepace_screen_active_190(4)) return 0;
+    } else {
+        bool map_covering = frame_recent(now, atomic_load_explicit(&map_frame, memory_order_acquire), 1);
+        if (framepace_paused() && (map_covering || (int64_t)now - (int64_t)vk_scene_frame() > 1)) return 0;
+    }
     if (frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
     if (frame_recent(now, atomic_load_explicit(&talk_frame, memory_order_acquire), 3)) return 0;
     if (frame_recent(now, atomic_load_explicit(&scope_frame, memory_order_acquire), 3)) return 0;
@@ -485,7 +609,7 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
     if (y < -360.5f || y > 360.5f || fabsf(x) >= 640.0f) return 0;
     if (x >= 290.0f && y >= -315.0f && y <= -140.0f) return widescreen_hud_top(x, y) != 0 ? e : -e;
     if (y >= 260.0f && (x < -120.0f || x > 290.0f)) return e;
-    if (y >= 170.0f && x < -460.0f) return e;
+    if (y >= -30.0f && x < -460.0f) return e;
     if (y < -316.5f || (y < row && x > -440.0f && x < 440.0f)) return -e;
     return 0;
 }
@@ -523,14 +647,22 @@ float widescreen_hud_shift_text(float x, float y) { return hud_shift_wide(x, y, 
 // Where the minimap is on a w x h screen, moved up as above (its centre at layout 515, -245; about 100 units across):
 // a touch there opens the map (ui/touch_controls.mm). false: not up there now.
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r) {
+    extern bool widescreen_is_scope_active(void);
+    void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh);
+    if (widescreen_is_scope_active() || !widescreen_world_play()) return false;
     if (widescreen_hud_top(515.0f, -245.0f) == 0) return false;
+    float rx, ry, rw, rh;
+    widescreen_ui_rect(w, h, &rx, &ry, &rw, &rh);
     float wide = load_wide();
     bool centred = ui_centred_wide(wide);
-    float k = h / 720.0f, lx = 515.0f + (centred ? hud_shift_wide(515.0f, -245.0f, -316.5f, wide) : 0),
-          ly = -245.0f + 490.0f + hud_anchor_wide(515.0f, -245.0f, -316.5f, wide);
+    extern bool framepace_screen_active_190(int);
+    bool castle = g_game_version >= 190 && framepace_screen_active_190(34);
+    float mx0 = castle ? 480.0f : 515.0f, my0 = castle ? 217.0f : 245.0f;
+    float k = rh / 720.0f, lx = mx0 + (centred ? hud_shift_wide(515.0f, -245.0f, -316.5f, wide) : 0),
+          ly = my0 + hud_anchor_wide(515.0f, -245.0f, -316.5f, wide);
     if (centred && isfinite(wide) && wide >= NARROW_MIN && wide < 0.999f)
         k *= wide;  // follow fitted width scaling on narrow screens
-    *x = w * 0.5f + lx * k, *y = h * 0.5f - ly * k, *r = 105.0f * k;
+    *x = rx + rw * 0.5f + lx * k, *y = ry + rh * 0.5f - ly * k, *r = 105.0f * k;
     return true;
 }
 
@@ -554,7 +686,8 @@ void widescreen_scene_ubo(const float *u, uint64_t size) { (void)u, (void)size; 
 // 16:9 part. Loading screens keep 16:9 proportions via layout scaling; the scope's view uses the same 16:9 crop with bars (#262, #349).
 void widescreen_scope_seen(void) {
     extern uint64_t renderer_present_count(void);
-    if (!ENV("LARECOMP_NO_SCOPE_BARS") && !framepace_in_menu())
+    extern bool framepace_paused(void);
+    if (!ENV("LARECOMP_NO_SCOPE_BARS") && !framepace_paused() && !framepace_on_title())
         atomic_store_explicit(&scope_frame, renderer_present_count(), memory_order_release);
 }
 
@@ -567,8 +700,199 @@ void widescreen_map_seen(void) {
 
 bool widescreen_map_open(float wide) {
     extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void), framepace_map_screen_active_190(void);
+    extern int framepace_slate_tab_190(void);
+    int sl = framepace_slate_tab_190();
+    if (sl >= 0 && sl != 1) return false;
     uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
-    return shape_reshaped(wide) && frame_recent(renderer_present_count(), seen, 2) && widescreen_in_menu();
+    bool map_now = frame_recent(renderer_present_count(), seen, 3) || framepace_map_screen_active_190();
+    return framepace_paused() && shape_reshaped(wide) && map_now && widescreen_in_menu();
+}
+
+bool widescreen_is_map_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void), framepace_map_screen_active_190(void);
+    extern int framepace_slate_tab_190(void);
+    int sl = framepace_slate_tab_190();
+    if (sl >= 0 && sl != 1) return false;
+    uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
+    if (g_game_version >= 190) {
+        extern bool framepace_fade_active_190(void), framepace_screen_active_190(int sid);
+        if (framepace_fade_active_190() || framepace_screen_active_190(69)) return false;
+    }
+    bool map_now = frame_recent(renderer_present_count(), seen, 1) || framepace_map_screen_active_190();
+    return framepace_paused() && map_now && widescreen_in_menu();
+}
+
+static _Atomic uint64_t title_seen_frame;
+
+void widescreen_title_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&title_seen_frame, renderer_present_count(), memory_order_release);
+}
+
+bool widescreen_is_title_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    extern bool framepace_screen_active_190(int sid), framepace_title_has_subscreen(void);
+    if (framepace_on_title()) return true;
+    if (g_game_version >= 190 && (framepace_screen_active_190(1) || framepace_title_has_subscreen())) return true;
+    if (g_game_version < 182 || framepace_paused() || in_world()) return false;
+    uint64_t tf = atomic_load_explicit(&title_seen_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), tf, 6);
+}
+
+void widescreen_title_subscreen_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&title_sub_frame, renderer_present_count(), memory_order_release);
+}
+
+bool widescreen_is_title_subscreen_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_title_has_subscreen(void);
+    if (!widescreen_is_title_active()) return false;
+    if (framepace_title_has_subscreen()) return true;
+    uint64_t sf = atomic_load_explicit(&title_sub_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), sf, 8);
+}
+
+void widescreen_pause_inventory_seen(void) {
+    extern uint64_t renderer_present_count(void);
+    atomic_store_explicit(&pause_inv_frame, renderer_present_count(), memory_order_release);
+}
+
+bool widescreen_is_inventory_tab(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    extern bool framepace_screen_active_190(int sid);
+    extern int dt_native_get_pause_tab(void);
+    if (!framepace_paused() || widescreen_is_map_active() || widescreen_is_title_active()) return false;
+    if (g_game_version >= 190) return framepace_screen_active_190(46) && dt_native_get_pause_tab() == 1;
+    uint64_t pf = atomic_load_explicit(&pause_inv_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), pf, 3);
+}
+
+bool widescreen_is_scope_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    if (g_game_version < 182 || framepace_paused() || widescreen_is_title_active() ||
+        widescreen_is_map_active() || widescreen_in_menu() || widescreen_is_modal_eui_active()) {
+        atomic_store_explicit(&scope_frame, 0, memory_order_release);
+        return false;
+    }
+    uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count(), sf, 3);
+}
+
+bool widescreen_is_loading_tip_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void), framepace_is_movie_state(void);
+    if (g_game_version < 182 || framepace_paused() || framepace_is_movie_state() ||
+        widescreen_is_title_active() || widescreen_is_title_subscreen_active() || in_world()) return false;
+    uint64_t now = renderer_present_count();
+    uint64_t bf = atomic_load_explicit(&band_frame, memory_order_acquire);
+    return frame_recent(now, bf, 4);
+}
+
+bool widescreen_is_pause_menu_active(void) {
+    extern bool framepace_paused(void);
+    if (!widescreen_in_menu() || !framepace_paused() || widescreen_is_map_active() || widescreen_is_title_active())
+        return false;
+    if (g_game_version >= 190) {
+        extern bool framepace_fade_active_190(void), framepace_screen_active_190(int sid);
+        extern int framepace_slate_tab_190(void);
+        if (framepace_fade_active_190() || framepace_screen_active_190(69))
+            return false;
+        bool real_menu = framepace_screen_active_190(46) || framepace_screen_active_190(47) ||
+                         framepace_screen_active_190(44) || framepace_slate_tab_190() >= 0 ||
+                         framepace_screen_active_190(31) || framepace_screen_active_190(32) ||
+                         framepace_screen_active_190(33) || framepace_screen_active_190(34) ||
+                         framepace_screen_active_190(52) || framepace_screen_active_190(53) ||
+                         framepace_screen_active_190(55) || framepace_screen_active_190(56) ||
+                         framepace_screen_active_190(57) || framepace_screen_active_190(59) ||
+                         framepace_screen_active_190(60) || framepace_screen_active_190(61) ||
+                         framepace_screen_active_190(62) || framepace_screen_active_190(63);
+        if (!real_menu) return false;
+    }
+    return true;
+}
+
+// In-engine cutscene / event where Link lacks free control (not interactive Talk dialogue).
+// Uses BOTW v1.9.0 UIMgr (+0x64c30 bit 11 = 0xe89aa0()), Demo/Cutscene UI screens (69/75/86/89),
+// and EventMgr active event (framepace_in_event()) gated against active Talk boxes.
+bool widescreen_in_cutscene(void) {
+    extern bool framepace_paused(void), framepace_on_title(void), framepace_in_event(void);
+    if (g_game_version < 182 || framepace_paused() || framepace_on_title() || widescreen_is_title_active())
+        return false;
+    bool talk_ui = widescreen_talk();
+    if (g_game_version >= 190) {
+        extern bool framepace_screen_active_190(int sid);
+        if (framepace_screen_active_190(69) ||  // FadeDemo_00
+            framepace_screen_active_190(75) ||  // DemoMessage (cutscene subtitles)
+            framepace_screen_active_190(86) ||  // Skip_00
+            framepace_screen_active_190(89))    // DemoStart_00
+            return true;
+        if (framepace_screen_active_190(17) || framepace_screen_active_190(74) ||
+            framepace_screen_active_190(76) || framepace_screen_active_190(3) ||
+            widescreen_is_closable_menu_active())
+            talk_ui = true;
+        if (GUEST_LO) {
+            uint64_t uimgr_p = (uint64_t)(0x7001e328d8ull - 0x7000000000ull + GUEST_LO);
+            if (uimgr_p + 8 < GUEST_HI) {
+                uint64_t uimgr = *(const uint64_t *)(uintptr_t)uimgr_p;
+                if (uimgr >= GUEST_LO && !(uimgr & 7) && uimgr + 0x64c40 < GUEST_HI) {
+                    uint64_t uflags = *(const uint64_t *)(uintptr_t)(uimgr + 0x64c30);
+                    if ((uflags & 0x800ull) != 0 && !talk_ui) return true;
+                }
+            }
+        }
+    }
+    return framepace_in_event() && !talk_ui;
+}
+
+bool widescreen_cropped(void);
+bool widescreen_center_map(void);
+
+void widescreen_ui_scale(float disp_w, float disp_h, float *kx, float *ky) {
+    float k0 = (disp_w > 0 && disp_h > 0) ? fminf(disp_w / 1280.0f, disp_h / 720.0f) : 1.0f;
+    if (k0 < 0.001f) k0 = 1.0f;
+    if (widescreen_is_map_active() && !widescreen_center_map() && widescreen_allowed() && disp_w > 0 && disp_h > 0) {
+        float g = (disp_w / disp_h) / (16.0f / 9.0f);
+        if (g < 0.999f) {
+            // Tall cover-fill (4:3, 7:5): matches exec.c tall-map-pane (H/720 on both axes)
+            *kx = *ky = disp_h / 720.0f;
+            return;
+        } else if (g > 1.001f) {
+            // Ultrawide map (20:9, 21:9): matches exec.c wide-map (X across W, Y = H/720)
+            *kx = disp_w / 1280.0f;
+            *ky = disp_h / 720.0f;
+            return;
+        }
+    }
+    *kx = *ky = k0;
+}
+
+void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh) {
+    float bx = 0.0f, by = 0.0f, bw = disp_w, bh = disp_h;
+    float target_ar = widescreen_target_aspect();
+    if (target_ar > 0.1f) {
+        widescreen_fit_box(disp_w, disp_h, target_ar, &bx, &by, &bw, &bh);
+    }
+    float g = (bw > 0 && bh > 0) ? (bw / bh) / (16.0f / 9.0f) : 1.0f;
+    bool tall_full = widescreen_ui_centred() && widescreen_factor() < 0.999f && !widescreen_cropped();
+    if (g < 0.999f && !tall_full) {
+        *rw = bw;
+        *rh = bw * (9.0f / 16.0f);
+        *rx = bx;
+        *ry = by + (bh - *rh) * 0.5f;
+    } else if (g > 1.001f && (!widescreen_ui_centred() || widescreen_cropped())) {
+        *rh = bh;
+        *rw = bh * (16.0f / 9.0f);
+        *rx = bx + (bw - *rw) * 0.5f;
+        *ry = by;
+    } else {
+        *rx = bx; *ry = by; *rw = bw; *rh = bh;
+    }
 }
 
 // "Center world map at 16:9" on a wide screen (g > 1): the map isn't stretched across the screen, the present crops the
@@ -599,26 +923,371 @@ static void log_map_inputs(float wide, bool cropped) {
 
 bool widescreen_cropped(void) {
     extern uint64_t renderer_present_count(void);
+    extern volatile int g_movie_playing;
     if (!widescreen_allowed()) return false;
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return true;
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
-    bool r = scope || framepace_on_title() || (widescreen_center_map() && widescreen_map_open(wide));
+    bool r = (scope && (wide > 1.001f || ENV("LARECOMP_FORCE_SCOPE_BARS"))) ||
+             (framepace_on_title() && wide > 1.001f) ||
+             (widescreen_center_map() && widescreen_map_open(wide));
     log_map_inputs(wide, r);
     return r;
 }
 
 void widescreen_present_crop(uint64_t frame, double shape, float crop[4], double *vx, double *vy, double *vw, double *vh) {
     (void)frame;
+    extern bool framepace_is_movie_state(void);
     crop[0] = crop[1] = 0, crop[2] = crop[3] = 1;
     if (!isfinite(shape) || (shape >= 0.999 && shape <= 1.001) || !widescreen_cropped()) return;
+    bool is_movie = framepace_is_movie_state();
     if (shape > 1.001) {
-        crop[2] = (float)(1.0 / shape), crop[0] = (1.0f - crop[2]) * 0.5f;
+        if (!is_movie) { crop[2] = (float)(1.0 / shape); crop[0] = (1.0f - crop[2]) * 0.5f; }
         double w = *vw / shape;
         *vx += (*vw - w) * 0.5, *vw = w;
     } else if (shape >= 9.0 / 16.0 && shape < 0.999) {
-        crop[3] = (float)shape, crop[1] = (1.0f - crop[3]) * 0.5f;
+        if (!is_movie) { crop[3] = (float)shape; crop[1] = (1.0f - crop[3]) * 0.5f; }
         double h = *vh * shape;
         *vy += (*vh - h) * 0.5, *vh = h;
     }
+}
+
+
+// ---- Direct-Touch live UI pane collector & Hub tab tracker (direct_touch.h)
+#include "ui/direct_touch.h"
+
+static DirectUiBox g_dt_buf[2][DIRECT_UI_MAX_BOXES];
+static int g_dt_cnt[2];
+static _Atomic int g_dt_read_idx;
+static uint64_t g_dt_write_frame;
+static _Atomic int g_dt_menu_group = 0;  // 0=none, 1=Plus(+), 2=Minus(-)
+static _Atomic uint64_t g_dt_menu_group_frame = 0;
+static _Atomic int g_dt_pause_tab = -1;  // 0=Adventure Log, 1=Inventory, 2=System
+static _Atomic uint64_t g_dt_pause_tab_frame = 0;
+static _Atomic int g_dt_slate_tab = -1;  // 0=Runes, 1=Map, 2=Compendium, 3=Album
+static _Atomic uint64_t g_dt_slate_tab_frame = 0;
+
+void direct_touch_record_pane(float x0, float y0, float x1, float y1,
+                              float w, float h, uint64_t fs_hash, uint8_t kind) {
+    extern uint64_t renderer_present_count(void);
+    uint64_t pf = renderer_present_count();
+    int ridx = atomic_load_explicit(&g_dt_read_idx, memory_order_relaxed);
+    int widx = ridx ^ 1;
+    if (pf != g_dt_write_frame) {
+        atomic_store_explicit(&g_dt_read_idx, widx, memory_order_release);
+        ridx = widx;
+        widx = ridx ^ 1;
+        g_dt_cnt[widx] = 0;
+        g_dt_write_frame = pf;
+    }
+    int n = g_dt_cnt[widx];
+    if (n >= DIRECT_UI_MAX_BOXES) return;
+    for (int i = 0; i < n; i++) {
+        DirectUiBox *b = &g_dt_buf[widx][i];
+        if (b->kind == kind && fabsf((b->x0 + b->x1) - (x0 + x1)) < 16.0f &&
+            fabsf((b->y0 + b->y1) - (y0 + y1)) < 16.0f) {
+            return;
+        }
+    }
+    g_dt_buf[widx][n] = (DirectUiBox){x0, y0, x1, y1, w, h, fs_hash, kind};
+    g_dt_cnt[widx] = n + 1;
+}
+
+int direct_touch_snapshot(DirectUiBox *out, int max_n) {
+    int ridx = atomic_load_explicit(&g_dt_read_idx, memory_order_acquire);
+    int n = g_dt_cnt[ridx];
+    if (n < 0) n = 0;
+    if (n > DIRECT_UI_MAX_BOXES) n = DIRECT_UI_MAX_BOXES;
+    if (n > max_n) n = max_n;
+    for (int i = 0; i < n; i++) out[i] = g_dt_buf[ridx][i];
+    return n;
+}
+
+void direct_touch_set_menu_group(int grp) {
+    extern uint64_t renderer_present_count(void);
+    if (grp >= 0 && grp <= 2) {
+        atomic_store_explicit(&g_dt_menu_group, grp, memory_order_release);
+        atomic_store_explicit(&g_dt_menu_group_frame, renderer_present_count(), memory_order_release);
+    }
+}
+int direct_touch_get_menu_group(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    if (!framepace_paused()) return 0;
+    uint64_t mf = atomic_load_explicit(&g_dt_menu_group_frame, memory_order_acquire);
+    if (!frame_recent(renderer_present_count(), mf, 4)) return 0;
+    return atomic_load_explicit(&g_dt_menu_group, memory_order_acquire);
+}
+void direct_touch_set_pause_tab(int tab) {
+    extern uint64_t renderer_present_count(void);
+    if (tab >= 0 && tab <= 2) {
+        atomic_store_explicit(&g_dt_pause_tab, tab, memory_order_release);
+        atomic_store_explicit(&g_dt_pause_tab_frame, renderer_present_count(), memory_order_release);
+    }
+}
+int direct_touch_get_pause_tab(void) {
+    extern uint64_t renderer_present_count(void);
+    uint64_t f = atomic_load_explicit(&g_dt_pause_tab_frame, memory_order_acquire);
+    if (!frame_recent(renderer_present_count(), f, 4)) return -1;
+    return atomic_load_explicit(&g_dt_pause_tab, memory_order_acquire);
+}
+void direct_touch_set_slate_tab(int tab) {
+    extern uint64_t renderer_present_count(void);
+    if (tab >= 0 && tab <= 3) {
+        atomic_store_explicit(&g_dt_slate_tab, tab, memory_order_release);
+        atomic_store_explicit(&g_dt_slate_tab_frame, renderer_present_count(), memory_order_release);
+    }
+}
+int direct_touch_get_slate_tab(void) {
+    extern uint64_t renderer_present_count(void);
+    uint64_t f = atomic_load_explicit(&g_dt_slate_tab_frame, memory_order_acquire);
+    if (!frame_recent(renderer_present_count(), f, 4)) return -1;
+    return atomic_load_explicit(&g_dt_slate_tab, memory_order_acquire);
+}
+
+
+// ---- 1-Tap [CAP] Frame Draw (idle/safe)
+void dt_cap_request(void) {}
+bool dt_cap_active(void) { return false; }
+void dt_cap_record_draw(const char *tag, int pass_w, int pass_h, uint64_t fs_hash,
+                        int flags, float g_val, const float *f, const float *m, const float *fc) {
+    (void)tag; (void)pass_w; (void)pass_h; (void)fs_hash; (void)flags; (void)g_val; (void)f; (void)m; (void)fc;
+}
+void dt_cap_poll(void) {}
+bool dt_cap_toast(char *buf, int buflen) { (void)buf; (void)buflen; return false; }
+
+
+// ---- Native eui::HitMgr::calcHit Direct-Touch Bridge (frame-latched, aspect-ratio independent)
+static pthread_mutex_t g_eui_mu = PTHREAD_MUTEX_INITIALIZER;
+static float g_eui_ux = 0.0f, g_eui_uy = 0.0f;
+static bool g_eui_hold_live = false;
+static bool g_eui_trig_pend = false;
+static bool g_eui_rel_pend = false;
+static uint64_t g_eui_frame_id = 0;
+static float g_eui_f_ux = 0.0f, g_eui_f_uy = 0.0f;
+static int g_eui_f_hold = 0, g_eui_f_trig = 0, g_eui_f_rel = 0;
+
+void dt_native_eui_input(float ux, float uy, bool down, bool move, bool up) {
+    (void)move;
+    pthread_mutex_lock(&g_eui_mu);
+    g_eui_ux = ux;
+    g_eui_uy = uy;
+    if (down) {
+        extern void dt_native_set_down_hit(bool hit);
+        dt_native_set_down_hit(false);
+        g_eui_hold_live = true;
+        g_eui_trig_pend = true;
+        g_eui_rel_pend = false;
+    } else if (up) {
+        g_eui_hold_live = false;
+        g_eui_rel_pend = true;
+    }
+    pthread_mutex_unlock(&g_eui_mu);
+}
+
+void dt_native_eui_cancel(void) {
+    pthread_mutex_lock(&g_eui_mu);
+    g_eui_hold_live = false;
+    g_eui_trig_pend = false;
+    g_eui_rel_pend = false;
+    g_eui_ux = -9999.0f;
+    g_eui_uy = -9999.0f;
+    pthread_mutex_unlock(&g_eui_mu);
+}
+
+bool dt_native_eui_poll(float *ux, float *uy, int *hold, int *trig, int *rel) {
+    extern uint64_t renderer_present_count(void);
+    uint64_t pf = renderer_present_count() + 1;
+    pthread_mutex_lock(&g_eui_mu);
+    if (pf != g_eui_frame_id) {
+        g_eui_frame_id = pf;
+        g_eui_f_ux = g_eui_ux;
+        g_eui_f_uy = g_eui_uy;
+        if (g_eui_trig_pend) {
+            // Fast tap (<33ms): guarantee Trigger+Hold on frame N, Release on frame N+1
+            g_eui_f_trig = 1;
+            g_eui_f_hold = 1;
+            g_eui_f_rel = 0;
+            g_eui_trig_pend = false;
+        } else if (g_eui_rel_pend) {
+            g_eui_f_trig = 0;
+            g_eui_f_hold = 0;
+            g_eui_f_rel = 1;
+            g_eui_rel_pend = false;
+        } else {
+            g_eui_f_trig = 0;
+            g_eui_f_hold = g_eui_hold_live ? 1 : 0;
+            g_eui_f_rel = 0;
+        }
+    }
+    bool active = (g_eui_f_hold || g_eui_f_trig || g_eui_f_rel);
+    *ux = g_eui_f_ux; *uy = g_eui_f_uy;
+    *hold = g_eui_f_hold; *trig = g_eui_f_trig; *rel = g_eui_f_rel;
+    pthread_mutex_unlock(&g_eui_mu);
+    return active;
+}
+
+
+// ---- Native Hub tab jump, Options < / > step, and last-hit feedback bridge
+static _Atomic int g_nat_slate_target = -1;
+static _Atomic int g_nat_opt_step = 0;
+static _Atomic uint64_t g_nat_last_hit_ms = 0;
+
+void dt_native_set_slate_target(int tab) {
+    atomic_store_explicit(&g_nat_slate_target, tab, memory_order_release);
+}
+int dt_native_take_slate_target(void) {
+    return atomic_exchange_explicit(&g_nat_slate_target, -1, memory_order_acq_rel);
+}
+static _Atomic uint64_t g_nat_opt_step_at = 0;
+void dt_native_queue_opt_step(int dir) {
+    extern uint64_t SDL_GetTicks(void);
+    atomic_store_explicit(&g_nat_opt_step_at, SDL_GetTicks() + 60ull, memory_order_release);
+    atomic_store_explicit(&g_nat_opt_step, dir, memory_order_release);
+}
+int dt_native_take_opt_step(void) {
+    extern uint64_t SDL_GetTicks(void);
+    extern bool framepace_screen_active_190(int sid);
+    int v = atomic_load_explicit(&g_nat_opt_step, memory_order_acquire);
+    if (!v) return 0;
+    uint64_t due = atomic_load_explicit(&g_nat_opt_step_at, memory_order_acquire);
+    if (SDL_GetTicks() < due) return 0;
+    v = atomic_exchange_explicit(&g_nat_opt_step, 0, memory_order_acq_rel);
+    if (framepace_screen_active_190(53) || framepace_screen_active_190(57)) return 0;
+    return v;
+}
+void dt_native_note_eui_hit(uint64_t ms) {
+    atomic_store_explicit(&g_nat_last_hit_ms, ms, memory_order_release);
+}
+uint64_t dt_native_last_eui_hit_ms(void) {
+    return atomic_load_explicit(&g_nat_last_hit_ms, memory_order_acquire);
+}
+
+
+// ---- Native PauseMenu tab jump, live Pause/Category RAM state, Modal EUI (Talk/Shop/GameOver), and 360 Link Yaw
+static _Atomic int g_nat_pause_target = -1;     // engine id: 0=Inventory, 1=Log, 2=System
+static _Atomic int g_nat_pause_vis_tab = -1;    // visual order: 0=Log, 1=Inventory, 2=System
+static _Atomic int g_nat_inv_cat = -1;          // PauseMenu_00 + 0x3a10 (0..6)
+static _Atomic int g_nat_inv_page = -1;         // PauseMenu_00 + 0x365c (page index)
+static _Atomic bool g_nat_down_hit = false;
+static _Atomic uint64_t g_nat_modal_frame = 0;
+static _Atomic uint32_t g_nat_modal_sid = 0;
+static pthread_mutex_t g_link_rot_mu = PTHREAD_MUTEX_INITIALIZER;
+static float g_link_rot_deg = 0.0f;
+static bool g_link_rot_active = false;
+
+void dt_native_set_pause_target(int eng_tab) {
+    atomic_store_explicit(&g_nat_pause_target, eng_tab, memory_order_release);
+}
+int dt_native_take_pause_target(void) {
+    return atomic_exchange_explicit(&g_nat_pause_target, -1, memory_order_acq_rel);
+}
+void dt_native_set_pause_live(int vis_tab, int inv_cat, int inv_page) {
+    atomic_store_explicit(&g_nat_pause_vis_tab, vis_tab, memory_order_release);
+    if (inv_cat >= 0 && inv_cat <= 6) atomic_store_explicit(&g_nat_inv_cat, inv_cat, memory_order_release);
+    if (inv_page >= 0 && inv_page < 64) atomic_store_explicit(&g_nat_inv_page, inv_page, memory_order_release);
+}
+int dt_native_get_pause_tab(void) {
+    return atomic_load_explicit(&g_nat_pause_vis_tab, memory_order_acquire);
+}
+int dt_native_get_inv_cat(void) {
+    return atomic_load_explicit(&g_nat_inv_cat, memory_order_acquire);
+}
+int dt_native_get_inv_page(void) {
+    return atomic_load_explicit(&g_nat_inv_page, memory_order_acquire);
+}
+static _Atomic int g_nat_log_tab = -1;
+void dt_native_set_log_tab(int tab) { atomic_store_explicit(&g_nat_log_tab, tab, memory_order_release); }
+int dt_native_get_log_tab(void) { return atomic_load_explicit(&g_nat_log_tab, memory_order_acquire); }
+static _Atomic int g_nat_comp_cat = -1;
+void dt_native_set_comp_cat(int cat) { atomic_store_explicit(&g_nat_comp_cat, cat, memory_order_release); }
+int dt_native_get_comp_cat(void) { return atomic_load_explicit(&g_nat_comp_cat, memory_order_acquire); }
+static _Atomic int g_nat_comp_tgt = -1;
+void dt_native_set_comp_target(int cat) { atomic_store_explicit(&g_nat_comp_tgt, cat, memory_order_release); }
+int dt_native_take_comp_target(void) { return atomic_exchange_explicit(&g_nat_comp_tgt, -1, memory_order_acq_rel); }
+void dt_native_set_down_hit(bool hit) {
+    atomic_store_explicit(&g_nat_down_hit, hit, memory_order_release);
+}
+bool dt_native_had_down_hit(void) {
+    return atomic_load_explicit(&g_nat_down_hit, memory_order_acquire);
+}
+void dt_native_mark_modal_eui(uint64_t frame, uint32_t sid) {
+    atomic_store_explicit(&g_nat_modal_sid, sid, memory_order_release);
+    atomic_store_explicit(&g_nat_modal_frame, frame, memory_order_release);
+}
+bool widescreen_is_modal_eui_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void);
+    if (g_game_version < 190 || framepace_paused() || widescreen_is_title_active() || widescreen_is_map_active())
+        return false;
+    uint64_t mf = atomic_load_explicit(&g_nat_modal_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count() + 1, mf, 4);
+}
+uint32_t widescreen_modal_eui_sid(void) {
+    return atomic_load_explicit(&g_nat_modal_sid, memory_order_acquire);
+}
+static _Atomic uint64_t g_nat_closable_frame;
+static _Atomic uint32_t g_nat_closable_sid;
+void dt_native_mark_closable_menu(uint64_t frame, uint32_t sid) {
+    atomic_store_explicit(&g_nat_closable_sid, sid, memory_order_release);
+    atomic_store_explicit(&g_nat_closable_frame, frame, memory_order_release);
+}
+bool widescreen_is_closable_menu_active(void) {
+    extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void), framepace_screen_active_190(int sid);
+    if (g_game_version < 190 || framepace_paused() || widescreen_is_title_active() ||
+        widescreen_is_map_active() || widescreen_is_scope_active() || widescreen_is_loading_tip_active())
+        return false;
+    if (framepace_screen_active_190(69) || framepace_screen_active_190(75) ||
+        framepace_screen_active_190(86) || framepace_screen_active_190(89))
+        return false;
+    uint64_t cf = atomic_load_explicit(&g_nat_closable_frame, memory_order_acquire);
+    return frame_recent(renderer_present_count() + 1, cf, 4);
+}
+void dt_native_add_link_rot(float ddeg) {
+    pthread_mutex_lock(&g_link_rot_mu);
+    g_link_rot_deg += ddeg;
+    while (g_link_rot_deg > 360.0f) g_link_rot_deg -= 360.0f;
+    while (g_link_rot_deg < -360.0f) g_link_rot_deg += 360.0f;
+    g_link_rot_active = true;
+    pthread_mutex_unlock(&g_link_rot_mu);
+}
+bool dt_native_get_link_rot(float *out_deg) {
+    pthread_mutex_lock(&g_link_rot_mu);
+    bool a = g_link_rot_active;
+    *out_deg = g_link_rot_deg;
+    pthread_mutex_unlock(&g_link_rot_mu);
+    return a;
+}
+void dt_native_reset_link_rot(void) {
+    pthread_mutex_lock(&g_link_rot_mu);
+    g_link_rot_deg = 0.0f;
+    g_link_rot_active = false;
+    pthread_mutex_unlock(&g_link_rot_mu);
+}
+
+
+// ---- Floating CAP screen-capture trigger & toast bridge
+static _Atomic bool g_scr_cap_req = false;
+static pthread_mutex_t g_scr_cap_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_scr_cap_msg[64] = "";
+static uint64_t g_scr_cap_until = 0;
+
+void dt_screen_cap_request(void) { atomic_store_explicit(&g_scr_cap_req, true, memory_order_release); }
+bool dt_screen_cap_take(void) { return atomic_exchange_explicit(&g_scr_cap_req, false, memory_order_acq_rel); }
+void dt_screen_cap_set_toast(const char *msg) {
+    extern uint64_t SDL_GetTicks(void);
+    pthread_mutex_lock(&g_scr_cap_mu);
+    snprintf(g_scr_cap_msg, sizeof g_scr_cap_msg, "%s", msg ? msg : "CAPTURED");
+    g_scr_cap_until = SDL_GetTicks() + 2600;
+    pthread_mutex_unlock(&g_scr_cap_mu);
+}
+bool dt_screen_cap_toast(char *out, size_t n) {
+    extern uint64_t SDL_GetTicks(void);
+    pthread_mutex_lock(&g_scr_cap_mu);
+    bool active = g_scr_cap_msg[0] && SDL_GetTicks() < g_scr_cap_until;
+    if (active) snprintf(out, n, "%s", g_scr_cap_msg);
+    pthread_mutex_unlock(&g_scr_cap_mu);
+    return active;
 }
