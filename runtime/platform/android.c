@@ -43,8 +43,10 @@ uint64_t g_guest_lo;  // the window's start (rt.h GUEST_LO), set by plat_reserve
 // the setting is read, or a later switch on) wait in a buffer, so the file starts with the driver's and the GPU's lines.
 static pthread_mutex_t g_logf_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_logf;
+static FILE *g_hotfix_logf;
 static bool g_logf_in_folder;               // g_logf is in the picked folder (else the data root)
-static bool g_folder_started, g_root_started;  // this run's file was made there (a later switch on appends)
+static bool g_folder_started, g_root_started, g_hotfix_started;  // this run's file was made there (a later switch on appends)
+static uint64_t g_hotfix_last_flush_ns;
 static char g_early[64 << 10];
 static size_t g_early_n;
 
@@ -60,7 +62,19 @@ static void log_file_line(const char *line) {
     if (g_logf) {
         fprintf(g_logf, "%s%s\n", stamp, line);
         fflush(g_logf);
-    } else if (!g_folder_started && !g_root_started && g_early_n + (size_t)sn + ln + 1 <= sizeof g_early) {
+    }
+    if (g_hotfix_logf) {
+        struct timespec mts;
+        clock_gettime(CLOCK_MONOTONIC, &mts);
+        uint64_t now_ns = (uint64_t)mts.tv_sec * 1000000000ull + (uint64_t)mts.tv_nsec;
+        bool urgent = !strncmp(line, "FATAL:", 6) || strstr(line, "*** SIG") != NULL;
+        fprintf(g_hotfix_logf, "%s%s\n", stamp, line);
+        if (urgent || now_ns - g_hotfix_last_flush_ns >= 500000000ull) {
+            fflush(g_hotfix_logf);
+            g_hotfix_last_flush_ns = now_ns;
+        }
+    }
+    if (!g_folder_started && !g_root_started && g_early_n + (size_t)sn + ln + 1 <= sizeof g_early) {
         memcpy(g_early + g_early_n, stamp, (size_t)sn);
         memcpy(g_early + g_early_n + sn, line, ln);
         g_early_n += (size_t)sn + ln;
@@ -167,6 +181,24 @@ static void log_file_begin(FILE *f, const char *root_file) {
         fwrite(g_early, 1, g_early_n, f);
     }
     fflush(f);
+}
+
+static void open_hotfix_mirror_locked(void) {
+    if (g_hotfix_logf) return;
+    const char *hub = getenv("LARECOMP_HOTFIX_DIR");
+    if (!hub || !*hub) hub = "/storage/emulated/0/Download/BOTWRecompHotfix";
+    char logs_dir[1100], dst_cur[1100], dst_prev[1100];
+    snprintf(logs_dir, sizeof logs_dir, "%s/logs", hub);
+    if (access(logs_dir, W_OK) != 0) return;
+    snprintf(dst_cur, sizeof dst_cur, "%s/botwrecomp-log.txt", logs_dir);
+    snprintf(dst_prev, sizeof dst_prev, "%s/botwrecomp-log-previous.txt", logs_dir);
+    if (!g_hotfix_started) rename(dst_cur, dst_prev);
+    g_hotfix_logf = fopen(dst_cur, g_hotfix_started ? "a" : "w");
+    if (g_hotfix_logf && !g_hotfix_started && g_early_n > 0) {
+        fwrite(g_early, 1, g_early_n, g_hotfix_logf);
+        fflush(g_hotfix_logf);
+    }
+    g_hotfix_started |= (g_hotfix_logf != NULL);
 }
 
 void android_log_file(bool on) {
@@ -565,7 +597,45 @@ void plat_thread_realtime(uint64_t period_ns) {
 }
 
 // ---- process
-void plat_init(void) { log_to_logcat(); }
+static void android_mark_hotfix_boot_ok(void) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    if (!c) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, act);
+        return;
+    }
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "markHotfixBootOk", "()V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+void plat_init(void) {
+    log_to_logcat();
+    android_mark_hotfix_boot_ok();
+    extern int SDL_main(int argc, char *argv[]);
+    Dl_info dl_info;
+    memset(&dl_info, 0, sizeof dl_info);
+    const char *so_path = (dladdr((void *)&SDL_main, &dl_info) && dl_info.dli_fname) ? dl_info.dli_fname : "(unknown)";
+    LOG("[hotfix] SDL_main running from: %s\n", so_path);
+    setenv("LARECOMP_HOTFIX_SO_PATH", so_path, 1);
+    bool running_hotfix = strstr(so_path, "/files/hotfix/libmain.so") != NULL;
+    setenv("LARECOMP_HOTFIX_VERIFIED", running_hotfix ? "1" : "0", 1);
+    if (!running_hotfix) {
+        const char *java_badge = getenv("LARECOMP_HOTFIX_BADGE");
+        if (java_badge && strncmp(java_badge, "[HOTFIX", 7) == 0) {
+            setenv("LARECOMP_HOTFIX_BADGE", "[BUNDLED (hotfix bypassed)]", 1);
+            setenv("LARECOMP_HOTFIX_STATUS", "Bypassed: SDL_main loaded from APK instead of hotfix", 1);
+        }
+    }
+    pthread_mutex_lock(&g_logf_lock);
+    open_hotfix_mirror_locked();
+    pthread_mutex_unlock(&g_logf_lock);
+}
 
 // "The executable": a file in the folder the app copies its shipped resources to (internal storage, files/res: the
 // Baloo font, the icon, ...), so runtime/paths.c finds them next to it as on the desktop. Native libraries stay in
