@@ -46,6 +46,43 @@ bool custom_hud_draw_scope_button(ImDrawList *dl, float cx, float cy, float r, i
 void custom_hud_joystick_rest(float w, float h, float *cx, float *cy, float *r);
 void custom_hud_draw_scope_joystick(ImDrawList *dl, ImVec2 display, bool stick_on, float scx, float scy, float skx, float sky, float vis_op);
 
+// Shared Sheikah Cyan Glass Design System & Responsive Aspect Math (GTA Header)
+enum UiAspectBreakpoint {
+    UI_BP_TALL = 0,       // ar < 1.60 (4:3, 7:5, 3:2)
+    UI_BP_WIDE = 1,       // 1.60 <= ar < 1.95 (16:10, 16:9)
+    UI_BP_ULTRAWIDE = 2,  // ar >= 1.95 (19.5:9, 20:9, 21:9)
+};
+
+struct UiResponsiveBasis {
+    float disp_w;
+    float disp_h;
+    float vp_x;
+    float vp_y;
+    float vp_w;
+    float vp_h;
+    float ar;
+    float ui_s;
+    float fit_s;
+    float margin_x;
+    float margin_y;
+    float header_h;
+    float work_x0;
+    float work_y0;
+    float work_x1;
+    float work_y1;
+    float min_hit;
+    int breakpoint;
+};
+
+void ui_compute_responsive_basis(float disp_w, float disp_h, UiResponsiveBasis *out);
+void custom_hud_draw_radial_bloom(ImDrawList *dl, float cx, float cy, float rx, float ry,
+                                  ImU32 inner_col, ImU32 mid_col, ImU32 outer_col);
+void custom_hud_draw_sheikah_emblem(ImDrawList *dl, float cx, float cy, float r, float alpha);
+void custom_hud_draw_tapered_glow_bar(ImDrawList *dl, float x0, float x1, float y,
+                                      float thickness, ImU32 core_col, ImU32 glow_col);
+void custom_hud_draw_tab_underline_and_upglow(ImDrawList *dl, float cx, float half_w, float uy,
+                                              float thickness, float glow_h, float alpha = 1.0f);
+
 // Custom Action Layout Editor & persistence (custom_hud_layout.ini)
 bool custom_hud_layout_is_default(void);
 void custom_hud_layout_reset(void);
@@ -60,6 +97,8 @@ extern "C" {
 bool custom_hud_rune_fan_open(void);
 // One-shot request consumed on main game thread in native.c to pull equipped Bow into Link's hand cleanly.
 bool custom_hud_take_bow_equip_req(void);
+// Active header height as fraction of active viewport height.
+float custom_hud_get_header_frac(void);
 #ifdef __cplusplus
 }
 #endif

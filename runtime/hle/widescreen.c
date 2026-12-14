@@ -1375,6 +1375,9 @@ static _Atomic uint64_t g_nat_last_hit_ms = 0;
 void dt_native_set_slate_target(int tab) {
     atomic_store_explicit(&g_nat_slate_target, tab, memory_order_release);
 }
+int dt_native_peek_slate_target(void) {
+    return atomic_load_explicit(&g_nat_slate_target, memory_order_acquire);
+}
 int dt_native_take_slate_target(void) {
     return atomic_exchange_explicit(&g_nat_slate_target, -1, memory_order_acq_rel);
 }
@@ -1417,6 +1420,9 @@ static bool g_link_rot_active = false;
 
 void dt_native_set_pause_target(int eng_tab) {
     atomic_store_explicit(&g_nat_pause_target, eng_tab, memory_order_release);
+}
+int dt_native_peek_pause_target(void) {
+    return atomic_load_explicit(&g_nat_pause_target, memory_order_acquire);
 }
 int dt_native_take_pause_target(void) {
     return atomic_exchange_explicit(&g_nat_pause_target, -1, memory_order_acq_rel);

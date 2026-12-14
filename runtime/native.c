@@ -780,6 +780,8 @@ static void eui_hide_fullscreen_bg_walk(uint32_t sid, uint64_t pane, uint64_t ro
 static uint64_t g_rguide_logged_scrs[8];
 static int g_rguide_logged_n = 0;
 
+static bool native_on_runes_or_compendium_190(void);
+
 static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t root, int depth, int *visited,
                                         bool do_log, bool map_open, int pause_tab,
                                         bool in_sensor, bool in_scanline, int *sensor_state) {
@@ -904,7 +906,8 @@ static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t ro
             *(float *)(uintptr_t)(pane + 0x54) = (g < 0.999f) ? fmaxf(960.0f, 720.0f / g + 240.0f) : 960.0f;
         }
         if ((sid == 4 && (!strcmp(pnm, "W_Shadow_00") || !strcmp(pnm, "N_Scissor_00"))) ||
-            (sid == 44 && (!strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05")))) {
+            (sid == 44 && !native_on_runes_or_compendium_190() &&
+             (!strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05")))) {
             extern float widescreen_factor(void);
             float g = widescreen_factor();
             if (!isfinite(g) || g < 0.55f) g = 0.55f;
@@ -1532,12 +1535,174 @@ static void eui_sync_rune_shortcut_hide(void) {
     pthread_mutex_unlock(&g_sc_mtx);
 }
 
+typedef struct { uint64_t pane; uint8_t fl, al, ga; } Blur3bBak;
+static Blur3bBak g_blur3b_bak[1024];
+static int       g_blur3b_bak_n = 0;
+static uint64_t  g_sid30_root_cache = 0;
+
+static bool native_on_runes_or_compendium_190(void) {
+    extern bool framepace_paused(void), framepace_screen_active_190(int), framepace_screen_visible_190(int);
+    extern bool widescreen_is_title_active(void);
+    extern int framepace_slate_tab_190(void);
+    extern int dt_native_peek_slate_target(void), dt_native_peek_pause_target(void);
+    if (!framepace_paused() || widescreen_is_title_active() || framepace_screen_active_190(4)) return false;
+    if (framepace_screen_visible_190(42) || framepace_screen_visible_190(34) || framepace_screen_visible_190(32)) return false;
+    int stgt = dt_native_peek_slate_target();
+    int ptgt = dt_native_peek_pause_target();
+    if (framepace_screen_visible_190(46) && stgt < 0) return false;
+    if (ptgt >= 0 && stgt < 0) return false;
+    if (stgt == 0 || stgt == 3) return true;
+    if (stgt >= 0) return false;
+    int st = framepace_slate_tab_190();
+    return framepace_screen_visible_190(31) || framepace_screen_visible_190(33) || st == 0 || st == 3;
+}
+
+static void blur3b_backup_once(uint64_t pane, uint8_t fl, uint8_t al, uint8_t ga) {
+    for (int i = 0; i < g_blur3b_bak_n; i++) {
+        if (g_blur3b_bak[i].pane == pane) return;
+    }
+    if (g_blur3b_bak_n < (int)(sizeof(g_blur3b_bak) / sizeof(g_blur3b_bak[0]))) {
+        g_blur3b_bak[g_blur3b_bak_n++] = (Blur3bBak){pane, fl, al, ga};
+    }
+}
+
+static void blur3b_restore_all(void) {
+    for (int i = 0; i < g_blur3b_bak_n; i++) {
+        uint64_t p = g_blur3b_bak[i].pane;
+        if (p >= GUEST_LO && p + 0x60 < GUEST_HI) {
+            *(uint8_t *)(uintptr_t)(p + 0x58) =
+                (*(const uint8_t *)(uintptr_t)(p + 0x58) & (uint8_t)~1u) | (g_blur3b_bak[i].fl & 1u);
+            *(uint8_t *)(uintptr_t)(p + 0x59) = g_blur3b_bak[i].al;
+            *(uint8_t *)(uintptr_t)(p + 0x5a) = g_blur3b_bak[i].ga;
+        }
+    }
+    g_blur3b_bak_n = 0;
+}
+
+static bool blur3b_is_bg_or_border_name(uint32_t sid, const char *pnm) {
+    if (!strcmp(pnm, "W_Shadow_00") || !strcmp(pnm, "N_Bg_00") ||
+        !strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05") ||
+        !strcmp(pnm, "Pa_ScanningLine_00") || !strcmp(pnm, "P_ScanningLine_00") ||
+        !strncmp(pnm, "P_Wall", 6) || !strncmp(pnm, "P_Moya", 6) ||
+        !strcmp(pnm, "T_DecoU_00") || !strcmp(pnm, "T_DecoD_00"))
+        return true;
+    if (sid == 30 && !strcmp(pnm, "N_InOut_00")) return true;
+    return false;
+}
+
+static void sid30_force_hide_walk(uint64_t pane, uint64_t root, int depth) {
+    if (depth > 8 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
+    if (pane != root) {
+        char pnm[32];
+        eui_find_pane_name(pane, pnm);
+        if (blur3b_is_bg_or_border_name(30, pnm)) {
+            *(uint8_t *)(uintptr_t)(pane + 0x58) &= (uint8_t)~1u;
+            *(uint8_t *)(uintptr_t)(pane + 0x59) = 0;
+            *(uint8_t *)(uintptr_t)(pane + 0x5a) = 0;
+            return;
+        }
+    }
+    uint64_t sent = pane + 0x20;
+    uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
+    for (int i = 0; i < 64 && link && link != sent; i++) {
+        if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
+        sid30_force_hide_walk(link - 0x08, root, depth + 1);
+        link = *(const uint64_t *)(uintptr_t)(link + 0x08);
+    }
+}
+
+static void blur3b_apply_sid29_walk(uint64_t pane, uint64_t root, int depth) {
+    if (depth > 8 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
+    if (pane != root) {
+        char pnm[32];
+        eui_find_pane_name(pane, pnm);
+        uint8_t *fl = (uint8_t *)(uintptr_t)(pane + 0x58);
+        uint8_t *al = (uint8_t *)(uintptr_t)(pane + 0x59);
+        uint8_t *ga = (uint8_t *)(uintptr_t)(pane + 0x5a);
+        if (!strcmp(pnm, "W_BlackBG_00") || !strcmp(pnm, "W_Line_00") || !strcmp(pnm, "W_Line_02")) {
+            blur3b_backup_once(pane, *fl, *al, *ga);
+            *fl &= (uint8_t)~1u;
+            *al = 0;
+            *ga = 0;
+            return;
+        }
+        if (!strcmp(pnm, "N_Capture_00") || !strcmp(pnm, "N_InCap_00") || !strcmp(pnm, "P_Capture_00")) {
+            blur3b_backup_once(pane, *fl, *al, *ga);
+            *fl |= 1u;
+            *al = 255;
+            *ga = 255;
+        }
+    }
+    uint64_t sent = pane + 0x20;
+    uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
+    for (int i = 0; i < 64 && link && link != sent; i++) {
+        if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
+        blur3b_apply_sid29_walk(link - 0x08, root, depth + 1);
+        link = *(const uint64_t *)(uintptr_t)(link + 0x08);
+    }
+}
+
+static void blur3b_hide_slate_bg_borders_walk(uint32_t sid, uint64_t pane, uint64_t root, int depth) {
+    if (depth > 8 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
+    if (pane == root) {
+        if (sid == 30) g_sid30_root_cache = root;
+    } else {
+        char pnm[32];
+        eui_find_pane_name(pane, pnm);
+        if (blur3b_is_bg_or_border_name(sid, pnm)) {
+            uint8_t *fl = (uint8_t *)(uintptr_t)(pane + 0x58);
+            uint8_t *al = (uint8_t *)(uintptr_t)(pane + 0x59);
+            uint8_t *ga = (uint8_t *)(uintptr_t)(pane + 0x5a);
+            blur3b_backup_once(pane, *fl, *al, *ga);
+            *fl &= (uint8_t)~1u;
+            *al = 0;
+            *ga = 0;
+            return;
+        }
+    }
+    uint64_t sent = pane + 0x20;
+    uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
+    for (int i = 0; i < 64 && link && link != sent; i++) {
+        if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
+        blur3b_hide_slate_bg_borders_walk(sid, link - 0x08, root, depth + 1);
+        link = *(const uint64_t *)(uintptr_t)(link + 0x08);
+    }
+}
+
 static int fix_sc_draw_190(Cpu *c) {
     // Hooked at 0x70013ed3ac (eui::Screen::draw entry) AFTER calc()/.bflan animations
     extern bool custom_hud_rune_fan_open(void);
+    extern bool framepace_paused(void);
     if (g_game_version != 190 || !MAIN_BASE) return 0;
     uint64_t scr = c->x[0];
-    if (scr < GUEST_LO || scr + 0x3740 >= GUEST_HI) return 0;
+    if (scr < GUEST_LO || scr + 0x100 >= GUEST_HI) return 0;
+    uint32_t sid = *(const uint32_t *)(uintptr_t)(scr + 0xc0);
+    bool want3b = native_on_runes_or_compendium_190();
+    if (want3b && (sid == 29 || sid == 30 || sid == 31 || sid == 33 || sid == 44)) {
+        uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
+        if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
+            uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
+            if (root >= GUEST_LO && root + 0x98 < GUEST_HI) {
+                if (sid == 29) blur3b_apply_sid29_walk(root, root, 0);
+                else blur3b_hide_slate_bg_borders_walk(sid, root, root, 0);
+            }
+        }
+    } else if (!want3b) {
+        if (g_blur3b_bak_n > 0) blur3b_restore_all();
+        if (!framepace_paused() && sid == 30) {
+            uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
+            if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
+                uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
+                if (root >= GUEST_LO && root + 0x98 < GUEST_HI) {
+                    sid30_force_hide_walk(root, root, 0);
+                }
+            }
+        } else if (!framepace_paused() && g_sid30_root_cache >= GUEST_LO && g_sid30_root_cache + 0x98 < GUEST_HI) {
+            sid30_force_hide_walk(g_sid30_root_cache, g_sid30_root_cache, 0);
+            g_sid30_root_cache = 0;
+        }
+    }
+    if (scr + 0x3740 >= GUEST_HI) return 0;
     if (*(const uint64_t *)(uintptr_t)scr != MAIN_BASE + 0x1cf51d8ull) return 0;
 
     int32_t mode = *(const int32_t *)(uintptr_t)(scr + 0x3738);

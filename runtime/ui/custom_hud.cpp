@@ -20,6 +20,7 @@ extern uint64_t g_guest_lo;
 extern int g_game_version;
 
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
+uint64_t vk_imgui_texture_rgba_crisp(const void *rgba, int w, int h);
 int nfp_reader_state(void);
 int gdt_rune(uint32_t *owned);
 bool gdt_set_rune(int rune);
@@ -797,8 +798,8 @@ static void load_atlases_once(void) {
     }
 
     if (loaded_cnt > 0) {
-        g_atlas_sprite = (ImTextureID)vk_imgui_texture_rgba(sprite_buf.data(), atlas_w, atlas_h);
-        g_atlas_glow = (ImTextureID)vk_imgui_texture_rgba(glow_buf.data(), atlas_w, atlas_h);
+        g_atlas_sprite = (ImTextureID)vk_imgui_texture_rgba_crisp(sprite_buf.data(), atlas_w, atlas_h);
+        g_atlas_glow = (ImTextureID)vk_imgui_texture_rgba_crisp(glow_buf.data(), atlas_w, atlas_h);
         if (cut_cnt > 0) g_atlas_cutout = (ImTextureID)vk_imgui_texture_rgba(cutout_buf.data(), atlas_w, atlas_h);
         if (hi_cnt > 0) g_atlas_hires = (ImTextureID)vk_imgui_texture_rgba(hires_buf.data(), hires_w, hires_h);
         fprintf(stderr, "[custom_hud] Loaded %d/%d sprites, %d/%d cutouts, %d/%d hires (4 atlases) from %s\n",
@@ -1944,7 +1945,7 @@ static void load_colored_rune_atlas_once(void) {
         void *buf = malloc(nb);
         if (buf) {
             if (fread(buf, 1, nb, fp) == nb) {
-                g_atlas_rune_color = (ImTextureID)vk_imgui_texture_rgba(buf, (int)wh[0], (int)wh[1]);
+                g_atlas_rune_color = (ImTextureID)vk_imgui_texture_rgba_crisp(buf, (int)wh[0], (int)wh[1]);
             }
             free(buf);
         }
@@ -5003,4 +5004,182 @@ extern "C" int custom_hud_wheel_want_rune(void) {
 }
 extern "C" void custom_hud_wheel_mark_synced(int rune) {
     __atomic_store_n(&g_wheel_synced_rune, rune, __ATOMIC_RELEASE);
+}
+
+// ---------------- Shared Sheikah Cyan Glass Design System & Responsive Aspect Math ----------------
+extern "C" void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh);
+static volatile uint32_t g_hub_hdr_frac_bits = 0x3debae14u;  // 0.115f IEEE-754
+
+extern "C" float custom_hud_get_header_frac(void) {
+    uint32_t u = __atomic_load_n(&g_hub_hdr_frac_bits, __ATOMIC_RELAXED);
+    float f = 0.115f;
+    memcpy(&f, &u, sizeof f);
+    return (isfinite(f) && f > 0.04f && f < 0.25f) ? f : 0.115f;
+}
+
+void ui_compute_responsive_basis(float disp_w, float disp_h, UiResponsiveBasis *out) {
+    if (!out) return;
+    float dw = disp_w > 1.0f ? disp_w : 1280.0f;
+    float dh = disp_h > 1.0f ? disp_h : 720.0f;
+    float vx = 0.0f, vy = 0.0f, vw = dw, vh = dh;
+    widescreen_ui_rect(dw, dh, &vx, &vy, &vw, &vh);
+    if (!isfinite(vx) || !isfinite(vy) || !isfinite(vw) || !isfinite(vh) || vw < 16.0f || vh < 16.0f) {
+        vx = 0.0f; vy = 0.0f; vw = dw; vh = dh;
+    }
+    float ar = vw / vh;
+    float ui_s = vh / 720.0f;
+    float fit_s = fminf(ui_s, vw / 1080.0f);
+    float margin_x = clampf(vw * 0.032f, 18.0f * fit_s, 64.0f * ui_s);
+    float margin_y = clampf(vh * 0.028f, 14.0f * fit_s, 32.0f * ui_s);
+    float header_h = clampf(vh * 0.115f, 64.0f * fit_s, 96.0f * ui_s);
+    float pad = 8.0f * fit_s;
+    out->disp_w = dw;
+    out->disp_h = dh;
+    out->vp_x = vx;
+    out->vp_y = vy;
+    out->vp_w = vw;
+    out->vp_h = vh;
+    out->ar = ar;
+    out->ui_s = ui_s;
+    out->fit_s = fit_s;
+    out->margin_x = margin_x;
+    out->margin_y = margin_y;
+    out->header_h = header_h;
+    out->work_x0 = vx + margin_x;
+    out->work_y0 = vy + header_h + pad;
+    out->work_x1 = vx + vw - margin_x;
+    out->work_y1 = vy + vh - margin_y;
+    out->min_hit = fmaxf(44.0f, 44.0f * fit_s);
+    out->breakpoint = (ar >= 1.95f) ? UI_BP_ULTRAWIDE : (ar >= 1.60f) ? UI_BP_WIDE : UI_BP_TALL;
+    float hfrac = clampf(header_h / vh, 0.06f, 0.22f);
+    uint32_t hbits = 0;
+    memcpy(&hbits, &hfrac, sizeof hbits);
+    __atomic_store_n(&g_hub_hdr_frac_bits, hbits, __ATOMIC_RELAXED);
+}
+
+void custom_hud_draw_radial_bloom(ImDrawList *dl, float cx, float cy, float rx, float ry,
+                                  ImU32 inner_col, ImU32 mid_col, ImU32 outer_col) {
+    if (!dl || rx <= 1.0f || ry <= 1.0f) return;
+    constexpr int SEG = 36;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    dl->PrimReserve(SEG * 9, 1 + 2 * SEG);
+    const ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
+
+    dl->_VtxWritePtr[0].pos = ImVec2(cx, cy);
+    dl->_VtxWritePtr[0].uv = uv;
+    dl->_VtxWritePtr[0].col = inner_col;
+    dl->_VtxWritePtr++;
+
+    for (int i = 0; i < SEG; i++) {
+        float a = (2.0f * PI_F * (float)i) / (float)SEG;
+        float cs = cosf(a), sn = sinf(a);
+        dl->_VtxWritePtr[0].pos = ImVec2(cx + cs * rx * 0.45f, cy + sn * ry * 0.45f);
+        dl->_VtxWritePtr[0].uv = uv;
+        dl->_VtxWritePtr[0].col = mid_col;
+        dl->_VtxWritePtr++;
+    }
+    for (int i = 0; i < SEG; i++) {
+        float a = (2.0f * PI_F * (float)i) / (float)SEG;
+        float cs = cosf(a), sn = sinf(a);
+        dl->_VtxWritePtr[0].pos = ImVec2(cx + cs * rx, cy + sn * ry);
+        dl->_VtxWritePtr[0].uv = uv;
+        dl->_VtxWritePtr[0].col = outer_col;
+        dl->_VtxWritePtr++;
+    }
+    for (int i = 0; i < SEG; i++) {
+        int j = (i + 1) % SEG;
+        ImDrawIdx m0 = (ImDrawIdx)(base + 1 + i);
+        ImDrawIdx m1 = (ImDrawIdx)(base + 1 + j);
+        ImDrawIdx o0 = (ImDrawIdx)(base + 1 + SEG + i);
+        ImDrawIdx o1 = (ImDrawIdx)(base + 1 + SEG + j);
+        dl->_IdxWritePtr[0] = base; dl->_IdxWritePtr[1] = m0; dl->_IdxWritePtr[2] = m1;
+        dl->_IdxWritePtr[3] = m0;   dl->_IdxWritePtr[4] = o0; dl->_IdxWritePtr[5] = o1;
+        dl->_IdxWritePtr[6] = m0;   dl->_IdxWritePtr[7] = o1; dl->_IdxWritePtr[8] = m1;
+        dl->_IdxWritePtr += 9;
+    }
+    dl->_VtxCurrentIdx += (ImDrawIdx)(1 + 2 * SEG);
+}
+
+void custom_hud_draw_sheikah_emblem(ImDrawList *dl, float cx, float cy, float r, float alpha) {
+    if (!dl || r <= 2.0f || alpha <= 0.01f) return;
+    int a_halo = (int)clampf(41.0f * alpha, 0.0f, 255.0f);  // <= 0.16 * 255
+    int a_mid  = (int)clampf(22.0f * alpha, 0.0f, 255.0f);
+    int a_core = (int)clampf(245.0f * alpha, 0.0f, 255.0f);
+    int a_cyan = (int)clampf(228.0f * alpha, 0.0f, 255.0f);
+    float halo_r = r * 1.25f;
+    custom_hud_draw_radial_bloom(dl, cx, cy, halo_r, halo_r,
+                                 IM_COL32(76, 228, 255, a_halo),
+                                 IM_COL32(36, 205, 255, a_mid),
+                                 IM_COL32(28, 195, 255, 0));
+
+    float lw = fmaxf(1.4f, r * 0.10f);
+    ImU32 col_rim = IM_COL32(76, 228, 255, a_cyan);
+    ImU32 col_hi  = IM_COL32(184, 246, 255, a_core);
+    dl->AddCircle(ImVec2(cx, cy), r * 0.88f, col_rim, 32, lw);
+    dl->AddQuad(ImVec2(cx, cy - r * 0.60f), ImVec2(cx + r * 0.68f, cy),
+                ImVec2(cx, cy + r * 0.60f), ImVec2(cx - r * 0.68f, cy), col_hi, lw * 0.95f);
+    dl->AddCircleFilled(ImVec2(cx, cy), fmaxf(2.0f, r * 0.21f), IM_COL32(255, 255, 255, a_core), 16);
+    for (int k = -1; k <= 1; k++) {
+        float ang = -PI_F * 0.5f + (float)k * 0.44f;
+        float x0 = cx + cosf(ang) * r * 0.88f, y0 = cy + sinf(ang) * r * 0.88f;
+        float x1 = cx + cosf(ang) * r * 1.18f, y1 = cy + sinf(ang) * r * 1.18f;
+        dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y1), col_hi, lw);
+    }
+    dl->AddTriangleFilled(ImVec2(cx, cy + r * 1.24f),
+                          ImVec2(cx - r * 0.12f, cy + r * 0.94f),
+                          ImVec2(cx + r * 0.12f, cy + r * 0.94f), col_rim);
+}
+
+void custom_hud_draw_tapered_glow_bar(ImDrawList *dl, float x0, float x1, float y,
+                                      float thickness, ImU32 core_col, ImU32 glow_col) {
+    if (!dl || x1 <= x0 + 2.0f) return;
+    float mid = 0.5f * (x0 + x1);
+    ImU32 g_edge = glow_col & 0x00FFFFFFu;
+    float gh = fmaxf(3.0f, thickness * 2.1f);
+    dl->AddRectFilledMultiColor(ImVec2(x0 - 8.0f, y - gh), ImVec2(mid, y + gh), g_edge, glow_col, glow_col, g_edge);
+    dl->AddRectFilledMultiColor(ImVec2(mid, y - gh), ImVec2(x1 + 8.0f, y + gh), glow_col, g_edge, g_edge, glow_col);
+    constexpr int STEPS = 12;
+    for (int i = 0; i < STEPS; i++) {
+        float t0 = (float)i / (float)STEPS;
+        float t1 = (float)(i + 1) / (float)STEPS;
+        float sx0 = x0 + (x1 - x0) * t0;
+        float sx1 = x0 + (x1 - x0) * t1;
+        float u0 = (t0 - 0.5f) * 2.0f;
+        float u1 = (t1 - 0.5f) * 2.0f;
+        float w0 = thickness * 0.5f * sqrtf(fmaxf(0.08f, 1.0f - u0 * u0 * 0.88f));
+        float w1 = thickness * 0.5f * sqrtf(fmaxf(0.08f, 1.0f - u1 * u1 * 0.88f));
+        dl->AddQuadFilled(ImVec2(sx0, y - w0), ImVec2(sx1, y - w1),
+                          ImVec2(sx1, y + w1), ImVec2(sx0, y + w0), core_col);
+    }
+}
+
+void custom_hud_draw_tab_underline_and_upglow(ImDrawList *dl, float cx, float half_w, float uy,
+                                              float thickness, float glow_h, float alpha) {
+    if (!dl || half_w <= 2.0f || alpha <= 0.01f) return;
+    float a = clampf(alpha, 0.0f, 1.0f);
+    float inner_w = half_w * 0.58f;
+    float outer_w = half_w * 1.04f;
+    float top_y = uy - fmaxf(4.0f, glow_h);
+    ImU32 top_zero  = IM_COL32(28, 198, 255, 0);
+    ImU32 bot_zero  = IM_COL32(56, 218, 255, 0);
+    ImU32 bot_peak  = IM_COL32(56, 218, 255, (int)(56.0f * a));
+    dl->AddRectFilledMultiColor(ImVec2(cx - outer_w, top_y), ImVec2(cx - inner_w, uy),
+                                top_zero, top_zero, bot_peak, bot_zero);
+    dl->AddRectFilledMultiColor(ImVec2(cx - inner_w, top_y), ImVec2(cx + inner_w, uy),
+                                top_zero, top_zero, bot_peak, bot_peak);
+    dl->AddRectFilledMultiColor(ImVec2(cx + inner_w, top_y), ImVec2(cx + outer_w, uy),
+                                top_zero, top_zero, bot_zero, bot_peak);
+
+    float half_t = fmaxf(0.75f, thickness * 0.5f);
+    float y0 = uy - half_t, y1 = uy + half_t;
+    ImU32 line_core = IM_COL32(108, 238, 255, (int)(255.0f * a));
+    ImU32 line_edge = IM_COL32(108, 238, 255, 0);
+    dl->AddRectFilledMultiColor(ImVec2(cx - outer_w, y0), ImVec2(cx - inner_w, y1),
+                                line_edge, line_core, line_core, line_edge);
+    dl->AddRectFilled(ImVec2(cx - inner_w, y0), ImVec2(cx + inner_w, y1), line_core);
+    dl->AddRectFilledMultiColor(ImVec2(cx + inner_w, y0), ImVec2(cx + outer_w, y1),
+                                line_core, line_edge, line_edge, line_core);
+    dl->AddRectFilled(ImVec2(cx - inner_w * 0.65f, uy - 0.5f),
+                      ImVec2(cx + inner_w * 0.65f, uy + 0.5f),
+                      IM_COL32(184, 246, 255, (int)(225.0f * a)));
 }

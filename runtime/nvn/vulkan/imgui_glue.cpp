@@ -83,3 +83,94 @@ extern "C" uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h) {
     if (vkCreateImageView(g_vk.dev, &vi, NULL, &view) != VK_SUCCESS) return 0;
     return (uint64_t)ImGui_ImplVulkan_AddTexture(vk_default_sampler(true), view, VK_IMAGE_LAYOUT_GENERAL);
 }
+
+static VkSampler vk_crisp_mip_sampler(void) {
+    static VkSampler s_crisp = VK_NULL_HANDLE;
+    if (!s_crisp) {
+        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = VK_FILTER_LINEAR;
+        si.minFilter = VK_FILTER_LINEAR;
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.mipLodBias = -0.5f;
+        si.minLod = 0.0f;
+        si.maxLod = 12.0f;
+        VK_CHECK(vkCreateSampler(g_vk.dev, &si, NULL, &s_crisp));
+    }
+    return s_crisp;
+}
+
+// Mipmapped crisp RGBA8 image for supersampled UI icons (avoids downscale shimmer while keeping negative-bias sharpness).
+extern "C" uint64_t vk_imgui_texture_rgba_crisp(const void *rgba, int w, int h) {
+    if (!ImGui::GetIO().BackendRendererUserData || w <= 0 || h <= 0) return 0;
+    uint32_t mips = 1;
+    int mw = w, mh = h;
+    while (mw > 1 || mh > 1) {
+        mw = mw > 1 ? mw >> 1 : 1;
+        mh = mh > 1 ? mh >> 1 : 1;
+        mips++;
+    }
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {(uint32_t)w, (uint32_t)h, 1};
+    ci.mipLevels = mips;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo ai = {};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VkImage img;
+    VmaAllocation mem;
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &img, &mem, NULL) != VK_SUCCESS) return 0;
+    VkCommandBuffer cb = vk_upload_cmd();
+    vk_image_init_layout(cb, img, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkSpan s = vk_transient_copy(rgba, (uint64_t)w * h * 4, 16);
+    VkBufferImageCopy rg = {};
+    rg.bufferOffset = s.off;
+    rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    rg.imageExtent = {(uint32_t)w, (uint32_t)h, 1};
+    vkCmdCopyBufferToImage(cb, s.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+
+    int32_t cur_w = w, cur_h = h;
+    for (uint32_t lvl = 1; lvl < mips; lvl++) {
+        VkImageMemoryBarrier2 bar = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        bar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        bar.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        bar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.image = img;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, lvl - 1, 1, 0, 1};
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &bar;
+        vkCmdPipelineBarrier2(cb, &di);
+
+        int32_t nxt_w = cur_w > 1 ? cur_w >> 1 : 1;
+        int32_t nxt_h = cur_h > 1 ? cur_h >> 1 : 1;
+        VkImageBlit bl = {};
+        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lvl - 1, 0, 1};
+        bl.srcOffsets[1] = {cur_w, cur_h, 1};
+        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lvl, 0, 1};
+        bl.dstOffsets[1] = {nxt_w, nxt_h, 1};
+        vkCmdBlitImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+        cur_w = nxt_w;
+        cur_h = nxt_h;
+    }
+
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
+    VkImageView view;
+    if (vkCreateImageView(g_vk.dev, &vi, NULL, &view) != VK_SUCCESS) return 0;
+    return (uint64_t)ImGui_ImplVulkan_AddTexture(vk_crisp_mip_sampler(), view, VK_IMAGE_LAYOUT_GENERAL);
+}

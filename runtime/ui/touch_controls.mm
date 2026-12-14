@@ -154,11 +154,14 @@ extern volatile int g_inject_plus;
 bool framepace_paused(void);
 bool framepace_is_movie_state(void);
 bool framepace_screen_active_190(int sid);
+bool framepace_screen_visible_190(int sid);
 int framepace_slate_tab_190(void);
 void dt_native_eui_input(float ux, float uy, bool down, bool move, bool up);
 void dt_native_eui_cancel(void);
 void dt_native_set_slate_target(int tab);
 void dt_native_set_pause_target(int eng_tab);
+int dt_native_peek_slate_target(void);
+int dt_native_peek_pause_target(void);
 int dt_native_get_pause_tab(void);
 int dt_native_get_inv_cat(void);
 int dt_native_get_inv_page(void);
@@ -416,6 +419,111 @@ static void ui_footer_metrics(float rx, float ry, float rw, float rh, float u,
     if (core_h_out) *core_h_out = core_h;
 }
 
+static const char *kHubLabels[HUB_TAB_COUNT] = {
+    "ADVENTURE LOG", "MAP", "ALBUM", "COMPENDIUM", "RUNES", "SYSTEM"
+};
+
+struct HubHeaderLayout {
+    UiResponsiveBasis basis;
+    float emblem_cx, emblem_cy, emblem_r;
+    float close_cx, close_cy, close_r;
+    float tab_x0[HUB_TAB_COUNT], tab_x1[HUB_TAB_COUNT];
+    float tab_y0, tab_y1;
+    float text_w[HUB_TAB_COUNT], text_h[HUB_TAB_COUNT];
+    float fs, trk;
+    bool use_botw;
+    ImFont *hf;
+};
+
+static HubHeaderLayout g_hub_hdr_cache = {};
+static bool g_hub_hdr_valid = false;
+
+static void hub_compute_header_layout(ImFont *font, HubHeaderLayout *out) {
+    UiResponsiveBasis b;
+    ui_compute_responsive_basis(disp_w, disp_h, &b);
+    out->basis = b;
+
+    out->emblem_r = fmaxf(14.0f * b.fit_s, fminf(b.header_h * 0.25f, 22.0f * b.ui_s));
+    out->emblem_cx = b.vp_x + b.margin_x + out->emblem_r + 6.0f * b.fit_s;
+    out->emblem_cy = b.vp_y + b.header_h * 0.50f;
+
+    const UiHudConfig *hc = config_ui_hud();
+    float rx, ry, rw, rh, u;
+    ui_vp_metrics(&rx, &ry, &rw, &rh, &u);
+    float cfg_r = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
+    out->close_r = fmaxf(24.0f * b.fit_s, cfg_r);
+    out->close_cx = b.vp_x + b.vp_w - b.margin_x - 24.0f * b.fit_s;
+    out->close_cy = b.vp_y + b.header_h * 0.50f;
+
+    if (!botw_font_ready()) botw_font_reload();
+    bool use_botw = botw_font_ready();
+    ImFont *hf = menu_hub_font() ? menu_hub_font() : font;
+    if (!hf && ImGui::GetCurrentContext()) hf = ImGui::GetFont();
+    out->use_botw = use_botw;
+    out->hf = hf;
+
+    float fs = fmaxf(16.0f * b.fit_s, fminf(b.header_h * (use_botw ? 0.34f : 0.28f), 26.0f * b.ui_s));
+    float trk = use_botw ? fmaxf(0.5f, 0.7f * b.fit_s) : 0.0f;
+
+    float band_l = out->emblem_cx + out->emblem_r + 20.0f * b.fit_s;
+    float band_r = out->close_cx - out->close_r - 18.0f * b.fit_s;
+    float band_w = band_r - band_l;
+    float min_pad_total = HUB_TAB_COUNT * 14.0f * b.fit_s;
+    float max_band = 1080.0f * b.ui_s;
+    if (band_w > max_band) {
+        float mid = 0.5f * (band_l + band_r);
+        band_l = mid - max_band * 0.5f;
+        band_r = mid + max_band * 0.5f;
+        band_w = max_band;
+    }
+    if (band_w < 240.0f) {
+        band_l = b.vp_x + b.margin_x + 44.0f;
+        band_r = b.vp_x + b.vp_w - b.margin_x - 44.0f;
+        band_w = fmaxf(120.0f, band_r - band_l);
+    }
+
+    auto measure_all = [&](float cur_fs, float cur_trk, float *sum_w_out) {
+        float s = 0.0f;
+        for (int i = 0; i < HUB_TAB_COUNT; i++) {
+            ImVec2 ts = use_botw ? botw_font_calc_size(cur_fs, kHubLabels[i], NULL, cur_trk)
+                                 : (hf ? hf->CalcTextSizeA(cur_fs, FLT_MAX, 0, kHubLabels[i])
+                                       : ImVec2((float)strlen(kHubLabels[i]) * cur_fs * 0.52f, cur_fs));
+            out->text_w[i] = ts.x;
+            out->text_h[i] = ts.y;
+            s += ts.x;
+        }
+        *sum_w_out = s;
+    };
+
+    float sum_w2 = 0.0f;
+    measure_all(fs, trk, &sum_w2);
+    if (sum_w2 + min_pad_total > band_w && sum_w2 > 1.0f) {
+        float ratio = fmaxf(0.62f, (band_w - min_pad_total) / sum_w2);
+        fs *= ratio;
+        trk *= ratio;
+        measure_all(fs, trk, &sum_w2);
+    }
+    out->fs = fs;
+    out->trk = trk;
+
+    float extra = fmaxf(0.0f, band_w - sum_w2) / (float)HUB_TAB_COUNT;
+    float cur_x = band_l;
+    for (int i = 0; i < HUB_TAB_COUNT; i++) {
+        float w = out->text_w[i] + extra;
+        out->tab_x0[i] = cur_x;
+        out->tab_x1[i] = cur_x + w;
+        cur_x += w;
+    }
+    out->tab_y0 = b.vp_y;
+    out->tab_y1 = b.vp_y + fmaxf(b.min_hit, b.header_h);
+
+    g_hub_hdr_cache = *out;
+    g_hub_hdr_valid = true;
+}
+
+static bool hub_is_modal_locked(void);
+static bool hub_header_visible(void);
+
 static int map_layout(Ctl *c) {
     const UiHudConfig *hc = config_ui_hud();
     float rx, ry, rw, rh, u;
@@ -424,9 +532,14 @@ static int map_layout(Ctl *c) {
     hub_bar_band(rx, rw, u, &bx, &bw);
     float f_core, f_mid, f_fade, f_cy, f_h;
     ui_footer_metrics(rx, ry, rw, rh, u, &f_core, &f_mid, &f_fade, &f_cy, &f_h);
-    float cr = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
+    UiResponsiveBasis basis;
+    ui_compute_responsive_basis(disp_w, disp_h, &basis);
+    float cr = fmaxf(24.0f * basis.fit_s, (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u);
+    float close_cx = basis.vp_x + basis.vp_w - basis.margin_x - 24.0f * basis.fit_s;
+    float close_cy = basis.vp_y + basis.header_h * 0.50f;
     int n = 0;
-    c[n++] = (Ctl){bx + bw - 5.2f * u, ry + 5.0f * u, cr, TB_B, map_popup_open ? "BACK" : "CLOSE", false, 0, 0, -1};
+    bool modal_now = hub_is_modal_locked();
+    c[n++] = (Ctl){close_cx, close_cy, cr, TB_B, (map_popup_open || modal_now) ? "BACK" : "CLOSE", false, 0, 0, -1};
     bool pop62 = framepace_screen_active_190(62);
     bool pop68 = framepace_screen_active_190(68);
     if (!map_popup_open && !pop62 && !pop68) {
@@ -512,8 +625,17 @@ static int ui_layout(Ctl *c) {
         }
         return 0;
     }
-    float close_x = (g_hub_mode == HUB_MODE_UNIFIED) ? (bx + bw - 5.2f * u) : (rx + rw - 5.5f * u);
-    c[n++] = (Ctl){close_x, ry + 5.0f * u, cr, TB_B, "CLOSE", false, 0, 0, -1};
+    UiResponsiveBasis basis;
+    ui_compute_responsive_basis(disp_w, disp_h, &basis);
+    float cr_close = (g_hub_mode == HUB_MODE_UNIFIED)
+                     ? fmaxf(24.0f * basis.fit_s, cr) : cr;
+    float close_x = (g_hub_mode == HUB_MODE_UNIFIED)
+                    ? (basis.vp_x + basis.vp_w - basis.margin_x - 24.0f * basis.fit_s)
+                    : (rx + rw - 5.5f * u);
+    float close_y = (g_hub_mode == HUB_MODE_UNIFIED)
+                    ? (basis.vp_y + basis.header_h * 0.50f)
+                    : (ry + 5.0f * u);
+    c[n++] = (Ctl){close_x, close_y, cr_close, TB_B, hub_is_modal_locked() ? "BACK" : "CLOSE", false, 0, 0, -1};
     if (hc->show_pause_pills && widescreen_is_inventory_tab() && hub_live_group_190() == 1 && hub_live_tab_190(1) == 1) {
         float f_cy, f_h;
         ui_footer_metrics(rx, ry, rw, rh, u, NULL, NULL, NULL, &f_cy, &f_h);
@@ -575,20 +697,57 @@ static void hub_btn_pos(float *cx, float *cy, float *cr) {
 }
 
 static void hub_tab_rect(int idx, float *x0, float *y0, float *x1, float *y1) {
-    float rx, ry, rw, rh, hu;
-    ui_vp_metrics(&rx, &ry, &rw, &rh, &hu);
-    float bx, bw;
-    hub_bar_band(rx, rw, hu, &bx, &bw);
-    float left = bx + bw * 0.085f, right = bx + bw * 0.885f;
-    float tw = (right - left) / (float)HUB_TAB_COUNT;
-    *x0 = left + tw * idx;
-    *x1 = *x0 + tw;
-    *y0 = ry + 0.6f * hu;
-    *y1 = ry + 9.4f * hu;
+    if (idx < 0 || idx >= HUB_TAB_COUNT) { *x0 = *y0 = *x1 = *y1 = 0.0f; return; }
+    float vx, vy, vw, vh;
+    widescreen_ui_rect(disp_w, disp_h, &vx, &vy, &vw, &vh);
+    if (!g_hub_hdr_valid || fabsf(g_hub_hdr_cache.basis.disp_w - disp_w) > 1.0f ||
+        fabsf(g_hub_hdr_cache.basis.disp_h - disp_h) > 1.0f ||
+        fabsf(g_hub_hdr_cache.basis.vp_x - vx) > 1.0f ||
+        fabsf(g_hub_hdr_cache.basis.vp_y - vy) > 1.0f ||
+        fabsf(g_hub_hdr_cache.basis.vp_w - vw) > 1.0f ||
+        fabsf(g_hub_hdr_cache.basis.vp_h - vh) > 1.0f) {
+        HubHeaderLayout tmp;
+        hub_compute_header_layout(NULL, &tmp);
+    }
+    *x0 = g_hub_hdr_cache.tab_x0[idx];
+    *x1 = g_hub_hdr_cache.tab_x1[idx];
+    *y0 = g_hub_hdr_cache.tab_y0;
+    *y1 = g_hub_hdr_cache.tab_y1;
+}
+
+static bool hub_is_modal_locked(void) {
+    // CRITICAL LOG FIX: sid=68 (BoxCursorTV) is ALWAYS active during free browsing on Log/System/Album/Compendium.
+    // Only treat sid=68 as modal when on Map (42 / 34).
+    bool on_map = framepace_screen_visible_190(42) || framepace_screen_visible_190(34);
+    if (on_map && framepace_screen_active_190(68)) return true;
+    return framepace_screen_active_190(62) || framepace_screen_active_190(63) ||
+           framepace_screen_active_190(48) || framepace_screen_active_190(49) ||
+           framepace_screen_active_190(20) ||
+           framepace_screen_active_190(52) || framepace_screen_active_190(53) ||
+           framepace_screen_active_190(55) || framepace_screen_active_190(56) ||
+           framepace_screen_active_190(57) || framepace_screen_active_190(23);
+}
+
+static bool hub_header_visible(void) {
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) != 0 || framepace_is_movie_state()) return false;
+    if (widescreen_in_cutscene() || widescreen_is_title_active()) return false;
+    if (framepace_screen_active_190(4) || framepace_screen_active_190(1)) return false;
+    if (framepace_screen_active_190(69) || framepace_screen_active_190(75) ||
+        framepace_screen_active_190(86) || framepace_screen_active_190(89)) return false;
+    if (framepace_screen_active_190(17) || framepace_screen_active_190(18) ||
+        framepace_screen_active_190(74) || framepace_screen_active_190(76) || widescreen_talk()) return false;
+    if (!framepace_paused() || (!map_touch_on && ui_touch_mode != 2) || scope_touch_on) return false;
+    if (custom_hud_picker_held()) return false;
+    if (g_hub_mode != HUB_MODE_UNIFIED && !map_touch_on) return false;
+    if (!map_touch_on && ui_touch_mode == 2 && hub_live_group_190() == 1 && hub_live_tab_190(1) == 1 &&
+        dt_native_peek_pause_target() != 0 && dt_native_peek_pause_target() != 2 &&
+        dt_native_peek_slate_target() < 0)
+        return false;
+    return true;
 }
 
 static int hub_hit_top_bar(float x, float y) {
-    if (g_hub_mode != HUB_MODE_UNIFIED || (ui_touch_mode != 2 && !map_touch_on)) return C_NONE;
+    if (!hub_header_visible() || hub_is_modal_locked()) return C_NONE;
     for (int i = 0; i < HUB_TAB_COUNT; i++) {
         float x0, y0, x1, y1;
         hub_tab_rect(i, &x0, &y0, &x1, &y1);
@@ -2336,9 +2495,12 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                     map_pinch_delta = 0;
                     g_touch_ry = 0;
                 } else if (fingers[f].sy < hy) {
-                    if (fabsf(dx) > 45.0f && fabsf(dx) > fabsf(dy) * 1.4f) {
+                    if (!hub_header_visible() || hub_is_modal_locked()) {
+                        // Do not pulse L/R on header strip when unified header is active or modal-locked
+                    }
+                    if (!hub_header_visible() && fabsf(dx) > 45.0f && fabsf(dx) > fabsf(dy) * 1.4f) {
                         pulse_until[dx > 0 ? TB_L : TB_R] = now + PULSE_MS;
-                    } else if (now - fingers[f].t0 < 450 && dx * dx + dy * dy < 15.0f * 15.0f &&
+                    } else if (!hub_header_visible() && now - fingers[f].t0 < 450 && dx * dx + dy * dy < 15.0f * 15.0f &&
                                x > disp_w * 0.16f && x < disp_w * 0.84f) {
                         pulse_until[x < disp_w * 0.5f ? TB_L : TB_R] = now + PULSE_MS;
                     }
@@ -2927,12 +3089,13 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         }
     }
     if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && (map_touch_on || ui_touch_mode == 2) &&
-        g_hub_mode == HUB_MODE_UNIFIED && !framepace_screen_active_190(57) && !framepace_screen_active_190(4)) {
+        g_hub_mode == HUB_MODE_UNIFIED && !framepace_screen_active_190(57) && !framepace_screen_active_190(4) &&
+        !framepace_screen_active_190(31) && !framepace_screen_active_190(33)) {
         float frx, fry, frw, frh, fu;
         ui_vp_metrics(&frx, &fry, &frw, &frh, &fu);
         float f_core, f_mid, f_fade;
         ui_footer_metrics(frx, fry, frw, frh, fu, &f_core, &f_mid, &f_fade, NULL, NULL);
-        // Smooth 3-stop upward fade matching the GTA-style top header (zero hard lines)
+        // Smooth 3-stop upward fade on Map & PauseMenu (never on Runes/Compendium over blur)
         dl->AddRectFilledMultiColor(ImVec2(frx, f_fade), ImVec2(frx + frw, f_mid),
                                     IM_COL32(0, 0, 0, 0),   IM_COL32(0, 0, 0, 0),
                                     IM_COL32(0, 0, 0, 105), IM_COL32(0, 0, 0, 105));
@@ -2943,60 +3106,55 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
                                     IM_COL32(0, 0, 0, 232), IM_COL32(0, 0, 0, 232),
                                     IM_COL32(0, 0, 0, 250), IM_COL32(0, 0, 0, 250));
     }
-    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && (map_touch_on || ui_touch_mode == 2) && g_hub_mode == HUB_MODE_UNIFIED && !framepace_screen_active_190(4)) {
-        static const char *kHubLabels[HUB_TAB_COUNT] = {
-            "ADVENTURE LOG", "MAP", "ALBUM", "COMPENDIUM", "RUNES", "SYSTEM"
-        };
-        float rx, ry, rw, rh, hu;
-        ui_vp_metrics(&rx, &ry, &rw, &rh, &hu);
-        float bx, bw;
-        hub_bar_band(rx, rw, hu, &bx, &bw);
-        // Pure-black backdrop over BOTW's native upper gray border with a smooth bottom fade into the map/menu
-        float bar_core = ry + 9.2f * hu;
-        float bar_mid  = ry + 11.8f * hu;
-        float bar_fade = ry + 14.6f * hu;
-        dl->AddRectFilledMultiColor(ImVec2(rx, ry), ImVec2(rx + rw, bar_core),
-                                    IM_COL32(0, 0, 0, 248), IM_COL32(0, 0, 0, 248),
-                                    IM_COL32(0, 0, 0, 232), IM_COL32(0, 0, 0, 232));
-        dl->AddRectFilledMultiColor(ImVec2(rx, bar_core), ImVec2(rx + rw, bar_mid),
-                                    IM_COL32(0, 0, 0, 232), IM_COL32(0, 0, 0, 232),
-                                    IM_COL32(0, 0, 0, 105), IM_COL32(0, 0, 0, 105));
-        dl->AddRectFilledMultiColor(ImVec2(rx, bar_mid), ImVec2(rx + rw, bar_fade),
-                                    IM_COL32(0, 0, 0, 105), IM_COL32(0, 0, 0, 105),
-                                    IM_COL32(0, 0, 0, 0),   IM_COL32(0, 0, 0, 0));
-        // Left Sheikah Hub crest emblem anchored inside active viewport band
-        float ex = bx + bw * 0.044f, ey = ry + 5.0f * hu, er = 2.25f * hu;
-        dl->AddCircle(ImVec2(ex, ey), er, IM_COL32(72, 235, 215, 200), 28, fmaxf(1.5f, 0.18f * hu));
-        dl->AddQuad(ImVec2(ex, ey - er * 0.65f), ImVec2(ex + er * 0.65f, ey),
-                    ImVec2(ex, ey + er * 0.65f), ImVec2(ex - er * 0.65f, ey), IM_COL32(72, 235, 215, 210), fmaxf(1.5f, 0.16f * hu));
-        dl->AddCircleFilled(ImVec2(ex, ey), er * 0.22f, IM_COL32(235, 255, 248, 230), 12);
-        static bool s_hub_font_reloaded = false;
-        if (!s_hub_font_reloaded && !botw_font_ready()) {
-            s_hub_font_reloaded = true;
-            botw_font_reload();
-        }
-        bool use_botw = botw_font_ready();
-        ImFont *hf = menu_hub_font() ? menu_hub_font() : font;
-        float fs = fmaxf(18.0f, (use_botw ? 3.45f : 2.75f) * hu);
-        float trk = use_botw ? fmaxf(0.5f, 0.06f * hu) : 0.0f;
-        constexpr float kHubShear = 0.19f;
+    if (hub_header_visible()) {
+        HubHeaderLayout hl;
+        hub_compute_header_layout(font, &hl);
+        const UiResponsiveBasis &b = hl.basis;
+        bool modal_locked = hub_is_modal_locked();
+        float tab_alpha = modal_locked ? 0.30f : 1.0f;
+
+        constexpr float kHubShear = 0.18f;
+        float sep_offset = fmaxf(5.0f, fminf(7.5f, 6.0f * b.fit_s));
+        float glow_cap_h = fminf(18.0f * b.fit_s, b.header_h * 0.34f);
+
+        // Unified subtle frosted top header across ALL 6 tabs (including Map)
+        float hdr_top = b.vp_y;
+        float hdr_solid_end = b.vp_y + b.header_h * 0.65f;
+        float hdr_bot = b.vp_y + b.header_h;
+        float vx0 = b.vp_x, vx1 = b.vp_x + b.vp_w;
+        int top_a = (int)((map_touch_on ? 156.0f : 72.0f) * (modal_locked ? 0.65f : 1.0f));
+        dl->AddRectFilled(ImVec2(vx0, hdr_top), ImVec2(vx1, hdr_solid_end), IM_COL32(6, 16, 24, top_a));
+        dl->AddRectFilledMultiColor(ImVec2(vx0, hdr_solid_end), ImVec2(vx1, hdr_bot),
+                                    IM_COL32(6, 16, 24, top_a), IM_COL32(6, 16, 24, top_a),
+                                    IM_COL32(6, 16, 24, 0),     IM_COL32(6, 16, 24, 0));
+        custom_hud_draw_sheikah_emblem(dl, hl.emblem_cx, hl.emblem_cy, hl.emblem_r, tab_alpha);
+
         for (int ti = 0; ti < HUB_TAB_COUNT; ti++) {
-            float x0, y0, x1, y1;
-            hub_tab_rect(ti, &x0, &y0, &x1, &y1);
+            float x0 = hl.tab_x0[ti], x1 = hl.tab_x1[ti];
+            float tcx = 0.5f * (x0 + x1);
+            float tcy = b.vp_y + b.header_h * 0.48f;
             bool act = (ti == g_hub_cur_tab);
-            ImU32 tcol = act ? IM_COL32(252, 252, 246, 255) : IM_COL32(204, 210, 206, 175);
-            ImVec2 ts = use_botw ? botw_font_calc_size(fs, kHubLabels[ti], NULL, trk)
-                                 : hf->CalcTextSizeA(fs, FLT_MAX, 0, kHubLabels[ti]);
-            float tx = 0.5f * (x0 + x1) - ts.x * 0.5f - (use_botw ? fs * kHubShear * 0.45f : 0.0f);
-            float ty = 0.5f * (y0 + y1) - ts.y * 0.5f;
-            if (use_botw) {
-                botw_font_draw_text(dl, ImVec2(tx, ty), fs, tcol, kHubLabels[ti], false, NULL, trk, kHubShear, true);
-            } else {
-                dl->AddText(hf, fs, ImVec2(tx, ty), tcol, kHubLabels[ti]);
-            }
+            float tw = hl.text_w[ti], th = hl.text_h[ti];
+            float tx = tcx - tw * 0.5f - (hl.use_botw ? hl.fs * kHubShear * 0.45f : 0.0f);
+            float ty = tcy - th * 0.5f;
+
             if (act) {
-                float ux0 = tx - 8.0f, ux1 = tx + ts.x + 8.0f, uy = y1 - 0.9f * hu;
-                dl->AddLine(ImVec2(ux0, uy), ImVec2(ux1, uy), IM_COL32(72, 235, 215, 235), fmaxf(2.5f, 0.28f * hu));
+                float u_hw = fmaxf(tw * 0.54f, 22.0f * b.fit_s);
+                float uy_local = fminf(b.vp_y + b.header_h - 3.0f, ty + th + sep_offset);
+                float gh = fminf(glow_cap_h, fmaxf(6.0f, uy_local - b.vp_y - 2.0f));
+                custom_hud_draw_tab_underline_and_upglow(dl, tcx, u_hw, uy_local,
+                                                         fmaxf(1.5f, fminf(2.5f, 2.0f * b.fit_s)), gh, tab_alpha);
+            }
+
+            ImU32 tcol = act ? IM_COL32(255, 255, 255, (int)(255.0f * tab_alpha))
+                             : IM_COL32(218, 236, 246, (int)(128.0f * tab_alpha));
+            if (hl.use_botw) {
+                botw_font_draw_text(dl, ImVec2(tx, ty), hl.fs, tcol, kHubLabels[ti], false, NULL, hl.trk, kHubShear, act && !modal_locked);
+            } else if (hl.hf) {
+                if (act) {
+                    dl->AddText(hl.hf, hl.fs, ImVec2(tx + 1.0f, ty + 1.5f), IM_COL32(0, 8, 16, (int)(175.0f * tab_alpha)), kHubLabels[ti]);
+                }
+                dl->AddText(hl.hf, hl.fs, ImVec2(tx, ty), tcol, kHubLabels[ti]);
             }
         }
     }
