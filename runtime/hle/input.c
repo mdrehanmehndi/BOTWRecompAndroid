@@ -791,6 +791,16 @@ static void fill_state(Cpu *c) {
     }
     bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
     uint64_t b = menu ? script_buttons : key_buttons | pad_buttons | TOUCH_BUTTONS | script_buttons;
+    {
+        extern bool framepace_screen_active_190(int);
+        static bool prev_a74 = false;
+        bool cur_a = (b & 1ull) != 0;
+        if (cur_a && !prev_a74 && framepace_screen_active_190(74)) {
+            LOG("[input-a74] BTN_A -> game! menu=%d touch=%#llx b=%#llx samp=%lld\n",
+                menu, (unsigned long long)TOUCH_BUTTONS, (unsigned long long)b, (long long)sampling);
+        }
+        prev_a74 = cur_a;
+    }
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
         extern uint64_t renderer_present_count(void);
         static uint64_t until;

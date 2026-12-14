@@ -75,6 +75,12 @@ enum AssetId {
     AST_ACTION_PULL,
     AST_ACTION_PIN,
     AST_ACTION_CAPTURE,
+    AST_HORSE_DASH,
+    AST_BIKE_GAS,
+    AST_MAP_BTN,
+    AST_BIKE_BRAKE,
+    AST_BIKE_BTN,
+    AST_ACTION_SELFIE,
     AST_COUNT
 };
 
@@ -113,6 +119,12 @@ static const char *const kAssetStem[AST_COUNT] = {
     "action_pull",
     "action_pin",
     "action_capture",
+    "horse_dash",
+    "bike_gas",
+    "map_btn",
+    "bike_brake",
+    "bike_btn",
+    "action_selfie",
 };
 
 // Atlas 3 (1024x1024): 18 pre-masked 160x160 enso cutout rings (rows 0..2, 6x3),
@@ -148,6 +160,12 @@ enum CutoutId {
     CUT_FAN_ARCH,
     CUT_PIN,
     CUT_CAPTURE,
+    CUT_HORSE_DASH,
+    CUT_BIKE_GAS,
+    CUT_MAP_BTN,
+    CUT_BIKE_BRAKE,
+    CUT_SELFIE,
+    CUT_WHEEL_SWIRL,
     CUT_COUNT
 };
 
@@ -182,6 +200,12 @@ static const char *const kCutoutStem[CUT_COUNT] = {
     "rune_fan_arch",
     "ring_cut_pin",
     "ring_cut_capture",
+    "ring_cut_horse_dash",
+    "ring_cut_bike_gas",
+    "ring_cut_map_btn",
+    "ring_cut_bike_brake",
+    "ring_cut_selfie",
+    "wheel_swirl_tex",
 };
 
 // Atlas 4 (1024x1024, 2x2 512x512 quadrants): High-res Japanese sumi-e large borders & glows
@@ -221,6 +245,9 @@ enum HudSlot {
     SLOT_DROP,          // Contextual Drop (action_pull.png): Glide / Climb / Carry / Bomb ONLY
     SLOT_CYCLE,         // Borderless Master Cycle Zero floating left of Horse (GDT bit 6 only)
     SLOT_THROW,         // Contextual Melee Weapon / Boomerang / Master Sword Beam Throw (TB_R)
+    SLOT_SHIELD_LOCK,   // Permanent Shield / Target Lock toggle (TB_ZL) beside Shield
+    SLOT_BIKE_BRAKE,    // Master Cycle Zero Brake / Reverse / Drift (TB_B) right thumb near Gas
+    SLOT_DYNAMIC_MAP,   // Dynamic Map button (TB_MINUS) shown when minimap disappears (Castles/Beasts/Dungeons)
     SLOT_COUNT
 };
 static constexpr int EDIT_JOYSTICK = SLOT_COUNT;
@@ -249,6 +276,7 @@ struct FingerState {
     bool is_bomb_detonate;
     bool is_rune_cast_main;
     bool is_crouch_drop;
+    bool is_ride_gas;
     bool is_stance_swap;
     bool is_ability;
     bool is_melee_picker;
@@ -360,6 +388,7 @@ static bool hud_icontains(const char *hay, const char *needle) {
 extern "C" const char *fs_aoc_image(void);
 extern "C" bool native_is_riding_motorcycle(void);
 extern "C" bool native_minimap_visible(void);
+extern "C" bool native_is_scope_active(void);
 extern "C" bool widescreen_in_cutscene(void);
 extern "C" bool widescreen_is_scope_active(void);
 extern "C" bool widescreen_talk(void);
@@ -443,6 +472,8 @@ static uint64_t g_hud_now_ms = 0;
 extern "C" bool framepace_screen_active_190(int sid);
 extern "C" bool framepace_paused(void);
 static int g_rune_goal = -1;
+static volatile bool g_wheel_commit_hide_atomic = false;
+static uint64_t g_cycle_cast_ready_at = 0;
 static int g_goal_steps = 0;
 static uint64_t g_goal_start = 0, g_goal_done = 0;
 static float g_wheel_base = 0;
@@ -500,6 +531,8 @@ static uint64_t g_wheel_commit_synced_at = 0;
 static bool g_cycle_cast_after_sync = false;
 static bool g_cycle_cast_wait_unpause = false;
 static uint64_t g_cycle_cast_t0 = 0;
+static int g_cycle_cast_target = -1;
+static int g_last_combat_rune = -1;
 static int g_wheel_flash_wedge = -1;
 static uint64_t g_wheel_flash_t0 = 0;
 static uint64_t g_wheel_flash_until = 0;
@@ -619,14 +652,14 @@ static void theme_reload_if_needed(uint64_t now_ms) {
     fclose(f);
 }
 
-// ---------------- 3x 1280x1280 (6x6 up to 192px) + 1x 1024x1024 Hires (2x2 512px) Atlas Loader ----------------
+// ---------------- 3x 1536x1536 (7x7 up to 192px) + 1x 1024x1024 Hires (2x2 512px) Atlas Loader ----------------
 static void load_atlases_once(void) {
     if (g_atlas_attempted) return;
     g_atlas_attempted = true;
 
-    const int atlas_w = 1280, atlas_h = 1280;
+    const int atlas_w = 1536, atlas_h = 1536;
     const int hires_w = 1024, hires_h = 1024;
-    const int grid_cols = 6, tile_stride = 200, max_tile = 192;
+    const int grid_cols = 7, tile_stride = 200, max_tile = 192;
     std::vector<uint8_t> sprite_buf((size_t)atlas_w * atlas_h * 4, 0);
     std::vector<uint8_t> glow_buf((size_t)atlas_w * atlas_h * 4, 0);
     std::vector<uint8_t> cutout_buf((size_t)atlas_w * atlas_h * 4, 0);
@@ -719,6 +752,11 @@ static void load_atlases_once(void) {
             dx = 16; dy = 896;    // 160x160 sumi-e Scope Pin enso cutout (x=16..176, y=896..1056)
         } else if (i == CUT_CAPTURE) {
             dx = 216; dy = 896;   // 160x160 sumi-e Camera Capture enso cutout (x=216..376, y=896..1056)
+        } else if (i == CUT_WHEEL_SWIRL) {
+            dx = 1100; dy = 632;  // 320x320 Sheikah topographic swirl tile for 7-fin wheel (x=1100..1420, y=632..952)
+        } else if (i >= CUT_HORSE_DASH) {
+            dx = 16 + (i - CUT_HORSE_DASH) * tile_stride;
+            dy = 1280;            // 4x 160x160 Ride / Bike / Map cutout rings (y=1280..1440)
         } else {
             dx = 16 + (i - CUT_THROW) * tile_stride;
             dy = 1080;            // 5x 160x160 contextual enso cutout rings cleanly below fan arch
@@ -1143,7 +1181,8 @@ static void inspect_fast_combat_state(uint64_t now_ms) {
     {
         static uint64_t s_mm_gone_since = 0;
         bool live_play = !framepace_paused() && !widescreen_in_cutscene() &&
-                         !widescreen_is_scope_active() && !widescreen_talk() && !g_slock_talk_mode;
+                         !widescreen_is_scope_active() && !native_is_scope_active() &&
+                         !framepace_screen_active_190(4) && !widescreen_talk() && !g_slock_talk_mode;
         if (live_play && !native_minimap_visible()) {
             if (s_mm_gone_since == 0) s_mm_gone_since = now_ms;
             gs.minimap_gone = (now_ms - s_mm_gone_since >= 150);
@@ -1526,7 +1565,8 @@ static void layout_load_once(void) {
     int lay_ver = 1;
     char line[256];
     while (fgets(line, sizeof line, f)) {
-        if (strstr(line, "version=3")) lay_ver = 3;
+        if (strstr(line, "version=4")) lay_ver = 4;
+        else if (strstr(line, "version=3")) lay_ver = 3;
         else if (strstr(line, "version=2")) lay_ver = 2;
         int idx = -1;
         float x = -1.0f, y = -1.0f, s = 1.0f;
@@ -1538,17 +1578,16 @@ static void layout_load_once(void) {
         }
     }
     fclose(f);
-    // Migrate legacy v1 (joystick=17) or v2 (joystick=18) -> v3 (SLOT_THROW=18, EDIT_JOYSTICK=19)
-    if (lay_ver == 1 && !has[EDIT_JOYSTICK] && has[SLOT_CYCLE]) {
-        tx[EDIT_JOYSTICK] = tx[SLOT_CYCLE];
-        ty[EDIT_JOYSTICK] = ty[SLOT_CYCLE];
-        ts[EDIT_JOYSTICK] = ts[SLOT_CYCLE];
-        tx[SLOT_CYCLE] = -1.0f; ty[SLOT_CYCLE] = -1.0f; ts[SLOT_CYCLE] = 1.0f;
-    } else if (lay_ver == 2 && !has[EDIT_JOYSTICK] && has[SLOT_THROW]) {
-        tx[EDIT_JOYSTICK] = tx[SLOT_THROW];
-        ty[EDIT_JOYSTICK] = ty[SLOT_THROW];
-        ts[EDIT_JOYSTICK] = ts[SLOT_THROW];
-        tx[SLOT_THROW] = -1.0f; ty[SLOT_THROW] = -1.0f; ts[SLOT_THROW] = 1.0f;
+    // Migrate legacy v1 (joystick=17), v2 (18), v3 (19) -> v4 (SLOT_COUNT=22, EDIT_JOYSTICK=22)
+    int old_joy = -1;
+    if (lay_ver == 1 && !has[EDIT_JOYSTICK] && has[SLOT_CYCLE]) old_joy = SLOT_CYCLE;
+    else if (lay_ver == 2 && !has[EDIT_JOYSTICK] && has[SLOT_THROW]) old_joy = SLOT_THROW;
+    else if (lay_ver == 3 && !has[EDIT_JOYSTICK] && has[SLOT_SHIELD_LOCK]) old_joy = SLOT_SHIELD_LOCK;
+    if (old_joy >= 0) {
+        tx[EDIT_JOYSTICK] = tx[old_joy];
+        ty[EDIT_JOYSTICK] = ty[old_joy];
+        ts[EDIT_JOYSTICK] = ts[old_joy];
+        tx[old_joy] = -1.0f; ty[old_joy] = -1.0f; ts[old_joy] = 1.0f;
     }
     for (int i = 0; i < EDIT_COUNT; i++) {
         g_lay_x[i] = tx[i];
@@ -1562,7 +1601,7 @@ static void layout_save_disk(void) {
     snprintf(path, sizeof path, "%s/custom_hud_layout.ini", config_hotfix_dir());
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "# BOTW Custom Action HUD Layout version=3 (index=norm_x,norm_y,scale)\n");
+    fprintf(f, "# BOTW Custom Action HUD Layout version=4 (index=norm_x,norm_y,scale)\n");
     for (int i = 0; i < EDIT_COUNT; i++) {
         fprintf(f, "ctl_%d=%.4f,%.4f,%.2f\n", i, g_lay_x[i], g_lay_y[i], g_lay_s[i]);
     }
@@ -1626,8 +1665,8 @@ static void compute_buttons(float w, float h, HudBtnGeom out[SLOT_COUNT], bool t
     set_btn(SLOT_MAIN, main_x, main_y, main_r, true);
 
     float bx, by;
-    arc_pos(-16.0f, &bx, &by);   // East-NE: Crouch
-    set_btn(SLOT_CROUCH, bx, by, small_r, !talk_mode && !g_game.is_riding);
+    arc_pos(-16.0f, &bx, &by);   // East-NE: Crouch (or Dynamic Ride Gas / Horse Dash when riding)
+    set_btn(SLOT_CROUCH, bx, by, small_r, !talk_mode);
 
     arc_pos(-52.0f, &bx, &by);   // Upper-right: Jump / Paraglider
     set_btn(SLOT_JUMP, bx, by, small_r, !talk_mode);
@@ -1646,14 +1685,24 @@ static void compute_buttons(float w, float h, HudBtnGeom out[SLOT_COUNT], bool t
     set_btn(SLOT_SHIELD, bx, by, small_r, !talk_mode);
     g_slock_talk_mode = talk_mode;
 
+    // Permanent Shield Lock toggle left of Shield (hidden when riding Master Cycle Zero)
+    float sl_r = out[SLOT_SHIELD].r * 0.92f;
+    set_btn(SLOT_SHIELD_LOCK, fmaxf(rx + sl_r * 1.25f, out[SLOT_SHIELD].x - out[SLOT_SHIELD].r * 2.38f),
+            out[SLOT_SHIELD].y - out[SLOT_SHIELD].r * 0.08f, small_r * 0.92f,
+            !talk_mode && !g_game.is_riding_bike);
+
     arc_pos(128.0f, &bx, &by);   // Lower-left: Context Weapon / Bow Switch
     set_btn(SLOT_QUICK_WEAP, bx, by, small_r, !talk_mode);
 
     // Outer bottom-right edge: borderless floating Horse Whistle (GDT-gated) + Master Cycle Zero to its left
     bool horse_vis = !talk_mode && g_game.horse_unlocked;
-    set_btn(SLOT_HORSE, rx + rw - 5.8f * u, ry + rh - 11.4f * u, small_r * 0.94f, horse_vis);
-    bool cycle_vis = !talk_mode && ((g_runes_owned & (1u << 6)) != 0) && (fs_aoc_image() != nullptr);
-    set_btn(SLOT_CYCLE, rx + rw - 14.8f * u, ry + rh - 11.4f * u, small_r * 0.94f, cycle_vis);
+    set_btn(SLOT_HORSE, rx + rw - 5.8f * u, ry + rh - 10.8f * u, small_r * 0.94f, horse_vis);
+    bool cycle_vis = !talk_mode && !g_game.is_riding_bike && ((g_runes_owned & (1u << 6)) != 0) && (fs_aoc_image() != nullptr);
+    set_btn(SLOT_CYCLE, rx + rw - 14.8f * u, ry + rh - 10.8f * u, small_r * 0.94f, cycle_vis);
+
+    // Dedicated right-side Master Cycle Zero Brake / Reverse / Drift beside Gas & Main (only while riding bike)
+    set_btn(SLOT_BIKE_BRAKE, rx + rw - 13.4f * u, ry + rh - 19.0f * u, small_r * 0.96f,
+            !talk_mode && g_game.is_riding_bike);
 
     // Separate contextual slots: Cancel (X for Bow/Throw/Rune) & Drop (Glide/Climb/Carry/Bomb)
     float jy_def = ry + rh - 25.0f * u, jr_def = 13.2f * u * sc;
@@ -1687,24 +1736,35 @@ static void compute_buttons(float w, float h, HudBtnGeom out[SLOT_COUNT], bool t
         bool vis = (!talk_mode || m_slots[i] == SLOT_MENU_SETTING);
         set_btn(m_slots[i], mx, my, mr, vis);
     }
+    // Dynamic Map button (Castles / Divine Beasts / Dungeons / Pro HUD) neatly left of menu row
+    set_btn(SLOT_DYNAMIC_MAP, fmaxf(rx + mr * 1.4f, out[SLOT_MENU_HELMET].x - m_gap * 1.05f),
+            my, mr * 1.08f, !talk_mode && g_game.minimap_gone);
 }
 
-// Fixed 8-wedge TOTK muscle-memory layout (clockwise from Top -90 deg).
-// Master Cycle Zero (rune 6) is handled by dedicated SLOT_CYCLE, leaving Top-Left (-135 deg) muted.
-static constexpr int kWheelSlotRune[8] = {
-    2,   // 0: Top (-90 deg)         -> Magnesis
-    3,   // 1: Top-Right (-45 deg)   -> Stasis
-    0,   // 2: Right (0 deg)         -> Round Bomb
-    1,   // 3: Bottom-Right (+45 deg)-> Square Bomb
-    4,   // 4: Bottom (+90 deg)      -> Cryonis
-    5,   // 5: Bottom-Left (+135 deg)-> Camera
-    7,   // 6: Left (180 deg)        -> Amiibo
-    6,   // 7: Top-Left (-135 deg)   -> Master Cycle Zero (purple in wheel, white at bottom)
+// Fixed 7-fin TOTK/Sheikah muscle-memory layout (360 / 7 = 51.4286 deg per fin).
+// Top radial divider is anchored on 12 o'clock (-90 deg); Cryonis sits dead-center at 6 o'clock (+90 deg).
+// Master Cycle Zero (rune 6) is completely excluded from the combat/utility wheel (handled by SLOT_CYCLE).
+static constexpr int kWheelFinCount = 7;
+static constexpr int kWheelSlotRune[kWheelFinCount] = {
+    2,   // 0: Top-Left     (-115.71 deg) -> Magnesis
+    3,   // 1: Top-Right    ( -64.29 deg) -> Stasis
+    0,   // 2: Right        ( -12.86 deg) -> Remote Bomb (Round)
+    1,   // 3: Bottom-Right ( +38.57 deg) -> Remote Bomb (Square)
+    4,   // 4: Bottom       ( +90.00 deg) -> Cryonis
+    5,   // 5: Bottom-Left  (+141.43 deg) -> Camera
+    7,   // 6: Left         (+192.86 deg) -> Amiibo
 };
 
+static inline bool is_combat_rune(int r) {
+    return r >= 0 && r < 8 && r != 6;
+}
+
 static inline float wheel_wedge_angle(int w) {
-    float a = -PI_F * 0.5f + (float)w * (PI_F * 0.25f);
-    return (a > PI_F) ? (a - 2.0f * PI_F) : a;
+    constexpr float kStep = 2.0f * PI_F / (float)kWheelFinCount;
+    float a = -PI_F * 0.5f + ((float)w - 0.5f) * kStep;
+    while (a >  PI_F) a -= 2.0f * PI_F;
+    while (a < -PI_F) a += 2.0f * PI_F;
+    return a;
 }
 
 static inline float wrap_angle_pi(float a) {
@@ -1714,11 +1774,12 @@ static inline float wrap_angle_pi(float a) {
 }
 
 static void fan_update_locked(float fx, float fy, float sx, float sy) {
-    g_fan_n = 8;
-    for (int w = 0; w < 8; w++) {
+    g_fan_n = kWheelFinCount;
+    for (int w = 0; w < kWheelFinCount; w++) {
         int r = kWheelSlotRune[w];
-        g_fan_items[w] = (r >= 0 && r < 8 && ((g_runes_owned >> r) & 1u) != 0) ? r : -1;
+        g_fan_items[w] = (is_combat_rune(r) && ((g_runes_owned >> r) & 1u) != 0) ? r : -1;
     }
+    g_fan_items[7] = -1;
 
     float u = (g_disp_h > 1.0f ? g_disp_h : 1080.0f) / 100.0f;
     float deadzone = 1.35f * u;
@@ -1736,12 +1797,12 @@ static void fan_update_locked(float fx, float fy, float sx, float sy) {
     g_fan_drag_active = true;
     g_fan_drag_angle = a;
 
-    const float max_ang = 42.0f * (PI_F / 180.0f);
-    const float hyst_ang = 2.2f * (PI_F / 180.0f);
+    const float max_ang = 33.0f * (PI_F / 180.0f);
+    const float hyst_ang = 2.4f * (PI_F / 180.0f);
     int prev_sel = g_fan_sel;
     int best = -1;
     float best_d = max_ang;
-    for (int w = 0; w < 8; w++) {
+    for (int w = 0; w < kWheelFinCount; w++) {
         if (g_fan_items[w] < 0) continue;
         float d = fabsf(wrap_angle_pi(a - wheel_wedge_angle(w)));
         if (d <= best_d) {
@@ -1749,16 +1810,13 @@ static void fan_update_locked(float fx, float fy, float sx, float sy) {
             best = w;
         }
     }
-    if (prev_sel >= 0 && prev_sel < 8 && g_fan_items[prev_sel] >= 0) {
+    if (prev_sel >= 0 && prev_sel < kWheelFinCount && g_fan_items[prev_sel] >= 0) {
         float prev_d = fabsf(wrap_angle_pi(a - wheel_wedge_angle(prev_sel)));
         if (prev_d <= max_ang + hyst_ang) {
             if (best < 0 || best == prev_sel || !(best_d < prev_d - hyst_ang)) {
                 best = prev_sel;
             }
         }
-    }
-    if (best != prev_sel && best >= 0 && best < 8 && g_fan_items[best] >= 0) {
-        // audio_ui_sfx_trigger(1, best); (disabled: using pure vanilla BOTW SFX)
     }
     g_fan_sel = best;
 }
@@ -1831,6 +1889,7 @@ static int slot_to_default_bit(int slot) {
     case SLOT_JUMP:       return TB_X;
     case SLOT_HORSE:      return TB_DOWN;
     case SLOT_CROUCH:     return TB_LSTICK;
+    case SLOT_BIKE_BRAKE: return TB_B;
     case SLOT_MENU_SCOPE: return TB_RSTICK;
     default:              return -1;
     }
@@ -1859,119 +1918,18 @@ static void load_switch_shield_tex_once(void) {
     fclose(fp);
 }
 
-static ImTextureID g_tex_shield_lock = 0;
-static ImTextureID g_tex_shield_lock_glow = 0;
-static bool g_tex_shield_lock_tried = false;
 static bool g_shield_locked = false;
-static bool g_slock_down = false;
-static SDL_FingerID g_slock_fid = 0;
-static float g_slock_press_anim = 0.0f;
-
-static ImTextureID load_raw_rgba_tex(const char *path) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return 0;
-    uint32_t wh[2] = {0, 0};
-    ImTextureID out = 0;
-    if (fread(wh, 4, 2, fp) == 2 && wh[0] > 0 && wh[0] <= 1024 && wh[1] > 0 && wh[1] <= 1024) {
-        size_t nb = (size_t)wh[0] * (size_t)wh[1] * 4u;
-        void *buf = malloc(nb);
-        if (buf) {
-            if (fread(buf, 1, nb, fp) == nb) {
-                out = (ImTextureID)vk_imgui_texture_rgba(buf, (int)wh[0], (int)wh[1]);
-            }
-            free(buf);
-        }
-    }
-    fclose(fp);
-    return out;
-}
-
-static ImTextureID g_tex_ring_cut_ability = 0;
-static ImTextureID g_tex_ring_cut_ability_glow = 0;
-static ImTextureID g_tex_horse_dash = 0;
-static ImTextureID g_tex_horse_dash_glow = 0;
-static ImTextureID g_tex_bike_gas = 0;
-static ImTextureID g_tex_bike_gas_glow = 0;
-static ImTextureID g_tex_map_btn = 0;
-static ImTextureID g_tex_map_btn_glow = 0;
-static bool g_tex_extra_ui_tried = false;
-
-static bool g_ride_btn_down = false;
-static SDL_FingerID g_ride_btn_fid = 0;
-static uint64_t g_ride_pulse_until = 0;
-static float g_ride_press_anim = 0.0f;
-
-static bool g_map_btn_down = false;
-static SDL_FingerID g_map_btn_fid = 0;
-static float g_map_press_anim = 0.0f;
-
-static void load_extra_ui_tex_once(void) {
-    if (g_tex_extra_ui_tried) return;
-    g_tex_extra_ui_tried = true;
-    g_tex_ring_cut_ability      = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/ring_cut_ability.rgba");
-    g_tex_ring_cut_ability_glow = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/ring_cut_ability_glow.rgba");
-    g_tex_horse_dash            = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/horse_dash.rgba");
-    g_tex_horse_dash_glow       = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/horse_dash_glow.rgba");
-    g_tex_bike_gas              = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/bike_gas.rgba");
-    g_tex_bike_gas_glow         = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/bike_gas_glow.rgba");
-    g_tex_map_btn               = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/map_btn.rgba");
-    g_tex_map_btn_glow          = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/map_btn_glow.rgba");
-}
-
-template <typename BtnT>
-static void ride_btn_geom_from_crouch(const BtnT &cb, float *ox, float *oy, float *orad, bool *ovis) {
-    *ox = cb.x;
-    *oy = cb.y;
-    *orad = cb.r * 1.10f;
-    *ovis = g_game.is_riding && !g_slock_talk_mode;
-}
-
-template <typename BtnT>
-static void map_btn_geom_from_menu(const BtnT &b_helmet, const BtnT &b_cloth, const BtnT &b_shield,
-                                   float *ox, float *oy, float *orad, bool *ovis) {
-    float step = fabsf(b_cloth.x - b_helmet.x);
-    if (step < 10.0f) step = b_shield.r * 1.55f;
-    float r = fmaxf(b_helmet.r * 1.18f, b_shield.r * 0.72f);
-    *ox = fmaxf(r * 1.35f, b_helmet.x - step * 1.15f);
-    *oy = b_helmet.y;
-    *orad = r;
-    *ovis = g_game.minimap_gone && !g_slock_talk_mode;
-}
-
-
-static void load_shield_lock_tex_once(void) {
-    if (g_tex_shield_lock_tried) return;
-    g_tex_shield_lock_tried = true;
-    g_tex_shield_lock = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/shield_lock.rgba");
-    g_tex_shield_lock_glow = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/shield_lock_glow.rgba");
-}
 
 static bool shield_lock_allowed_locked(void) {
     if (g_slock_talk_mode || g_game.is_climbing || g_game.is_gliding ||
         g_game.is_swimming || g_game.is_carrying || g_bomb_in_hand ||
-        (g_rune_active_mode && g_rune_active_idx >= 2)) {
+        g_game.is_riding_bike || (g_rune_active_mode && g_rune_active_idx >= 2)) {
         return false;
     }
     return true;
 }
 
-template <typename BtnT>
-static void shield_lock_geom_from_shield(const BtnT &sb, float *ox, float *oy, float *orad, bool *ovis) {
-    float r = sb.r * 0.92f;
-    *ox = fmaxf(r * 1.25f, sb.x - sb.r * 2.38f);
-    *oy = sb.y - sb.r * 0.08f;
-    *orad = r;
-    *ovis = sb.visible;
-}
-
-static ImTextureID g_tex_cycle_white = 0;
-static bool g_tex_cycle_white_tried = false;
 static bool g_force_white_rune_icon = false;
-static void load_cycle_white_tex_once(void) {
-    if (g_tex_cycle_white_tried) return;
-    g_tex_cycle_white_tried = true;
-    g_tex_cycle_white = load_raw_rgba_tex("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/cycle_white.rgba");
-}
 
 static ImTextureID g_atlas_rune_color = 0;
 static bool g_atlas_rune_color_tried = false;
@@ -2016,21 +1974,7 @@ static void draw_atlas_quad(ImDrawList *dl, ImTextureID tex, const AtlasRect &uv
             return;
         }
     }
-    if (g_force_white_rune_icon && tex == g_atlas_sprite) {
-        const auto &_cu = g_uv_sprite[AST_RUNE_6];
-        if (_cu.valid && uv.u0 == _cu.u0 && uv.v0 == _cu.v0 && uv.u1 == _cu.u1 && uv.v1 == _cu.v1) {
-            load_cycle_white_tex_once();
-            if (g_tex_cycle_white) {
-                auto _full = _cu;
-                _full.u0 = 0.0f; _full.v0 = 0.0f; _full.u1 = 1.0f; _full.v1 = 1.0f; _full.valid = true;
-                g_force_white_rune_icon = false;
-                draw_atlas_quad(dl, g_tex_cycle_white, _full, cx, cy, half_sz, col);
-                g_force_white_rune_icon = true;
-                return;
-            }
-        }
-    }
-    if (tex == g_atlas_sprite) {
+    if (!g_force_white_rune_icon && tex == g_atlas_sprite) {
         load_colored_rune_atlas_once();
         if (g_atlas_rune_color) {
             for (int _r = 0; _r < 8; _r++) {
@@ -2061,64 +2005,6 @@ static ImU32 col32(float r, float g, float b, float a) {
                     (int)clampf(b, 0.0f, 255.0f), (int)clampf(a, 0.0f, 255.0f));
 }
 
-// Shared clean organic button renderer (NO dark circle fill; uses ring_cut_ability + dynamic g_accent_rgb glow)
-static void draw_dynamic_ring_btn(ImDrawList *dl, float cx, float cy, float base_r,
-                                  float press_anim, bool active_glow, float vis_op,
-                                  float alpha_mul, uint64_t t_ms,
-                                  ImTextureID ico_tex, ImTextureID ico_glow_tex,
-                                  float ico_scale = 0.72f) {
-    load_extra_ui_tex_once();
-    float sc = lerpf(1.0f, 0.90f, press_anim);
-    float dr = base_r * sc;
-    float op_use = active_glow ? fmaxf(vis_op, 0.94f * alpha_mul) : vis_op;
-    float pulse = active_glow ? (0.84f + 0.16f * sinf((float)(t_ms % 6283u) * 0.0055f)) : 1.0f;
-
-    float ar = clampf(g_accent_rgb[0] * 255.0f, 0.0f, 255.0f);
-    float ag = clampf(g_accent_rgb[1] * 255.0f, 0.0f, 255.0f);
-    float ab = clampf(g_accent_rgb[2] * 255.0f, 0.0f, 255.0f);
-    // Crisp bright highlight tint matching other buttons (shifts with cyan, low-HP red, biomes, events)
-    float rr = lerpf(ar, 255.0f, active_glow ? 0.42f : 0.62f);
-    float rg = lerpf(ag, 255.0f, active_glow ? 0.42f : 0.62f);
-    float rb = lerpf(ab, 255.0f, active_glow ? 0.42f : 0.62f);
-
-    AtlasRect full_uv{};
-    full_uv.u0 = 0.0f; full_uv.v0 = 0.0f; full_uv.u1 = 1.0f; full_uv.v1 = 1.0f; full_uv.valid = true;
-
-    // 1. Dynamic outer ring aura (zero dark circle fill)
-    float ring_ga = active_glow ? (238.0f * pulse * op_use) : ((145.0f + 95.0f * press_anim) * op_use);
-    if (g_tex_ring_cut_ability_glow) {
-        draw_atlas_quad(dl, g_tex_ring_cut_ability_glow, full_uv, cx, cy, dr * 1.15f,
-                        col32(ar, ag, ab, ring_ga));
-    } else if (g_atlas_glow && g_uv_glow[AST_RING_SMALL].valid) {
-        draw_atlas_quad(dl, g_atlas_glow, g_uv_glow[AST_RING_SMALL], cx, cy, dr * 1.15f,
-                        col32(ar, ag, ab, ring_ga));
-    }
-
-    // 2. Sumi-e ring_cut_ability brush ring tinted dynamically
-    if (g_tex_ring_cut_ability) {
-        draw_atlas_quad(dl, g_tex_ring_cut_ability, full_uv, cx, cy, dr * 1.05f,
-                        col32(rr, rg, rb, (active_glow ? 252.0f : 232.0f) * op_use));
-    } else if (g_atlas_sprite && g_uv_sprite[AST_RING_SMALL].valid) {
-        draw_atlas_quad(dl, g_atlas_sprite, g_uv_sprite[AST_RING_SMALL], cx, cy, dr * 1.04f,
-                        col32(rr, rg, rb, 232.0f * op_use));
-    }
-
-    // 3. Dynamic inner icon glow
-    if (ico_glow_tex) {
-        float iga = active_glow ? (240.0f * pulse * op_use) : ((115.0f + 125.0f * press_anim) * op_use);
-        draw_atlas_quad(dl, ico_glow_tex, full_uv, cx, cy, dr * (ico_scale * 1.16f),
-                        col32(ar, ag, ab, iga));
-    }
-
-    // 4. Crisp icon foreground
-    if (ico_tex) {
-        ImU32 icol = active_glow
-            ? col32(lerpf(ar, 255.0f, 0.55f), lerpf(ag, 255.0f, 0.55f), lerpf(ab, 255.0f, 0.55f), 255.0f * op_use)
-            : col32(246.0f, 250.0f, 248.0f, 242.0f * op_use);
-        draw_atlas_quad(dl, ico_tex, full_uv, cx, cy, dr * ico_scale, icol);
-    }
-}
-
 // Minimalist organic button renderer:
 // - ZERO dark/black circle fills at rest; subtle dark backing fades in ONLY while pressed/held.
 // - Border/cutout ring directly tinted by border_rgb (accent or calm 4.0s durability crimson).
@@ -2130,15 +2016,16 @@ static void draw_organic_button(ImDrawList *dl, const HudBtnGeom &g,
                                 const float icon_glow_rgb[3], bool warn_breathe, float warn_wave,
                                 bool is_big_main, float icon_scale_mul = 1.0f,
                                 float extra_rim_boost = 0.0f, bool draw_icon_glow = false,
-                                float icon_glow_strength = 0.0f) {
+                                float icon_glow_strength = 0.0f, float active_backing = 0.0f) {
     if (!g.visible || g.alpha_mul <= 0.01f) return;
     float a_eff = vis_op * g.alpha_mul;
     float r = g.r * g.scale * (1.0f + 0.05f * press_t);
     ImVec2 c(g.x, g.y);
 
-    // 1. Dark translucent backing ONLY fades in while actively pressed/held (zero muddy circle at rest)
-    if (press_t > 0.015f) {
-        dl->AddCircleFilled(c, r * 0.90f, col32(8, 12, 16, 86.0f * press_t * a_eff), 36);
+    // 1. Dark translucent backing ONLY fades in while actively pressed/held/selected (zero muddy circle at rest)
+    float back_a = fmaxf(86.0f * press_t, 118.0f * active_backing);
+    if (back_a > 1.5f) {
+        dl->AddCircleFilled(c, r * 0.90f, col32(10, 12, 16, back_a * a_eff), 36);
     }
     if (is_big_main && (press_t > 0.02f || extra_rim_boost > 0.02f)) {
         float rad_a = (26.0f * press_t + 36.0f * extra_rim_boost) * a_eff;
@@ -2256,25 +2143,155 @@ static void draw_wheel_radial_dim(ImDrawList *dl, float cx, float cy, float r_so
     dl->_VtxCurrentIdx += (ImDrawIdx)(1 + 2 * SEG);
 }
 
-static int build_wedge_poly(ImVec2 *out, float cx, float cy, float r_in, float r_out,
-                            float a0, float a1, int arc_steps) {
+static int build_parallel_wedge_poly(ImVec2 *out, float cx, float cy, float r_in, float r_out,
+                                     float am, float half_slot_rad, float radial_inset_px, int arc_steps) {
+    float a0_out = am - half_slot_rad + radial_inset_px / fmaxf(r_out, 1.0f);
+    float a1_out = am + half_slot_rad - radial_inset_px / fmaxf(r_out, 1.0f);
+    float a0_in  = am - half_slot_rad + radial_inset_px / fmaxf(r_in,  1.0f);
+    float a1_in  = am + half_slot_rad - radial_inset_px / fmaxf(r_in,  1.0f);
+    if (a1_out <= a0_out) { a0_out = a1_out = am; }
+    if (a1_in  <= a0_in)  { a0_in  = a1_in  = am; }
     int idx = 0;
     for (int i = 0; i <= arc_steps; i++) {
-        float a = a0 + (a1 - a0) * ((float)i / (float)arc_steps);
+        float t = (float)i / (float)arc_steps;
+        float a = a0_out + (a1_out - a0_out) * t;
         out[idx++] = ImVec2(cx + cosf(a) * r_out, cy + sinf(a) * r_out);
     }
     for (int i = arc_steps; i >= 0; i--) {
-        float a = a0 + (a1 - a0) * ((float)i / (float)arc_steps);
+        float t = (float)i / (float)arc_steps;
+        float a = a0_in + (a1_in - a0_in) * t;
         out[idx++] = ImVec2(cx + cosf(a) * r_in, cy + sinf(a) * r_in);
     }
     return idx;
 }
 
+static void draw_wedge_glass_core(ImDrawList *dl, float cx, float cy, float r_in, float r_out,
+                                  float am, float half_slot_rad, float radial_inset_px,
+                                  int arc_steps, ImU32 c_in, ImU32 c_out) {
+    float a0_out = am - half_slot_rad + radial_inset_px / fmaxf(r_out, 1.0f);
+    float a1_out = am + half_slot_rad - radial_inset_px / fmaxf(r_out, 1.0f);
+    float a0_in  = am - half_slot_rad + radial_inset_px / fmaxf(r_in,  1.0f);
+    float a1_in  = am + half_slot_rad - radial_inset_px / fmaxf(r_in,  1.0f);
+    if (a1_out <= a0_out || a1_in <= a0_in) return;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    const int vcount = (arc_steps + 1) * 2;
+    const int icount = arc_steps * 6;
+    dl->PrimReserve(icount, vcount);
+    const ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
+    for (int i = 0; i <= arc_steps; i++) {
+        float t = (float)i / (float)arc_steps;
+        float ao = a0_out + (a1_out - a0_out) * t;
+        float ai = a0_in  + (a1_in  - a0_in)  * t;
+        dl->_VtxWritePtr[0].pos = ImVec2(cx + cosf(ao) * r_out, cy + sinf(ao) * r_out);
+        dl->_VtxWritePtr[0].uv = uv;
+        dl->_VtxWritePtr[0].col = c_out;
+        dl->_VtxWritePtr[1].pos = ImVec2(cx + cosf(ai) * r_in, cy + sinf(ai) * r_in);
+        dl->_VtxWritePtr[1].uv = uv;
+        dl->_VtxWritePtr[1].col = c_in;
+        dl->_VtxWritePtr += 2;
+    }
+    for (int i = 0; i < arc_steps; i++) {
+        ImDrawIdx o0 = (ImDrawIdx)(base + i * 2);
+        ImDrawIdx i0 = (ImDrawIdx)(base + i * 2 + 1);
+        ImDrawIdx o1 = (ImDrawIdx)(base + (i + 1) * 2);
+        ImDrawIdx i1 = (ImDrawIdx)(base + (i + 1) * 2 + 1);
+        dl->_IdxWritePtr[0] = o0; dl->_IdxWritePtr[1] = o1; dl->_IdxWritePtr[2] = i1;
+        dl->_IdxWritePtr[3] = o0; dl->_IdxWritePtr[4] = i1; dl->_IdxWritePtr[5] = i0;
+        dl->_IdxWritePtr += 6;
+    }
+    dl->_VtxCurrentIdx += (ImDrawIdx)vcount;
+}
+
+static void draw_wedge_gutter_frame(ImDrawList *dl, const ImVec2 *outer_pts, const ImVec2 *inner_pts,
+                                    int npts, ImU32 col) {
+    if (npts < 4 || (col >> 24) == 0) return;
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    const int vcount = npts * 2;
+    const int icount = npts * 6;
+    dl->PrimReserve(icount, vcount);
+    const ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
+    for (int i = 0; i < npts; i++) {
+        dl->_VtxWritePtr[0].pos = outer_pts[i];
+        dl->_VtxWritePtr[0].uv = uv;
+        dl->_VtxWritePtr[0].col = col;
+        dl->_VtxWritePtr[1].pos = inner_pts[i];
+        dl->_VtxWritePtr[1].uv = uv;
+        dl->_VtxWritePtr[1].col = col;
+        dl->_VtxWritePtr += 2;
+    }
+    for (int i = 0; i < npts; i++) {
+        int j = (i + 1) % npts;
+        ImDrawIdx o0 = (ImDrawIdx)(base + i * 2);
+        ImDrawIdx i0 = (ImDrawIdx)(base + i * 2 + 1);
+        ImDrawIdx o1 = (ImDrawIdx)(base + j * 2);
+        ImDrawIdx i1 = (ImDrawIdx)(base + j * 2 + 1);
+        dl->_IdxWritePtr[0] = o0; dl->_IdxWritePtr[1] = o1; dl->_IdxWritePtr[2] = i1;
+        dl->_IdxWritePtr[3] = o0; dl->_IdxWritePtr[4] = i1; dl->_IdxWritePtr[5] = i0;
+        dl->_IdxWritePtr += 6;
+    }
+    dl->_VtxCurrentIdx += (ImDrawIdx)vcount;
+}
+
 static int wheel_wedge_for_rune(int rune_id) {
-    for (int w = 0; w < 8; w++) {
+    if (!is_combat_rune(rune_id)) return -1;
+    for (int w = 0; w < kWheelFinCount; w++) {
         if (kWheelSlotRune[w] == rune_id) return w;
     }
     return -1;
+}
+
+static void draw_fin_sheen_band(ImDrawList *dl, float cx, float cy, float r_in, float r_out,
+                                float a0, float a1, int arc_steps, ImU32 c_in, ImU32 c_out) {
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    const int vcount = (arc_steps + 1) * 2;
+    const int icount = arc_steps * 6;
+    dl->PrimReserve(icount, vcount);
+    const ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
+    for (int i = 0; i <= arc_steps; i++) {
+        float a = a0 + (a1 - a0) * ((float)i / (float)arc_steps);
+        float cs = cosf(a), sn = sinf(a);
+        dl->_VtxWritePtr[0].pos = ImVec2(cx + cs * r_out, cy + sn * r_out);
+        dl->_VtxWritePtr[0].uv = uv;
+        dl->_VtxWritePtr[0].col = c_out;
+        dl->_VtxWritePtr[1].pos = ImVec2(cx + cs * r_in, cy + sn * r_in);
+        dl->_VtxWritePtr[1].uv = uv;
+        dl->_VtxWritePtr[1].col = c_in;
+        dl->_VtxWritePtr += 2;
+    }
+    for (int i = 0; i < arc_steps; i++) {
+        ImDrawIdx o0 = (ImDrawIdx)(base + i * 2);
+        ImDrawIdx i0 = (ImDrawIdx)(base + i * 2 + 1);
+        ImDrawIdx o1 = (ImDrawIdx)(base + (i + 1) * 2);
+        ImDrawIdx i1 = (ImDrawIdx)(base + (i + 1) * 2 + 1);
+        dl->_IdxWritePtr[0] = o0; dl->_IdxWritePtr[1] = o1; dl->_IdxWritePtr[2] = i1;
+        dl->_IdxWritePtr[3] = o0; dl->_IdxWritePtr[4] = i1; dl->_IdxWritePtr[5] = i0;
+        dl->_IdxWritePtr += 6;
+    }
+    dl->_VtxCurrentIdx += (ImDrawIdx)vcount;
+}
+
+static void draw_fin_swirl_tex(ImDrawList *dl, float cx, float cy, float r_in, float r_out,
+                               float a0, float a1, int arc_steps, ImU32 col) {
+    if (!g_atlas_cutout || !g_uv_cutout[CUT_WHEEL_SWIRL].valid) return;
+    const AtlasRect &uv = g_uv_cutout[CUT_WHEEL_SWIRL];
+    float inv_span = 1.0f / fmaxf(1.0f, r_out * 2.0f);
+    auto uv_at = [&](const ImVec2 &p) {
+        float nx = clampf((p.x - (cx - r_out)) * inv_span, 0.0f, 1.0f);
+        float ny = clampf((p.y - (cy - r_out)) * inv_span, 0.0f, 1.0f);
+        return ImVec2(lerpf(uv.u0, uv.u1, nx), lerpf(uv.v0, uv.v1, ny));
+    };
+    for (int i = 0; i < arc_steps; i++) {
+        float t0 = (float)i / (float)arc_steps;
+        float t1 = (float)(i + 1) / (float)arc_steps;
+        float ang0 = lerpf(a0, a1, t0), ang1 = lerpf(a0, a1, t1);
+        float c0 = cosf(ang0), s0 = sinf(ang0), c1 = cosf(ang1), s1 = sinf(ang1);
+        ImVec2 o0(cx + c0 * r_out, cy + s0 * r_out);
+        ImVec2 o1(cx + c1 * r_out, cy + s1 * r_out);
+        ImVec2 i1(cx + c1 * r_in,  cy + s1 * r_in);
+        ImVec2 i0(cx + c0 * r_in,  cy + s0 * r_in);
+        dl->AddImageQuad(g_atlas_cutout, o0, o1, i1, i0,
+                         uv_at(o0), uv_at(o1), uv_at(i1), uv_at(i0), col);
+    }
 }
 
 static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp_h,
@@ -2286,6 +2303,7 @@ static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp
     int items[8];
     memcpy(items, g_fan_items, sizeof items);
     int rnow = g_rune_now;
+    int last_combat = g_last_combat_rune;
     uint32_t owned = g_runes_owned;
     bool drag_act = g_fan_drag_active;
     float drag_ang = g_fan_drag_angle;
@@ -2299,18 +2317,20 @@ static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp
     }
     pthread_mutex_unlock(&g_lock);
 
-    bool flash_active = (flash_wedge >= 0 && flash_wedge < 8 && now_ms < flash_until);
+    bool flash_active = (flash_wedge >= 0 && flash_wedge < kWheelFinCount && now_ms < flash_until);
     float flash_t = 0.0f;
     if (flash_active && flash_until > flash_t0) {
         float lin = 1.0f - (float)(now_ms - flash_t0) / (float)(flash_until - flash_t0);
         flash_t = clampf(lin * lin, 0.0f, 1.0f);
     }
 
+    int display_rune = is_combat_rune(rnow) ? rnow : last_combat;
+
     float open_step = dt / 0.10f;
     if (open) {
         g_wheel_open_t = clampf(g_wheel_open_t + open_step, 0.0f, 1.0f);
-        if (sel >= 0 && sel < 8 && items[sel] >= 0) g_wheel_last_rune = items[sel];
-        else if (rnow >= 0 && rnow < 8) g_wheel_last_rune = rnow;
+        if (sel >= 0 && sel < kWheelFinCount && items[sel] >= 0) g_wheel_last_rune = items[sel];
+        else if (is_combat_rune(display_rune)) g_wheel_last_rune = display_rune;
     } else {
         g_wheel_open_t = clampf(g_wheel_open_t - open_step, 0.0f, 1.0f);
     }
@@ -2326,18 +2346,18 @@ static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp
     }
 
     float u = disp_h / 100.0f;
-    int cur_wedge = wheel_wedge_for_rune(rnow);
-    int hov_wedge = (open && sel >= 0 && sel < 8 && items[sel] >= 0) ? sel : -1;
+    int cur_wedge = wheel_wedge_for_rune(display_rune);
+    int hov_wedge = (open && sel >= 0 && sel < kWheelFinCount && items[sel] >= 0) ? sel : -1;
     int active_wedge = (hov_wedge >= 0) ? hov_wedge : cur_wedge;
 
     float hk = clampf(dt * 22.0f, 0.0f, 1.0f);
-    for (int w = 0; w < 8; w++) {
+    for (int w = 0; w < kWheelFinCount; w++) {
         bool is_hov = open && (w == active_wedge) && (items[w] >= 0);
         float tgt_h = is_hov ? 1.0f : (flash_active && w == flash_wedge ? 0.90f * flash_t : 0.0f);
         g_wheel_hover_t[w] = lerpf(g_wheel_hover_t[w], tgt_h, hk);
     }
 
-    // TRUE UNDERDAMPED ELASTIC SPRING (Jiggly, proportional to finger pull, NEVER collapses while sweeping):
+    // Damped elastic spring for center-anchored pointer
     if (open && !g_wheel_arrow_init) {
         g_wheel_arrow_wedge = hov_wedge;
         g_wheel_arrow_angle = (active_wedge >= 0) ? wheel_wedge_angle(active_wedge) : -PI_F * 0.5f;
@@ -2362,7 +2382,6 @@ static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp
             float wa = wheel_wedge_angle(hov_wedge);
             ang_tgt = wrap_angle_pi(wa + 0.20f * wrap_angle_pi(drag_ang - wa));
             has_ang_tgt = true;
-            // Subtle tactile radial spring boing/jiggle on rune change (never collapses)
             if (hov_wedge != g_wheel_arrow_wedge && g_wheel_r_cur > 0.25f) {
                 g_wheel_r_vel += 1.65f;
             }
@@ -2380,8 +2399,8 @@ static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp
     {
         float clamped_dt = clampf(dt, 0.001f, 0.05f);
         float sub_dt = clamped_dt * 0.25f;
-        constexpr float kRad = 320.0f, cRad = 13.5f;   // zeta ~ 0.38 -> jiggly radial spring
-        constexpr float kAng = 420.0f, cAng = 15.5f;   // zeta ~ 0.38 -> elastic magnetic whip & settle
+        constexpr float kRad = 320.0f, cRad = 13.5f;
+        constexpr float kAng = 420.0f, cAng = 15.5f;
         for (int si = 0; si < 4; si++) {
             float r_acc = kRad * (r_tgt - g_wheel_r_cur) - cRad * g_wheel_r_vel;
             g_wheel_r_vel += r_acc * sub_dt;
@@ -2414,167 +2433,268 @@ static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp
     float inner_r = 9.6f * u * anim_scale;
     float outer_r = 21.4f * u * anim_scale;
 
-    constexpr int ARC_STEPS = 28;
-    ImVec2 pts[2 * (ARC_STEPS + 1)];
-    ImVec2 in_pts[2 * (ARC_STEPS + 1)];
+    constexpr int ARC_STEPS = 36;
+    ImVec2 pts_outer[2 * (ARC_STEPS + 1)];
+    ImVec2 pts_inner[2 * (ARC_STEPS + 1)];
+
+    // 7 equal fins (51.4286 deg each), uniform 3-4 px transparent radial gaps, 3-4 px look-through rim gutter
+    constexpr float kHalfSlotRad = (180.0f / (float)kWheelFinCount) * (PI_F / 180.0f);
+    const float half_gap_px = clampf(0.17f * u, 1.55f, 2.15f);
+    const float gutter_px   = clampf(0.34f * u, 3.10f, 4.20f);
+    const float outer_bw    = clampf(0.135f * u, 1.25f, 1.55f);
+    const float inner_bw    = clampf(0.095f * u, 0.95f, 1.15f);
 
     auto draw_wedge = [&](int w) {
         int r_id = kWheelSlotRune[w];
-        bool unlocked = open ? (items[w] >= 0) : (r_id >= 0 && r_id < 8 && ((owned >> r_id) & 1u) != 0);
+        bool unlocked = open ? (items[w] >= 0) : (is_combat_rune(r_id) && ((owned >> r_id) & 1u) != 0);
         float ht = unlocked ? g_wheel_hover_t[w] : 0.0f;
         bool is_flashing = unlocked && flash_active && (w == flash_wedge);
-        bool is_equipped_bg = unlocked && (r_id == rnow) && (ht < 0.5f);
         float am = wheel_wedge_angle(w);
-        float half_ang = lerpf(21.65f, 22.15f, ht) * (PI_F / 180.0f);
-        float a0 = am - half_ang;
-        float a1 = am + half_ang;
-        float w_in = lerpf(inner_r, inner_r * 1.025f, ht);
-        float w_out = lerpf(outer_r, outer_r * 1.085f, ht);
-        int npts = build_wedge_poly(pts, cx, cy, w_in, w_out, a0, a1, ARC_STEPS);
 
-        float pad_r = 0.34f * u * anim_scale;
-        float pad_a = 0.85f * (PI_F / 180.0f);
-        int n_in = build_wedge_poly(in_pts, cx, cy, w_in + pad_r, w_out - pad_r, a0 + pad_a, a1 - pad_a, ARC_STEPS);
+        // Tight, refined native pop-out (+3.6% outward lift)
+        float w_in  = lerpf(inner_r, inner_r * 1.012f, ht);
+        float w_out = lerpf(outer_r, outer_r * 1.036f, ht);
+        float gap_px = lerpf(half_gap_px, half_gap_px * 0.88f, ht);
+
+        int npts_o = build_parallel_wedge_poly(pts_outer, cx, cy, w_in, w_out, am, kHalfSlotRad, gap_px, ARC_STEPS);
+        float c_in  = w_in  + gutter_px;
+        float c_out = w_out - gutter_px;
+        int npts_i = build_parallel_wedge_poly(pts_inner, cx, cy, c_in, c_out, am, kHalfSlotRad, gap_px + gutter_px, ARC_STEPS);
 
         if (!unlocked) {
-            dl->AddConcavePolyFilled(pts, npts, col32(10.0f, 15.0f, 17.0f, 52.0f * wheel_a));
-            dl->AddPolyline(pts, npts, col32(0.0f, 0.0f, 0.0f, 95.0f * wheel_a),
-                            ImDrawFlags_Closed, fmaxf(1.0f, 0.12f * u));
-            dl->AddPolyline(in_pts, n_in, col32(205.0f, 212.0f, 200.0f, 44.0f * wheel_a),
-                            ImDrawFlags_Closed, fmaxf(1.0f, 0.10f * u));
+            draw_wedge_gutter_frame(dl, pts_outer, pts_inner, npts_o, col32(10.0f, 14.0f, 17.0f, 42.0f * wheel_a));
+            draw_wedge_glass_core(dl, cx, cy, c_in, c_out, am, kHalfSlotRad, gap_px + gutter_px, ARC_STEPS,
+                                  col32(10.0f, 14.0f, 17.0f, 92.0f * wheel_a),
+                                  col32(10.0f, 14.0f, 17.0f, 74.0f * wheel_a));
+            dl->AddPolyline(pts_outer, npts_o, col32(236.0f, 228.0f, 200.0f, 38.0f * wheel_a), ImDrawFlags_Closed, outer_bw * 0.9f);
+            dl->AddPolyline(pts_inner, npts_i, col32(255.0f, 250.0f, 232.0f, 18.0f * wheel_a), ImDrawFlags_Closed, inner_bw * 0.9f);
             return;
         }
 
-        if (ht < 0.04f) {
-            if (is_equipped_bg) {
-                dl->AddConcavePolyFilled(pts, npts, col32(12.0f, 76.0f, 112.0f, 182.0f * wheel_a));
-                dl->AddPolyline(pts, npts, col32(210.0f, 236.0f, 246.0f, 185.0f * wheel_a),
-                                ImDrawFlags_Closed, fmaxf(1.4f, 0.16f * u));
-            } else {
-                dl->AddConcavePolyFilled(pts, npts, col32(14.0f, 20.0f, 22.0f, 118.0f * wheel_a));
-                dl->AddConcavePolyFilled(in_pts, n_in, col32(6.0f, 10.0f, 12.0f, 82.0f * wheel_a));
-                dl->AddPolyline(pts, npts, col32(0.0f, 0.0f, 0.0f, 175.0f * wheel_a),
-                                ImDrawFlags_Closed, fmaxf(1.2f, 0.15f * u));
-                dl->AddPolyline(in_pts, n_in, col32(204.0f, 212.0f, 198.0f, 82.0f * wheel_a),
-                                ImDrawFlags_Closed, fmaxf(1.0f, 0.11f * u));
-            }
-        } else {
-            dl->AddPolyline(pts, npts, col32(0.0f, 0.0f, 0.0f, 120.0f * ht * wheel_a),
-                            ImDrawFlags_Closed, fmaxf(5.5f, 0.64f * u));
-            float fr = lerpf(10.0f, 18.0f, ht);
-            float fg = lerpf(16.0f, 174.0f, ht);
-            float fb = lerpf(18.0f, 242.0f, ht);
-            float fa = lerpf(155.0f, 212.0f, ht) * wheel_a;
-            dl->AddConcavePolyFilled(pts, npts, col32(fr, fg, fb, fa));
-            if (is_flashing) {
-                dl->AddConcavePolyFilled(pts, npts, col32(255.0f, 248.0f, 212.0f, 185.0f * flash_t * wheel_a));
-            }
-            dl->AddPolyline(pts, npts, col32(246.0f, 222.0f, 122.0f, 252.0f * ht * wheel_a),
-                            ImDrawFlags_Closed, fmaxf(4.0f, 0.46f * u));
-            dl->AddPolyline(in_pts, n_in, col32(255.0f, 250.0f, 224.0f, 195.0f * ht * wheel_a),
-                            ImDrawFlags_Closed, fmaxf(1.2f, 0.14f * u));
-            if (is_flashing) {
-                dl->AddPolyline(pts, npts, col32(255.0f, 250.0f, 216.0f, 255.0f * flash_t * wheel_a),
-                                ImDrawFlags_Closed, fmaxf(4.8f, 0.54f * u));
+        // 1. Narrow look-through gutter under outer border (alpha ~0.24 unselected -> ~0.30 selected)
+        float gut_r = lerpf(10.0f, 18.0f, ht);
+        float gut_g = lerpf(14.0f, 34.0f, ht);
+        float gut_b = lerpf(17.0f, 42.0f, ht);
+        float gut_a = lerpf(62.0f, 76.0f, ht) * wheel_a;
+        draw_wedge_gutter_frame(dl, pts_outer, pts_inner, npts_o, col32(gut_r, gut_g, gut_b, gut_a));
+
+        // 2. Clean translucent obsidian glass core (outer 0.52 -> inner 0.62 unselected; 0.68 Sheikah slate-teal selected)
+        ImU32 core_in  = col32(lerpf(10.0f, 18.0f, ht), lerpf(14.0f, 34.0f, ht), lerpf(17.0f, 42.0f, ht),
+                               lerpf(158.0f, 174.0f, ht) * wheel_a);
+        ImU32 core_out = col32(lerpf(10.0f, 18.0f, ht), lerpf(14.0f, 34.0f, ht), lerpf(17.0f, 42.0f, ht),
+                               lerpf(133.0f, 170.0f, ht) * wheel_a);
+        draw_wedge_glass_core(dl, cx, cy, c_in, c_out, am, kHalfSlotRad, gap_px + gutter_px, ARC_STEPS, core_in, core_out);
+
+        // 3. Very subtle Sheikah glass etching watermark (6-8% opacity only)
+        {
+            float ca0 = am - kHalfSlotRad + (gap_px + gutter_px) / fmaxf(0.5f * (c_in + c_out), 1.0f);
+            float ca1 = am + kHalfSlotRad - (gap_px + gutter_px) / fmaxf(0.5f * (c_in + c_out), 1.0f);
+            if (ca1 > ca0) {
+                draw_fin_swirl_tex(dl, cx, cy, c_in, c_out, ca0, ca1, 20,
+                                   col32(190.0f, 228.0f, 238.0f, lerpf(16.0f, 21.0f, ht) * wheel_a));
             }
         }
 
-        float mid_r = lerpf(w_in, w_out, 0.52f);
+        // Subtle inner cyan/warm radial sheen on selected glass
+        if (ht > 0.02f) {
+            float ca0 = am - kHalfSlotRad + (gap_px + gutter_px) / fmaxf(0.5f * (c_in + c_out), 1.0f);
+            float ca1 = am + kHalfSlotRad - (gap_px + gutter_px) / fmaxf(0.5f * (c_in + c_out), 1.0f);
+            if (ca1 > ca0) {
+                draw_fin_sheen_band(dl, cx, cy, c_in, c_out, ca0, ca1, 24,
+                                    col32(124.0f, 238.0f, 255.0f, 32.0f * ht * wheel_a),
+                                    col32(245.0f, 231.0f, 184.0f, 18.0f * ht * wheel_a));
+            }
+        }
+
+        if (is_flashing) {
+            draw_wedge_glass_core(dl, cx, cy, c_in, c_out, am, kHalfSlotRad, gap_px + gutter_px, ARC_STEPS,
+                                  col32(255.0f, 245.0f, 200.0f, 92.0f * flash_t * wheel_a),
+                                  col32(255.0f, 245.0f, 200.0f, 72.0f * flash_t * wheel_a));
+        }
+
+        // 4. Layered BOTW double-border: crisp outer hairline (1.25-1.5px) + thin inner hairline (1.0px)
+        float obr = lerpf(236.0f, 245.0f, ht);
+        float obg = lerpf(228.0f, 231.0f, ht);
+        float obb = lerpf(200.0f, 184.0f, ht);
+        float oba = lerpf(76.0f,  238.0f, ht) * wheel_a;
+        if (is_flashing) {
+            obr = lerpf(obr, 255.0f, flash_t);
+            obg = lerpf(obg, 248.0f, flash_t);
+            obb = lerpf(obb, 215.0f, flash_t);
+        }
+        if (ht > 0.02f || is_flashing) {
+            float glow_k = fmaxf(ht, is_flashing ? flash_t : 0.0f);
+            dl->AddPolyline(pts_outer, npts_o, col32(124.0f, 238.0f, 255.0f, 24.0f * glow_k * wheel_a),
+                            ImDrawFlags_Closed, outer_bw * 3.6f);
+            dl->AddPolyline(pts_outer, npts_o, col32(obr, obg, obb, 62.0f * glow_k * wheel_a),
+                            ImDrawFlags_Closed, outer_bw * 2.0f);
+        }
+        dl->AddPolyline(pts_outer, npts_o, col32(obr, obg, obb, oba), ImDrawFlags_Closed, outer_bw);
+        dl->AddPolyline(pts_inner, npts_i,
+                        col32(lerpf(255.0f, 245.0f, ht), lerpf(250.0f, 231.0f, ht), lerpf(232.0f, 184.0f, ht),
+                              lerpf(36.0f, 122.0f, ht) * wheel_a),
+                        ImDrawFlags_Closed, inner_bw);
+
+        // 5. Icon hierarchy: unselected 0.78 opacity, selected 1.0 brightness with soft Sheikah glow
+        float mid_r = lerpf(w_in, w_out, 0.50f);
         float ix = cx + cosf(am) * mid_r;
         float iy = cy + sinf(am) * mid_r;
-        float bsz = (outer_r - inner_r) * 0.365f * lerpf(1.0f, 1.10f, ht);
+        float bsz = (outer_r - inner_r) * 0.365f * lerpf(1.0f, 1.08f, ht);
         int ast = AST_RUNE_0 + r_id;
+        if (ht > 0.02f) {
+            dl->AddCircleFilled(ImVec2(ix, iy), bsz * 0.76f, col32(124.0f, 238.0f, 255.0f, 28.0f * ht * wheel_a), 24);
+            if (g_atlas_glow && g_uv_glow[ast].valid) {
+                draw_atlas_quad(dl, g_atlas_glow, g_uv_glow[ast], ix, iy, bsz * 1.20f,
+                                col32(124.0f, 238.0f, 255.0f, 118.0f * ht * wheel_a));
+            }
+        }
         if (g_atlas_sprite && g_uv_sprite[ast].valid) {
             draw_atlas_quad(dl, g_atlas_sprite, g_uv_sprite[ast], ix, iy, bsz,
-                            col32(255.0f, 255.0f, 255.0f, lerpf(242.0f, 255.0f, ht) * wheel_a));
+                            col32(255.0f, 255.0f, 255.0f, lerpf(199.0f, 255.0f, ht) * wheel_a));
         } else {
             const char *lbl = kRuneShort[r_id];
             float lfs = fmaxf(11.0f, bsz * 0.8f);
             ImVec2 ts = botw_font_calc_size(lfs, lbl);
             botw_font_draw_text(dl, ImVec2(ix - ts.x * 0.5f, iy - ts.y * 0.5f), lfs,
-                                col32(255.0f, 255.0f, 255.0f, 235.0f * wheel_a), lbl, false);
+                                col32(255.0f, 255.0f, 255.0f, lerpf(199.0f, 255.0f, ht) * wheel_a), lbl, false);
         }
     };
 
-    int top_w = (active_wedge >= 0 && active_wedge < 8) ? active_wedge : (flash_active ? flash_wedge : -1);
-    for (int w = 0; w < 8; w++) {
+    int top_w = (active_wedge >= 0 && active_wedge < kWheelFinCount) ? active_wedge : (flash_active ? flash_wedge : -1);
+    for (int w = 0; w < kWheelFinCount; w++) {
         if (w != top_w) draw_wedge(w);
     }
-    if (top_w >= 0 && top_w < 8) {
+    if (top_w >= 0 && top_w < kWheelFinCount) {
         draw_wedge(top_w);
     }
 
-    // Clean directional dot riding just inside inner_r (almost touching the fans)
+    // Subtle cream-cyan indicator pips in the 7 radial gaps
+    {
+        float gap_dot_r = 0.5f * (inner_r + outer_r);
+        float dot_sz = fmaxf(1.4f, 0.17f * u * anim_scale);
+        constexpr float kStep = 2.0f * PI_F / (float)kWheelFinCount;
+        for (int k = 0; k < kWheelFinCount; k++) {
+            float div_a = -PI_F * 0.5f + (float)k * kStep;
+            dl->AddCircleFilled(ImVec2(cx + cosf(div_a) * gap_dot_r, cy + sinf(div_a) * gap_dot_r),
+                                dot_sz, col32(220.0f, 232.0f, 218.0f, 96.0f * wheel_a), 12);
+        }
+    }
+
+    // Sleek Sheikah directional chevron + thin curved highlight arc on the inner ring
     if (open && drag_act) {
-        float ind_r = inner_r - 0.85f * u;
-        float px = cx + cosf(drag_ang) * ind_r;
-        float py = cy + sinf(drag_ang) * ind_r;
-        dl->AddCircleFilled(ImVec2(px, py), fmaxf(4.8f, 1.15f * u),
-                            col32(64.0f, 232.0f, 168.0f, 70.0f * wheel_a), 20);
-        dl->AddCircleFilled(ImVec2(px, py), fmaxf(3.0f, 0.68f * u),
-                            col32(64.0f, 232.0f, 168.0f, 240.0f * wheel_a), 20);
-        dl->AddCircleFilled(ImVec2(px, py), fmaxf(1.4f, 0.32f * u),
-                            col32(14.0f, 24.0f, 30.0f, 240.0f * wheel_a), 16);
+        float arc_r = inner_r - 0.55f * u;
+        constexpr int kArcSeg = 14;
+        constexpr float kArcSpan = 14.0f * (PI_F / 180.0f);
+        for (int s = 0; s < kArcSeg; s++) {
+            float t0 = (float)s / (float)kArcSeg;
+            float t1 = (float)(s + 1) / (float)kArcSeg;
+            float env = sinf(0.5f * (t0 + t1) * PI_F);
+            float a0_s = drag_ang + lerpf(-kArcSpan, kArcSpan, t0);
+            float a1_s = drag_ang + lerpf(-kArcSpan, kArcSpan, t1);
+            ImVec2 p0(cx + cosf(a0_s) * arc_r, cy + sinf(a0_s) * arc_r);
+            ImVec2 p1(cx + cosf(a1_s) * arc_r, cy + sinf(a1_s) * arc_r);
+            dl->AddLine(p0, p1, col32(124.0f, 238.0f, 255.0f, 54.0f * env * wheel_a), fmaxf(2.6f, 0.30f * u));
+            dl->AddLine(p0, p1, col32(226.0f, 248.0f, 252.0f, 196.0f * env * wheel_a), fmaxf(1.25f, 0.14f * u));
+        }
+        float tip_r  = inner_r - 0.15f * u;
+        float base_r = inner_r - 0.85f * u;
+        float cs = cosf(drag_ang), sn = sinf(drag_ang);
+        float px_n = -sn, py_n = cs;
+        float half_w = 0.44f * u;
+        ImVec2 tip(cx + cs * tip_r, cy + sn * tip_r);
+        ImVec2 bl(cx + cs * base_r + px_n * half_w, cy + sn * base_r + py_n * half_w);
+        ImVec2 br(cx + cs * base_r - px_n * half_w, cy + sn * base_r - py_n * half_w);
+        dl->AddTriangleFilled(tip, bl, br, col32(236.0f, 249.0f, 252.0f, 232.0f * wheel_a));
+        dl->AddTriangle(tip, bl, br, col32(124.0f, 238.0f, 255.0f, 150.0f * wheel_a), fmaxf(1.0f, 0.10f * u));
     }
 
     int title_rune = -1;
     if (open) {
-        if (sel >= 0 && sel < 8 && items[sel] >= 0) title_rune = items[sel];
-        else if (rnow >= 0 && rnow < 8) title_rune = rnow;
+        if (sel >= 0 && sel < kWheelFinCount && items[sel] >= 0) title_rune = items[sel];
+        else if (is_combat_rune(display_rune)) title_rune = display_rune;
     } else {
         title_rune = g_wheel_last_rune;
     }
-    if (title_rune >= 0 && title_rune < 8) {
+    if (is_combat_rune(title_rune)) {
         const char *name = kRuneFullName[title_rune];
-        float nfs = fmaxf(26.0f, 5.25f * u * anim_scale);
+        float nfs = fmaxf(19.0f, 3.85f * u * anim_scale);
         constexpr float kTitleShear = 0.22f;
         ImVec2 ts = botw_font_calc_size(nfs, name);
         float tx = cx - ts.x * 0.5f - nfs * kTitleShear * 0.45f;
-        float ty = cy + outer_r * 1.20f - ts.y * 0.5f;
+        float cy_lbl = cy + outer_r * 1.18f;
+        float ty = cy_lbl - ts.y * 0.5f;
+
+        // Soft horizontally feathered dark-obsidian gradient strip (0% -> 45% -> 0%) + faint gold/cream hairline
+        float strip_w = fmaxf(ts.x + 14.0f * u, 28.0f * u);
+        float strip_h = ts.y + 1.3f * u;
+        float sx0 = cx - strip_w * 0.5f;
+        float sx1 = cx + strip_w * 0.5f;
+        float sy0 = cy_lbl - strip_h * 0.5f;
+        float sy1 = cy_lbl + strip_h * 0.5f;
+        ImU32 bg_mid  = col32(8.0f, 12.0f, 15.0f, 115.0f * wheel_a);
+        ImU32 bg_edge = col32(8.0f, 12.0f, 15.0f, 0.0f);
+        dl->AddRectFilledMultiColor(ImVec2(sx0, sy0), ImVec2(cx, sy1), bg_edge, bg_mid, bg_mid, bg_edge);
+        dl->AddRectFilledMultiColor(ImVec2(cx, sy0), ImVec2(sx1, sy1), bg_mid, bg_edge, bg_edge, bg_mid);
+
+        ImU32 hl_mid  = col32(245.0f, 231.0f, 184.0f, 72.0f * wheel_a);
+        ImU32 hl_edge = col32(245.0f, 231.0f, 184.0f, 0.0f);
+        dl->AddRectFilledMultiColor(ImVec2(sx0, sy0), ImVec2(cx, sy0 + 1.0f), hl_edge, hl_mid, hl_mid, hl_edge);
+        dl->AddRectFilledMultiColor(ImVec2(cx, sy0), ImVec2(sx1, sy0 + 1.0f), hl_mid, hl_edge, hl_edge, hl_mid);
+        dl->AddRectFilledMultiColor(ImVec2(sx0, sy1 - 1.0f), ImVec2(cx, sy1), hl_edge, hl_mid, hl_mid, hl_edge);
+        dl->AddRectFilledMultiColor(ImVec2(cx, sy1 - 1.0f), ImVec2(sx1, sy1), hl_mid, hl_edge, hl_edge, hl_mid);
+
         botw_font_draw_text(dl, ImVec2(tx, ty), nfs,
                             col32(252, 250, 244, 255.0f * wheel_a),
                             name, false, NULL, 0.0f, kTitleShear, true);
     }
 }
 
-// Textured ~8px Japanese sumi-e calligraphy brush-stroke XP bar flush along the bottom edge
-// with bristled leading tip and soft upward Sheikah cyan-emerald glow.
+// Textured Japanese sumi-e calligraphy brush-stroke XP bar anchored to hud_vp_rect bottom edge
+// so it scales and aligns consistently across all aspect ratios (7:5, 16:9, 16:10, 19.5:9, 20:9, 21:9).
 static void draw_xp_bottom_brush_bar(ImDrawList *dl, float w, float h, float vis_op, const float accent[3]) {
     if (!g_theme.xp_widget) return;
-    float bar_h = 8.0f;
-    float y0 = h - bar_h;
-    float y1 = h;
+    float rx, ry, rw, rh, u;
+    hud_vp_rect(w, h, &rx, &ry, &rw, &rh, &u);
+    float bar_h    = fmaxf(3.5f, 0.48f * u);
+    float bg_h     = fmaxf(2.0f, 0.24f * u);
+    float glow_pad = fmaxf(2.5f, 0.36f * u);
+    float bar_pad  = fmaxf(1.0f, 0.12f * u);
+    float x0 = rx;
+    float x1 = rx + rw;
+    float y1 = ry + rh;
+    float y0 = y1 - bar_h;
     float prog = clampf(g_xp.cur_prog, 0.0f, 1.0f);
-    dl->AddRectFilled(ImVec2(0.0f, h - 4.0f), ImVec2(w, y1), col32(255, 255, 255, 18.0f * vis_op));
+    dl->AddRectFilled(ImVec2(x0, y1 - bg_h), ImVec2(x1, y1), col32(255, 255, 255, 18.0f * vis_op));
 
-    float fill_w = w * prog;
+    float fill_w = rw * prog;
     if (fill_w <= 2.0f) return;
+    float fill_x1 = x0 + fill_w;
 
     auto draw_sumie_strip = [&](const AtlasRect &uv, float sy0, float sy1, ImU32 col) {
         if (!g_atlas_cutout || !uv.valid) return false;
-        float tip_px = fminf(fill_w * 0.45f, 26.0f);
-        float body_end = fill_w - tip_px;
+        float tip_px = fminf(fill_w * 0.45f, fmaxf(12.0f, 1.54f * u));
+        float body_end = x0 + (fill_w - tip_px);
         float u_split = lerpf(uv.u0, uv.u1, 0.90f);
-        if (body_end > 1.0f) {
-            dl->AddImage(g_atlas_cutout, ImVec2(0.0f, sy0), ImVec2(body_end, sy1),
+        if (body_end > x0 + 1.0f) {
+            dl->AddImage(g_atlas_cutout, ImVec2(x0, sy0), ImVec2(body_end, sy1),
                          ImVec2(uv.u0, uv.v0), ImVec2(u_split, uv.v1), col);
         }
-        dl->AddImage(g_atlas_cutout, ImVec2(fmaxf(0.0f, body_end), sy0), ImVec2(fill_w, sy1),
+        dl->AddImage(g_atlas_cutout, ImVec2(fmaxf(x0, body_end), sy0), ImVec2(fill_x1, sy1),
                      ImVec2(u_split, uv.v0), ImVec2(uv.u1, uv.v1), col);
         return true;
     };
 
-    if (!draw_sumie_strip(g_uv_cutout[CUT_XP_GLOW], y0 - 6.0f, y1,
+    if (!draw_sumie_strip(g_uv_cutout[CUT_XP_GLOW], y0 - glow_pad, y1,
                           col32(accent[0], accent[1], accent[2], 165.0f * vis_op))) {
-        dl->AddRectFilledMultiColor(ImVec2(0.0f, y0 - 5.0f), ImVec2(fill_w, y0 + 1.0f),
+        dl->AddRectFilledMultiColor(ImVec2(x0, y0 - glow_pad + 1.0f), ImVec2(fill_x1, y0 + 1.0f),
                                     col32(accent[0], accent[1], accent[2], 0.0f),
                                     col32(accent[0], accent[1], accent[2], 0.0f),
                                     col32(accent[0], accent[1], accent[2], 82.0f * vis_op),
                                     col32(accent[0], accent[1], accent[2], 82.0f * vis_op));
     }
-    if (!draw_sumie_strip(g_uv_cutout[CUT_XP_BAR], y0 - 2.0f, y1,
+    if (!draw_sumie_strip(g_uv_cutout[CUT_XP_BAR], y0 - bar_pad, y1,
                           col32(accent[0], accent[1], accent[2], 242.0f * vis_op))) {
-        dl->AddRectFilled(ImVec2(0.0f, y0), ImVec2(fill_w, y1),
+        dl->AddRectFilled(ImVec2(x0, y0), ImVec2(fill_x1, y1),
                           col32(accent[0], accent[1], accent[2], 230.0f * vis_op));
     }
 }
@@ -2638,16 +2758,7 @@ void custom_hud_reset(void) {
     g_direct_rune_target = -1;
     g_direct_rune_frames = 0;
     g_shield_locked = false;
-    g_slock_down = false;
-    g_slock_fid = 0;
-    g_slock_press_anim = 0.0f;
-    g_ride_btn_down = false;
-    g_ride_btn_fid = 0;
-    g_ride_pulse_until = 0;
-    g_ride_press_anim = 0.0f;
-    g_map_btn_down = false;
-    g_map_btn_fid = 0;
-    g_map_press_anim = 0.0f;
+    memset(g_press_anim, 0, sizeof g_press_anim);
     __atomic_store_n(&g_wheel_want_rune, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_wheel_synced_rune, -1, __ATOMIC_RELEASE);
     g_wheel_commit_rune = -1;
@@ -2656,10 +2767,13 @@ void custom_hud_reset(void) {
     g_cycle_cast_after_sync = false;
     g_cycle_cast_wait_unpause = false;
     g_cycle_cast_t0 = 0;
+    g_cycle_cast_target = -1;
+    g_last_combat_rune = -1;
     g_wheel_flash_wedge = -1;
     g_wheel_flash_t0 = 0;
     g_wheel_flash_until = 0;
     __atomic_store_n(&g_fan_open_atomic, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_wheel_commit_hide_atomic, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bow_equip_req, false, __ATOMIC_RELEASE);
     g_rune_goal = -1;
     g_aiming = false;
@@ -2668,7 +2782,9 @@ void custom_hud_reset(void) {
 }
 
 extern "C" bool custom_hud_rune_fan_open(void) {
-    return __atomic_load_n(&g_fan_open_atomic, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_fan_open_atomic, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_wheel_commit_hide_atomic, __ATOMIC_ACQUIRE) ||
+           (__atomic_load_n(&g_wheel_want_rune, __ATOMIC_ACQUIRE) >= 0);
 }
 
 extern "C" bool custom_hud_take_bow_equip_req(void) {
@@ -2742,31 +2858,119 @@ bool custom_hud_draw_close_icon(ImDrawList *dl, float cx, float cy, float r, ImU
     return true;
 }
 
-bool custom_hud_draw_scope_button(ImDrawList *dl, float cx, float cy, float r, bool is_capture, bool pressed, float vis_op) {
+bool custom_hud_draw_scope_button(ImDrawList *dl, float cx, float cy, float r, int kind, bool pressed, float vis_op) {
     if (!dl) return false;
     load_atlases_once();
-    int icon_ast = is_capture ? AST_ACTION_CAPTURE : AST_ACTION_PIN;
-    int cut_id   = is_capture ? CUT_CAPTURE : CUT_PIN;
+    int icon_ast = AST_ACTION_PIN;
+    int cut_id   = CUT_PIN;
+    float icon_scale = 1.02f;
+    bool no_outer_ring = false;
+    if (kind == 1) {
+        icon_ast = AST_ACTION_CAPTURE;
+        cut_id = CUT_CAPTURE;
+        icon_scale = 0.96f;
+    } else if (kind == 2) {
+        icon_ast = AST_ACTION_SELFIE;
+        cut_id = CUT_SELFIE;
+        icon_scale = 0.96f;
+    } else if (kind == 3) {
+        icon_ast = AST_MENU_CLOTH;
+        cut_id = -1;
+        icon_scale = 1.14f;
+        no_outer_ring = true;
+    }
     if (!g_atlas_sprite || !g_uv_sprite[icon_ast].valid) return false;
 
     float pt = pressed ? 1.0f : 0.0f;
     float draw_r = r * (1.0f + 0.06f * pt);
-    // Cyan-blue Sheikah enso aura for Scope Pin; luminous cyan-emerald for Camera Capture
-    float rgb[3] = {
-        is_capture ? 72.0f : 69.0f,
-        is_capture ? 234.0f : 198.0f,
-        is_capture ? 186.0f : 255.0f,
-    };
+    float rgb[3] = { g_accent_rgb[0], g_accent_rgb[1], g_accent_rgb[2] };
+    if (rgb[0] + rgb[1] + rgb[2] < 1.0f) {
+        rgb[0] = 42.0f; rgb[1] = 224.0f; rgb[2] = 200.0f;
+    }
     HudBtnGeom bg_geom = {cx, cy, draw_r, true, 1.0f, 1.0f};
-    bool has_cut = (g_atlas_cutout && g_uv_cutout[cut_id].valid);
-    ImTextureID rtex = has_cut ? g_atlas_cutout : g_atlas_sprite;
-    const AtlasRect &ruv = has_cut ? g_uv_cutout[cut_id] : g_uv_sprite[AST_RING_SMALL];
-    ImTextureID gtex = g_atlas_glow;
-    const AtlasRect &guv = g_uv_glow[AST_RING_SMALL];
+    ImTextureID rtex = 0;
+    AtlasRect ruv = {};
+    if (!no_outer_ring) {
+        bool has_cut = (cut_id >= 0 && g_atlas_cutout && g_uv_cutout[cut_id].valid);
+        rtex = has_cut ? g_atlas_cutout : g_atlas_sprite;
+        ruv  = has_cut ? g_uv_cutout[cut_id] : g_uv_sprite[AST_RING_SMALL];
+    }
+    ImTextureID gtex = pressed ? g_atlas_glow : 0;
+    const AtlasRect &guv = g_uv_glow[no_outer_ring ? icon_ast : AST_RING_SMALL];
     draw_organic_button(dl, bg_geom, rtex, ruv, gtex, guv, icon_ast, pt, vis_op,
-                        rgb, rgb, false, 0.0f, false, is_capture ? 0.96f : 1.02f,
-                        0.45f, true, is_capture ? 0.72f : 0.68f);
+                        rgb, rgb, false, 0.0f, false, icon_scale,
+                        0.0f, pressed, pressed ? 0.55f : 0.0f);
     return true;
+}
+
+void custom_hud_joystick_rest(float w, float h, float *cx, float *cy, float *r) {
+    compute_joystick_rest(w, h, cx, cy, r);
+}
+
+void custom_hud_draw_scope_joystick(ImDrawList *dl, ImVec2 display, bool stick_on,
+                                    float scx, float scy, float skx, float sky, float vis_op) {
+    if (!dl) return;
+    load_atlases_once();
+    float jx0, jy0, jR;
+    compute_joystick_rest(display.x, display.y, &jx0, &jy0, &jR);
+    float cx = stick_on ? scx : jx0;
+    float cy = stick_on ? scy : jy0;
+    float kx = stick_on ? skx : cx;
+    float ky = stick_on ? sky : cy;
+    float dx = kx - cx, dy = ky - cy;
+    float d = sqrtf(dx * dx + dy * dy);
+    if (d > jR && d > 1e-4f) {
+        kx = cx + dx * (jR / d);
+        ky = cy + dy * (jR / d);
+        dx = kx - cx; dy = ky - cy; d = jR;
+    }
+    float stick_act = stick_on ? 1.0f : 0.0f;
+    float jr = lerpf(g_accent_rgb[0], fminf(255.0f, g_accent_rgb[0] * 1.15f + 22.0f), stick_act);
+    float jg = lerpf(g_accent_rgb[1], fminf(255.0f, g_accent_rgb[1] * 1.15f + 22.0f), stick_act);
+    float jb = lerpf(g_accent_rgb[2], fminf(255.0f, g_accent_rgb[2] * 1.15f + 22.0f), stick_act);
+
+    if (stick_on && d > jR * 0.12f) {
+        float ang = atan2f(dy, dx);
+        float str = clampf(d / jR, 0.25f, 1.0f);
+        const int seg = 14;
+        const float half_cone = 0.58f;
+        float r_mid = jR * 0.62f, r_rim = jR * 0.98f;
+        ImU32 c_center = col32(jr, jg, jb, 10.0f * str * vis_op);
+        for (int i = 0; i < seg; i++) {
+            float a0 = ang + lerpf(-half_cone, half_cone, (float)i / (float)seg);
+            float a1 = ang + lerpf(-half_cone, half_cone, (float)(i + 1) / (float)seg);
+            float w0 = 1.0f - powf(fabsf(((float)i / (float)seg) * 2.0f - 1.0f), 1.6f);
+            float w1 = 1.0f - powf(fabsf(((float)(i + 1) / (float)seg) * 2.0f - 1.0f), 1.6f);
+            ImVec2 p_c(cx, cy);
+            ImVec2 m0(cx + cosf(a0) * r_mid, cy + sinf(a0) * r_mid);
+            ImVec2 m1(cx + cosf(a1) * r_mid, cy + sinf(a1) * r_mid);
+            ImVec2 o0(cx + cosf(a0) * r_rim, cy + sinf(a0) * r_rim);
+            ImVec2 o1(cx + cosf(a1) * r_rim, cy + sinf(a1) * r_rim);
+            dl->AddTriangleFilled(p_c, m0, m1, c_center);
+            dl->AddQuadFilled(m0, o0, o1, m1,
+                              col32(jr, jg, jb, (24.0f + 78.0f * 0.5f * (w0 + w1)) * str * vis_op));
+        }
+        dl->PathArcTo(ImVec2(cx, cy), jR * 0.99f, ang - 0.50f, ang + 0.50f, 16);
+        dl->PathStroke(col32(jr, jg, jb, 235.0f * str * vis_op), 0, fmaxf(2.6f, jR * 0.045f));
+    }
+    if (g_atlas_hires && g_uv_hires[HI_BORDER_JOYSTICK_GLOW].valid) {
+        float ga = (0.08f + 0.28f * stick_act) * vis_op;
+        draw_atlas_quad(dl, g_atlas_hires, g_uv_hires[HI_BORDER_JOYSTICK_GLOW], cx, cy, jR * 1.15f,
+                        col32(jr, jg, jb, 255.0f * ga));
+    }
+    if (g_atlas_hires && g_uv_hires[HI_BORDER_JOYSTICK].valid) {
+        draw_atlas_quad(dl, g_atlas_hires, g_uv_hires[HI_BORDER_JOYSTICK], cx, cy, jR * 1.12f,
+                        col32(jr, jg, jb, (206.0f + 49.0f * stick_act) * vis_op));
+    } else {
+        dl->AddCircle(ImVec2(cx, cy), jR, col32(jr, jg, jb, 208.0f * vis_op), 48, 1.8f);
+    }
+    float kr = fmaxf(12.0f, jR * 0.30f);
+    if (g_atlas_cutout && g_uv_cutout[CUT_KNOB].valid) {
+        draw_atlas_quad(dl, g_atlas_cutout, g_uv_cutout[CUT_KNOB], kx, ky, kr * 1.25f,
+                        col32(236.0f, 240.0f, 244.0f, (202.0f + 40.0f * stick_act) * vis_op));
+    } else {
+        dl->AddCircleFilled(ImVec2(kx, ky), kr, col32(228.0f, 232.0f, 236.0f, 185.0f * vis_op), 32);
+    }
 }
 
 static void rune_fan_auto_activate_locked(int chosen, int start_rune, uint64_t now) {
@@ -2866,75 +3070,6 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
         if (g_fingers[i].id == e->tfinger.fingerID) { f = i; break; }
     }
 
-            // Dynamic Ride Gas/Horse Dash & Divine Beast/Castle Map buttons — isolated touch handling
-    {
-        SDL_FingerID _efid = e->tfinger.fingerID;
-        if (e->type == SDL_EVENT_FINGER_DOWN && !g_fan_open && !framepace_paused()) {
-            float _rx, _ry, _rr; bool _rvis;
-            ride_btn_geom_from_crouch(btns[SLOT_CROUCH], &_rx, &_ry, &_rr, &_rvis);
-            if (_rvis) {
-                float _dx = x - _rx, _dy = y - _ry;
-                if (_dx * _dx + _dy * _dy <= (_rr * 1.22f) * (_rr * 1.22f)) {
-                    g_ride_btn_down = true;
-                    g_ride_btn_fid = _efid;
-                    g_ride_pulse_until = (now) + 95;
-                    pthread_mutex_unlock(&g_lock); return true;
-                }
-            }
-            float _mx, _my, _mr; bool _mvis;
-            map_btn_geom_from_menu(btns[SLOT_MENU_HELMET], btns[SLOT_MENU_CLOTH], btns[SLOT_SHIELD],
-                                   &_mx, &_my, &_mr, &_mvis);
-            if (_mvis) {
-                float _dx = x - _mx, _dy = y - _my;
-                if (_dx * _dx + _dy * _dy <= (_mr * 1.25f) * (_mr * 1.25f)) {
-                    g_map_btn_down = true;
-                    g_map_btn_fid = _efid;
-                    pulse_button_locked(TB_MINUS, now, PULSE_MS);
-                    pthread_mutex_unlock(&g_lock); return true;
-                }
-            }
-        } else if (g_ride_btn_down && _efid == g_ride_btn_fid) {
-            if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
-                g_ride_btn_down = false;
-                g_ride_btn_fid = 0;
-            }
-            pthread_mutex_unlock(&g_lock); return true;
-        } else if (g_map_btn_down && _efid == g_map_btn_fid) {
-            if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
-                g_map_btn_down = false;
-                g_map_btn_fid = 0;
-            }
-            pthread_mutex_unlock(&g_lock); return true;
-        }
-    }
-    // Permanent Shield Lock (ZL Toggle) button — isolated touch handling (0ms combat response)
-    {
-        SDL_FingerID _sfid = e->tfinger.fingerID;
-        if (e->type == SDL_EVENT_FINGER_DOWN && !g_fan_open && !framepace_paused()) {
-            float _sx, _sy, _sr; bool _svis;
-            shield_lock_geom_from_shield(btns[SLOT_SHIELD], &_sx, &_sy, &_sr, &_svis);
-            if (_svis) {
-                float _dx = x - _sx, _dy = y - _sy;
-                if (_dx * _dx + _dy * _dy <= (_sr * 1.18f) * (_sr * 1.18f)) {
-                    g_slock_down = true;
-                    g_slock_fid = _sfid;
-                    if (g_shield_locked) {
-                        g_shield_locked = false;
-                    } else if (shield_lock_allowed_locked()) {
-                        g_shield_locked = true;
-                        g_sprint_locked = false;  // Guard lock cleanly cancels Sprint Lock
-                    }
-                    pthread_mutex_unlock(&g_lock); return true;
-                }
-            }
-        } else if (g_slock_down && _sfid == g_slock_fid) {
-            if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
-                g_slock_down = false;
-                g_slock_fid = 0;
-            }
-            pthread_mutex_unlock(&g_lock); return true;
-        }
-    }
     if (e->type == SDL_EVENT_FINGER_DOWN && f < 0 && g_nfingers < 10) {
         int best_slot = -1;
         float best_d2 = 1e30f;
@@ -3040,22 +3175,25 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
                 }
             }
         } else if (ctl_slot == SLOT_CYCLE) {
-            if ((g_runes_owned & (1u << 6)) != 0 && fs_aoc_image() != nullptr) {
+            if ((g_runes_owned & (1u << 6)) != 0 && fs_aoc_image() != nullptr && !g_game.is_riding_bike) {
                 if (g_rune_now == 6) {
                     pulse_button_locked(TB_L, now, 115);
                 } else {
-                    // Native C 1-tick sync to Master Cycle Zero (rune 6) -> zero fake stick flicks
+                    // Native C 1-tick sync to Master Cycle Zero (rune 6) -> leave BOTW on rune 6 for full summon
                     g_rune_goal = -1;
                     g_goal_steps = 0;
                     g_rune_auto_cast = false;
                     g_wheel_commit_rune = 6;
-                    g_wheel_commit_until = now + 380;
+                    g_wheel_commit_until = now + 750;
                     g_wheel_commit_synced_at = 0;
                     g_cycle_cast_after_sync = true;
                     g_cycle_cast_wait_unpause = false;
+                    g_cycle_cast_ready_at = 0;
+                    g_cycle_cast_target = 6;
+                    __atomic_store_n(&g_wheel_commit_hide_atomic, true, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_wheel_synced_rune, -1, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_wheel_want_rune, 6, __ATOMIC_RELEASE);
-                    g_picker_grace_until = now + 420;
+                    g_picker_grace_until = now + 800;
                 }
                 g_rune_active_mode = false;
                 g_rune_active_idx = -1;
@@ -3066,8 +3204,22 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
             fs.bit = -1;
         } else if (ctl_slot == SLOT_JUMP && g_game.magnesis_grabbing) {
             fs.bit = TB_UP;    // Magnesis Push Farther (ONLY while gripping metal — zero Rune bar popup!)
+        } else if (ctl_slot == SLOT_CROUCH && g_game.is_riding) {
+            fs.is_ride_gas = true;
+            fs.bit = TB_A;     // Bike Gas (hold) / Horse Dash (tap/hold)
         } else if (ctl_slot == SLOT_CROUCH && (g_game.magnesis_grabbing || (g_rune_active_mode && g_rune_active_idx == 4))) {
             fs.bit = TB_DOWN;  // Magnesis Pull Closer (gripping metal) or Cryonis Aim Underfoot
+        } else if (ctl_slot == SLOT_SHIELD_LOCK) {
+            if (g_shield_locked) {
+                g_shield_locked = false;
+            } else if (shield_lock_allowed_locked()) {
+                g_shield_locked = true;
+                g_sprint_locked = false;  // Guard lock cleanly cancels Sprint Lock
+            }
+            fs.bit = -1;
+        } else if (ctl_slot == SLOT_DYNAMIC_MAP) {
+            pulse_button_locked(TB_MINUS, now, PULSE_MS);
+            fs.bit = -1;
         } else if (ctl_slot >= 0) {
             fs.bit = slot_to_default_bit(ctl_slot);
         }
@@ -3279,43 +3431,81 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
                 if (!fs_up.suppressed) {
                     if (!fs_up.wheel && !cancelled) {
                         bool slate_aim = g_rune_active_mode && g_rune_active_idx >= 2 && g_rune_active_idx <= 7;
-                        if (g_game.is_riding && !g_game.is_riding_bike) {
+                        if (g_game.is_riding_bike) {
+                            // Safely ignored while riding Master Cycle Zero (casting paused until dismount)
+                        } else if (g_game.is_riding && !g_game.is_riding_bike) {
                             if (now - fs_up.t0 < 60) pulse_button_locked(TB_L, now, PULSE_MS);
                         } else if (g_game.magnesis_grabbing) {
                             pulse_button_locked(TB_B, now, 120);
                         } else if (slate_aim) {
                             pulse_button_locked(TB_A, now, 110);
+                        } else if (g_rune_now == 6) {
+                            // Safety guard: switch BOTW from rune 6 back to g_last_combat_rune first, then fire TB_L
+                            if (is_combat_rune(g_last_combat_rune)) {
+                                g_rune_goal = -1;
+                                g_goal_steps = 0;
+                                g_rune_auto_cast = false;
+                                g_wheel_commit_rune = g_last_combat_rune;
+                                g_wheel_commit_until = now + 380;
+                                g_wheel_commit_synced_at = 0;
+                                g_cycle_cast_after_sync = true;
+                                g_cycle_cast_wait_unpause = false;
+                                g_cycle_cast_target = g_last_combat_rune;
+                                __atomic_store_n(&g_wheel_commit_hide_atomic, true, __ATOMIC_RELEASE);
+                                __atomic_store_n(&g_wheel_synced_rune, -1, __ATOMIC_RELEASE);
+                                __atomic_store_n(&g_wheel_want_rune, g_last_combat_rune, __ATOMIC_RELEASE);
+                                g_picker_grace_until = now + 800;
+                            }
                         } else {
                             pulse_button_locked(TB_L, now, PULSE_MS);
                         }
                     } else if (fs_up.wheel && g_fan_open && !cancelled) {
-                        // True Native C Instant Rune Equip: direct GDT write (0xa439d800), ZERO post-release pause or fake flicks
                         fan_update_locked(x, y, fs_up.sx, fs_up.sy);
-                        if (g_fan_sel >= 0 && g_fan_sel < 8 && g_fan_items[g_fan_sel] >= 0) {
+                        if (g_fan_sel >= 0 && g_fan_sel < kWheelFinCount && g_fan_items[g_fan_sel] >= 0) {
                             g_wheel_flash_wedge = g_fan_sel;
                             g_wheel_flash_t0 = now;
                             g_wheel_flash_until = now + 135;
-                            // audio_ui_sfx_trigger(2, g_fan_sel); (disabled: using pure vanilla BOTW SFX)
-                        }
-                        int chosen = (g_fan_sel >= 0 && g_fan_sel < 8 && g_fan_items[g_fan_sel] >= 0)
-                                     ? g_fan_items[g_fan_sel] : g_rune_now;
-                        if (chosen >= 0 && chosen < 8) {
-                            g_direct_rune_target = -1;
-                            g_direct_rune_frames = 0;
-                            g_rune_goal = -1;
-                            g_goal_steps = 0;
-                            g_rune_auto_cast = false;
-                            int synced = __atomic_load_n(&g_wheel_synced_rune, __ATOMIC_ACQUIRE);
-                            if (chosen != g_rune_now && synced != chosen) {
-                                // Ultra-fast flick before MainShortCut finished opening: hold TB_UP briefly until native C applies it
-                                g_wheel_commit_rune = chosen;
-                                g_wheel_commit_until = now + 260;
-                                __atomic_store_n(&g_wheel_want_rune, chosen, __ATOMIC_RELEASE);
-                                g_picker_grace_until = now + 280;
-                            } else {
-                                g_wheel_commit_rune = -1;
-                                g_wheel_commit_until = 0;
-                                __atomic_store_n(&g_wheel_want_rune, -1, __ATOMIC_RELEASE);
+                            int chosen = g_fan_items[g_fan_sel];
+                            if (is_combat_rune(chosen)) {
+                                g_last_combat_rune = chosen;
+                                g_direct_rune_target = -1;
+                                g_direct_rune_frames = 0;
+                                g_rune_goal = -1;
+                                g_goal_steps = 0;
+                                g_rune_auto_cast = false;
+                                if (!g_game.is_riding_bike) {
+                                    // On foot: silently equip selected combat rune onto SLOT_ABILITY (NO auto-cast TB_L)
+                                    if (chosen != g_rune_now) {
+                                        g_wheel_commit_rune = chosen;
+                                        g_wheel_commit_until = now + 380;
+                                        g_wheel_commit_synced_at = 0;
+                                        g_cycle_cast_after_sync = false;
+                                        g_cycle_cast_wait_unpause = false;
+                                        g_cycle_cast_target = -1;
+                                        __atomic_store_n(&g_wheel_commit_hide_atomic, true, __ATOMIC_RELEASE);
+                                        __atomic_store_n(&g_wheel_synced_rune, -1, __ATOMIC_RELEASE);
+                                        __atomic_store_n(&g_wheel_want_rune, chosen, __ATOMIC_RELEASE);
+                                        g_picker_grace_until = now + 800;
+                                    } else {
+                                        g_wheel_commit_rune = -1;
+                                        g_wheel_commit_until = 0;
+                                        g_wheel_commit_synced_at = 0;
+                                        g_cycle_cast_after_sync = false;
+                                        g_cycle_cast_wait_unpause = false;
+                                        g_cycle_cast_t0 = 0;
+                                        g_cycle_cast_target = -1;
+                                        __atomic_store_n(&g_wheel_want_rune, -1, __ATOMIC_RELEASE);
+                                    }
+                                } else {
+                                    // On bike: pre-select g_last_combat_rune for dismount without casting TB_L
+                                    g_wheel_commit_rune = -1;
+                                    g_wheel_commit_until = 0;
+                                    g_wheel_commit_synced_at = 0;
+                                    g_cycle_cast_after_sync = false;
+                                    g_cycle_cast_wait_unpause = false;
+                                    g_cycle_cast_target = -1;
+                                    __atomic_store_n(&g_wheel_want_rune, -1, __ATOMIC_RELEASE);
+                                }
                             }
                         }
                         g_fan_cursor_place = -1;
@@ -3398,6 +3588,18 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
     g_hud_now_ms = now;
     inspect_fast_combat_state(now);
     g_rune_now = gdt_rune(&g_runes_owned);
+    if (is_combat_rune(g_rune_now) && ((g_runes_owned >> g_rune_now) & 1u) != 0) {
+        g_last_combat_rune = g_rune_now;
+    } else if (!is_combat_rune(g_last_combat_rune) || ((g_runes_owned >> g_last_combat_rune) & 1u) == 0) {
+        g_last_combat_rune = -1;
+        for (int w = 0; w < kWheelFinCount; w++) {
+            int r = kWheelSlotRune[w];
+            if (is_combat_rune(r) && ((g_runes_owned >> r) & 1u) != 0) {
+                g_last_combat_rune = r;
+                break;
+            }
+        }
+    }
     bool prev_fan_open = g_fan_open;
     g_fan_open = false;
 
@@ -3420,9 +3622,9 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
             }
             bool start = !fs.wheel && (now - fs.t0 >= POWER_HOLD_MS);
             if (start) fs.wheel = true;
-            if (fs.wheel && g_rune_now >= 0 && g_rune_goal < 0 && g_runes_owned != 0) {
+            if (fs.wheel && g_rune_now >= 0 && g_rune_goal < 0 && (g_runes_owned & ~(1u << 6)) != 0) {
                 g_direct_rune_target = -1; g_direct_rune_frames = 0;
-                        g_fan_open = true;
+                g_fan_open = true;
                 b |= 1ull << TB_UP;  // Immediate native pause=4 freeze while custom Rune Wheel is open
                 fan_update_locked(fs.x, fs.y, fs.sx, fs.sy);
             } else if (fs.wheel && g_rune_now < 0) {
@@ -3499,9 +3701,15 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
         if (s == SLOT_JUMP && fs.bit == TB_UP && (framepace_paused() || !g_game.magnesis_grabbing)) {
             fs.suppressed = true; fs.bit = -1; continue;
         }
-        if (s == SLOT_CROUCH && fs.bit == TB_DOWN &&
+        if (s == SLOT_CROUCH && !fs.is_ride_gas && fs.bit == TB_DOWN &&
             !g_game.magnesis_grabbing && !(g_rune_active_mode && g_rune_active_idx == 4)) {
             fs.suppressed = true; fs.bit = -1; continue;
+        }
+        if (s == SLOT_CROUCH && fs.is_ride_gas && !g_game.is_riding) {
+            fs.suppressed = true; continue;
+        }
+        if (s == SLOT_BIKE_BRAKE && !g_game.is_riding_bike) {
+            fs.suppressed = true; continue;
         }
         if (fs.bit >= 0 && fs.bit < 16) b |= 1ull << fs.bit;
     }
@@ -3551,18 +3759,21 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
             }
         }
     }
+    __atomic_store_n(&g_wheel_commit_hide_atomic, (g_wheel_commit_rune >= 0 || g_rune_goal >= 0), __ATOMIC_RELEASE);
     bool wheel_commit_active = false;
     if (g_wheel_commit_rune >= 0) {
         int synced = __atomic_load_n(&g_wheel_synced_rune, __ATOMIC_ACQUIRE);
         if (synced == g_wheel_commit_rune) {
             if (g_wheel_commit_synced_at == 0) g_wheel_commit_synced_at = now;
-            if (g_cycle_cast_after_sync && (now - g_wheel_commit_synced_at) < 48) {
+            if (g_cycle_cast_after_sync && (now - g_wheel_commit_synced_at) < 65) {
                 wheel_commit_active = true;
                 __atomic_store_n(&g_wheel_want_rune, g_wheel_commit_rune, __ATOMIC_RELEASE);
             } else {
-                if (g_wheel_commit_rune == 6 && g_cycle_cast_after_sync) {
+                if (g_cycle_cast_after_sync) {
                     g_cycle_cast_wait_unpause = true;
                     g_cycle_cast_t0 = now;
+                    g_cycle_cast_ready_at = 0;
+                    g_cycle_cast_target = g_wheel_commit_rune;
                 }
                 g_wheel_commit_rune = -1;
                 g_wheel_commit_until = 0;
@@ -3582,12 +3793,19 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
         }
     }
     if (g_cycle_cast_wait_unpause) {
-        if (now - g_cycle_cast_t0 > 1200) {
+        uint32_t tmp_owned = 0; int live_rune = gdt_rune(&tmp_owned);
+        if (live_rune >= 0 && live_rune < 8) g_rune_now = live_rune;
+        if (now - g_cycle_cast_t0 > 1400) {
             g_cycle_cast_wait_unpause = false;
-        } else if (!framepace_paused() && (now - g_cycle_cast_t0 >= 70)) {
-            g_cycle_cast_wait_unpause = false;
-            if (g_rune_now == 6) {
-                pulse_button_locked(TB_L, now, 115);
+            g_cycle_cast_ready_at = 0;
+            g_cycle_cast_target = -1;
+        } else if (!framepace_paused() && g_cycle_cast_target >= 0 && g_rune_now == g_cycle_cast_target) {
+            if (g_cycle_cast_ready_at == 0) g_cycle_cast_ready_at = now;
+            if (now - g_cycle_cast_ready_at >= 110) {
+                g_cycle_cast_wait_unpause = false;
+                g_cycle_cast_ready_at = 0;
+                g_cycle_cast_target = -1;
+                pulse_button_locked(TB_L, now, 140);
             }
         }
     }
@@ -3606,16 +3824,6 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
         }
         if (g_shield_locked && !slock_picker_or_wheel && !framepace_paused()) {
             b |= 1ull << TB_ZL;
-        }
-    }
-    // Dynamic Ride Gas (hold TB_A) / Horse Dash (tap/pulse TB_A)
-    {
-        if (!g_game.is_riding) {
-            g_ride_btn_down = false;
-            g_ride_btn_fid = 0;
-            g_ride_pulse_until = 0;
-        } else if (!framepace_paused() && (g_ride_btn_down || now < g_ride_pulse_until)) {
-            b |= 1ull << TB_A;
         }
     }
     *buttons_inout = b;
@@ -3808,7 +4016,7 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
     uint32_t pressed_mask = 0;
     bool stick_on, sprint_locked, sprint_allowed, fan_open, bow_mode, melee_held, bow_drawing;
     bool throw_held, melee_throw_held, rune_active_mode, bomb_in_hand, bomb_armed, cancel_was_drop;
-    int rune_now = -1, rune_active_idx = -1;
+    int rune_now = -1, last_combat_rune = -1, rune_active_idx = -1;
     float stick_cx, stick_cy, stick_kx, stick_ky;
     uint64_t sword_t0, cancel_flash_until;
     InteractRipple ripples[6];
@@ -3833,6 +4041,7 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
     fan_open = g_fan_open;
     bow_mode = g_bow_mode;
     rune_now = g_rune_now;
+    last_combat_rune = g_last_combat_rune;
     rune_active_mode = g_rune_active_mode;
     rune_active_idx = g_rune_active_idx;
     bomb_in_hand = g_bomb_in_hand;
@@ -3849,9 +4058,9 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
     //  - SLOT_THROW: Grounded Melee Mode with equipped melee weapon & free hands
     bool slate_rune_aim = rune_active_mode && rune_active_idx >= 2 && rune_active_idx <= 7;
     bool cancel_active = bow_drawing || throw_held || slate_rune_aim || bomb_in_hand || (now_ms < cancel_flash_until);
-    bool drop_active = ((!bow_drawing && !throw_held &&
+    bool drop_active = (!bow_drawing && !throw_held &&
                         (bomb_in_hand || g_game.is_carrying || g_game.is_climbing || g_game.is_gliding)) ||
-                       (now_ms < g_drop_flash_until)) || g_game.is_riding_bike;
+                       (now_ms < g_drop_flash_until);
     bool carry_or_bomb = bomb_in_hand || g_game.is_carrying;
     bool can_throw_carry = carry_or_bomb && !g_game.is_climbing && !g_game.is_gliding &&
                            !g_game.is_swimming && !g_game.is_riding;
@@ -4165,16 +4374,20 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
 
     // 4. Right-Side Arc Buttons with pre-masked cutout rings + pure white inner icons
     {
-        bool mag_pull = g_game.magnesis_grabbing && g_uv_sprite[AST_ACTION_PULL].valid;
-        bool cryo_uf  = !mag_pull && (rune_active_mode && rune_active_idx == 4 && g_uv_sprite[AST_ACTION_UNDERFOOT].valid);
-        int c_cut = mag_pull ? CUT_PULL : (cryo_uf ? CUT_UNDERFOOT : CUT_CROUCH);
-        int c_ast = mag_pull ? AST_ACTION_PULL : (cryo_uf ? AST_ACTION_UNDERFOOT : AST_CROUCH);
+        bool is_ride = g_game.is_riding;
+        bool is_bike = g_game.is_riding_bike;
+        bool mag_pull = !is_ride && g_game.magnesis_grabbing && g_uv_sprite[AST_ACTION_PULL].valid;
+        bool cryo_uf  = !is_ride && !mag_pull && (rune_active_mode && rune_active_idx == 4 && g_uv_sprite[AST_ACTION_UNDERFOOT].valid);
+        int c_cut = is_ride ? (is_bike ? CUT_BIKE_GAS : CUT_HORSE_DASH) : (mag_pull ? CUT_PULL : (cryo_uf ? CUT_UNDERFOOT : CUT_CROUCH));
+        int c_ast = is_ride ? (is_bike ? AST_BIKE_GAS : AST_HORSE_DASH) : (mag_pull ? AST_ACTION_PULL : (cryo_uf ? AST_ACTION_UNDERFOOT : AST_CROUCH));
+        float cp_t = g_press_anim[SLOT_CROUCH];
         auto rc = ring_for(c_cut);
         draw_organic_button(dl, btns[SLOT_CROUCH], rc.first, rc.second,
                             g_atlas_glow, g_uv_glow[AST_RING_SMALL], c_ast,
-                            g_press_anim[SLOT_CROUCH], vis_op, g_accent_rgb, g_accent_rgb,
-                            false, 0.0f, false, (mag_pull || cryo_uf) ? 1.0f : 1.02f,
-                            (mag_pull || cryo_uf) ? 0.30f : 0.0f);
+                            cp_t, vis_op, g_accent_rgb, g_accent_rgb,
+                            false, 0.0f, false, is_ride ? 0.96f : ((mag_pull || cryo_uf) ? 1.0f : 1.02f),
+                            (mag_pull || cryo_uf) ? 0.30f : (is_ride && cp_t > 0.05f ? 0.35f : 0.0f),
+                            is_ride && cp_t > 0.05f, cp_t * 0.50f);
     }
     {
         bool mag_push = g_game.magnesis_grabbing && g_uv_sprite[AST_ACTION_PUSH].valid;
@@ -4185,25 +4398,29 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
                             false, 0.0f, false, 1.0f, mag_push ? 0.30f : 0.0f);
     }
     {
-        bool show_soothe = g_game.is_riding && !g_game.is_riding_bike && !fan_open && g_uv_sprite[AST_ACTION_SOOTHE].valid;
-        bool show_det = !show_soothe && !fan_open && bomb_armed && (rune_now == 0 || rune_now == 1);
-        bool valid_rune = (rune_now >= 0 && rune_now < 8 &&
-                           ((g_runes_owned >> rune_now) & 1u) != 0 &&
-                           g_uv_sprite[AST_RUNE_0 + rune_now].valid);
-        int det_ico = (AST_RUNE_0 + rune_now);
+        bool riding_bike = g_game.is_riding_bike;
+        int ab_rune = is_combat_rune(last_combat_rune) ? last_combat_rune
+                                                       : (is_combat_rune(rune_now) ? rune_now : -1);
+        bool show_soothe = g_game.is_riding && !riding_bike && !fan_open && g_uv_sprite[AST_ACTION_SOOTHE].valid;
+        bool show_det = !show_soothe && !riding_bike && !fan_open && bomb_armed && (ab_rune == 0 || ab_rune == 1);
+        bool valid_rune = (is_combat_rune(ab_rune) &&
+                           ((g_runes_owned >> ab_rune) & 1u) != 0 &&
+                           g_uv_sprite[AST_RUNE_0 + ab_rune].valid);
+        int det_ico = (valid_rune ? (AST_RUNE_0 + ab_rune) : -1);
         int ability_ast = show_soothe ? AST_ACTION_SOOTHE :
-                          (show_det && g_uv_sprite[det_ico].valid) ? det_ico :
-                          (valid_rune ? (AST_RUNE_0 + rune_now) : AST_ACTION_ABILITY);
-        int ability_cut = show_soothe ? CUT_SOOTHE : (valid_rune ? (CUT_RUNE_0 + rune_now) : CUT_ABILITY);
+                          (show_det && det_ico >= 0 && g_uv_sprite[det_ico].valid) ? det_ico :
+                          (valid_rune ? (AST_RUNE_0 + ab_rune) : AST_ACTION_ABILITY);
+        int ability_cut = show_soothe ? CUT_SOOTHE : (valid_rune ? (CUT_RUNE_0 + ab_rune) : CUT_ABILITY);
         float ab_rgb[3] = {
             show_det ? 255.0f : g_accent_rgb[0],
             show_det ? 104.0f : g_accent_rgb[1],
             show_det ? 48.0f  : g_accent_rgb[2]
         };
+        float ab_vis = riding_bike ? (vis_op * 0.55f) : vis_op;
         auto ra = ring_for(ability_cut);
         draw_organic_button(dl, btns[SLOT_ABILITY], ra.first, ra.second,
                             g_atlas_glow, g_uv_glow[AST_RING_SMALL], ability_ast,
-                            g_press_anim[SLOT_ABILITY], vis_op, ab_rgb, ab_rgb,
+                            g_press_anim[SLOT_ABILITY], ab_vis, ab_rgb, ab_rgb,
                             false, 0.0f, false, (show_soothe || valid_rune) ? 0.96f : 1.0f,
                             (fan_open || show_soothe || show_det) ? 0.42f : 0.0f);
     }
@@ -4217,48 +4434,45 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
         g_swap_arrow_to_shield_icon = false;
     }
     {
+        static const float kShieldActiveRgb[3] = {255.0f, 92.0f, 44.0f};
         auto rs = ring_for(CUT_SHIELD);
+        float sh_p = g_press_anim[SLOT_SHIELD];
+        float sh_rgb[3] = {
+            lerpf(g_accent_rgb[0], kShieldActiveRgb[0], sh_p),
+            lerpf(g_accent_rgb[1], kShieldActiveRgb[1], sh_p),
+            lerpf(g_accent_rgb[2], kShieldActiveRgb[2], sh_p),
+        };
         draw_organic_button(dl, btns[SLOT_SHIELD], rs.first, rs.second,
                             g_atlas_glow, g_uv_glow[AST_RING_SMALL], AST_ACTION_SHIELD,
-                            g_press_anim[SLOT_SHIELD], vis_op, g_accent_rgb, g_accent_rgb,
-                            g_game.low_durability_shield, dur_flash, false);
-        // Permanent Shield Lock (ZL Toggle) + Dynamic Ride Gas/Horse Dash + Dynamic Divine Beast/Castle Map
-        {
-            // 1. Shield Lock (zero dark fill, ring_cut_ability.png, full dynamic g_accent_rgb glow)
-            g_slock_press_anim = lerpf(g_slock_press_anim, g_slock_down ? 1.0f : 0.0f, clampf(dt * 18.0f, 0.0f, 1.0f));
-            float sx, sy, sr; bool svis;
-            shield_lock_geom_from_shield(btns[SLOT_SHIELD], &sx, &sy, &sr, &svis);
-            if (svis && !fan_open && vis_op > 0.01f) {
-                load_shield_lock_tex_once();
-                draw_dynamic_ring_btn(dl, sx, sy, sr, g_slock_press_anim, g_shield_locked,
-                                      vis_op, alpha * op, (uint64_t)(now_ms),
-                                      g_tex_shield_lock, g_tex_shield_lock_glow, 0.72f);
-            }
-            // 2. Dynamic Bike Gas (gas.png) / Horse Dash (horse.png) in right-thumb Crouch slot while riding
-            g_ride_press_anim = lerpf(g_ride_press_anim, g_ride_btn_down ? 1.0f : 0.0f, clampf(dt * 18.0f, 0.0f, 1.0f));
-            float rx_b, ry_b, rr_b; bool rvis_b;
-            ride_btn_geom_from_crouch(btns[SLOT_CROUCH], &rx_b, &ry_b, &rr_b, &rvis_b);
-            if (rvis_b && !fan_open && vis_op > 0.01f) {
-                load_extra_ui_tex_once();
-                bool bike = g_game.is_riding_bike;
-                draw_dynamic_ring_btn(dl, rx_b, ry_b, rr_b, g_ride_press_anim, g_ride_btn_down,
-                                      vis_op, alpha * op, (uint64_t)(now_ms),
-                                      bike ? g_tex_bike_gas : g_tex_horse_dash,
-                                      bike ? g_tex_bike_gas_glow : g_tex_horse_dash_glow,
-                                      bike ? 0.72f : 0.76f);
-            }
-            // 3. Dynamic Map button (map.png) when minimap disappears (Divine Beasts / Hyrule Castle / Ganon / Dungeons)
-            g_map_press_anim = lerpf(g_map_press_anim, g_map_btn_down ? 1.0f : 0.0f, clampf(dt * 18.0f, 0.0f, 1.0f));
-            float mx_b, my_b, mr_b; bool mvis_b;
-            map_btn_geom_from_menu(btns[SLOT_MENU_HELMET], btns[SLOT_MENU_CLOTH], btns[SLOT_SHIELD],
-                                   &mx_b, &my_b, &mr_b, &mvis_b);
-            if (mvis_b && !fan_open && vis_op > 0.01f) {
-                load_extra_ui_tex_once();
-                draw_dynamic_ring_btn(dl, mx_b, my_b, mr_b, g_map_press_anim, g_map_btn_down,
-                                      vis_op, alpha * op, (uint64_t)(now_ms),
-                                      g_tex_map_btn, g_tex_map_btn_glow, 0.70f);
-            }
-        }
+                            sh_p, vis_op, sh_rgb, sh_rgb,
+                            g_game.low_durability_shield, dur_flash, false, 1.0f,
+                            0.24f * sh_p, sh_p > 0.05f, 0.38f * sh_p, sh_p);
+    }
+    // Permanent Shield Lock (ZL Toggle) via draw_organic_button & warm orangish-red when locked
+    {
+        static const float kShieldActiveRgb[3] = {255.0f, 92.0f, 44.0f};
+        auto rsl = ring_for(CUT_ABILITY);
+        bool sl_act = g_shield_locked;
+        float sl_p = g_press_anim[SLOT_SHIELD_LOCK];
+        const float *sl_rgb = sl_act ? kShieldActiveRgb : g_accent_rgb;
+        draw_organic_button(dl, btns[SLOT_SHIELD_LOCK], rsl.first, rsl.second,
+                            g_atlas_glow, g_uv_glow[AST_RING_SMALL], AST_ACTION_ABILITY,
+                            sl_p, vis_op, sl_rgb, sl_rgb,
+                            false, 0.0f, false, 0.94f,
+                            sl_act ? 0.42f : 0.0f,
+                            sl_act, sl_act ? 0.45f : 0.0f,
+                            sl_act ? 1.0f : 0.0f);
+    }
+    // Dedicated Right-Side Master Cycle Zero Brake / Reverse / Drift (only while riding bike)
+    {
+        auto rbk = ring_for(CUT_BIKE_BRAKE);
+        float bp = g_press_anim[SLOT_BIKE_BRAKE];
+        draw_organic_button(dl, btns[SLOT_BIKE_BRAKE], rbk.first, rbk.second,
+                            g_atlas_glow, g_uv_glow[AST_RING_SMALL], AST_BIKE_BRAKE,
+                            bp, vis_op, g_accent_rgb, g_accent_rgb,
+                            false, 0.0f, false, 0.96f,
+                            bp > 0.05f ? 0.35f : 0.0f,
+                            bp > 0.05f, bp * 0.50f);
     }
     {
         const HudBtnGeom &wg = btns[SLOT_QUICK_WEAP];
@@ -4300,13 +4514,11 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
     // Borderless Master Cycle Zero floating to the left of Horse Whistle (visible only when DLC rune bit 6 unlocked)
     {
         bool cy_sel = (rune_now == 6);
-        g_force_white_rune_icon = true;
-        draw_organic_button(dl, btns[SLOT_CYCLE], 0, AtlasRect{}, 0, AtlasRect{}, AST_RUNE_6,
+        draw_organic_button(dl, btns[SLOT_CYCLE], 0, AtlasRect{}, 0, AtlasRect{}, AST_BIKE_BTN,
                             g_press_anim[SLOT_CYCLE], vis_op, g_accent_rgb, g_accent_rgb,
-                            false, 0.0f, false, 0.94f, 0.0f,
+                            false, 0.0f, false, 0.96f, 0.0f,
                             (g_press_anim[SLOT_CYCLE] > 0.05f) || cy_sel,
                             fmaxf(g_press_anim[SLOT_CYCLE] * 0.55f, cy_sel ? 0.35f : 0.0f));
-        g_force_white_rune_icon = false;
     }
 
     // Borderless Horse Whistle (strictly Horse-only; Magnesis Pull & Cryonis Underfoot live on SLOT_CROUCH)
@@ -4402,6 +4614,18 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
         }
     }
 
+    // Dynamic Map button (Divine Beasts / Hyrule Castle / Dungeons / Pro HUD): clean white thin-ring aesthetic
+    {
+        const float map_white[3] = {255.0f, 255.0f, 255.0f};
+        float mp = g_press_anim[SLOT_DYNAMIC_MAP];
+        auto rmp = ring_for(CUT_MAP_BTN);
+        draw_organic_button(dl, btns[SLOT_DYNAMIC_MAP], rmp.first, rmp.second,
+                            (mp > 0.02f) ? g_atlas_glow : 0, g_uv_glow[AST_RING_SMALL], AST_MAP_BTN,
+                            mp, base_vis_op, map_white, g_accent_rgb,
+                            false, 0.0f, false, 0.96f, 0.0f,
+                            mp > 0.02f, mp * 0.55f);
+    }
+
     // 7. Expanding Cyan Touch-Ring Ripple for Anti-Misfire Tap-to-Interact
     float u = display.y / 100.0f;
     for (int i = 0; i < (int)(sizeof(ripples) / sizeof(ripples[0])); i++) {
@@ -4424,11 +4648,12 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
 }
 // ---------------- Interactive Custom Action Layout Editor ----------------
 static const char *const kEditLabels[EDIT_COUNT] = {
-    "MAIN", "CROUCH/PULL", "JUMP/PUSH", "RUNE/DETONATE",
+    "MAIN", "CROUCH/RIDE", "JUMP/PUSH", "RUNE/DETONATE",
     "BOW/SWORD", "ARROWS", "SHIELD", "WEAP/BOW",
     "HORSE", "CANCEL (X)", "LOG", "ALBUM",
     "SYS", "BAG", "OPT", "SCOPE",
-    "DROP", "CYCLE", "THROW", "JOYSTICK"
+    "DROP", "CYCLE", "THROW", "SHIELD LOCK",
+    "BIKE BRAKE", "MAP", "JOYSTICK"
 };
 
 struct EditBarBtn { float x, y, w, h; int id; const char *lbl; };
@@ -4620,6 +4845,8 @@ void custom_hud_edit_draw(ImDrawList *dl, ImFont *font, ImVec2 display) {
         {SLOT_CANCEL,      CUT_CANCEL,       AST_CROSS},
         {SLOT_DROP,        CUT_PULL,         AST_ACTION_PULL},
         {SLOT_THROW,       CUT_THROW,        AST_ACTION_THROW},
+        {SLOT_SHIELD_LOCK, CUT_ABILITY,      AST_ACTION_ABILITY},
+        {SLOT_BIKE_BRAKE,  CUT_BIKE_BRAKE,   AST_BIKE_BRAKE},
     };
     for (const auto &it : kEditArc) {
         auto rg = ring_for(it.cut);
@@ -4627,10 +4854,15 @@ void custom_hud_edit_draw(ImDrawList *dl, ImFont *font, ImVec2 display) {
                             g_atlas_glow, g_uv_glow[AST_RING_SMALL], it.ast,
                             0.0f, 1.0f, accent, accent, false, 0.0f, false);
     }
-    g_force_white_rune_icon = true;
-    draw_organic_button(dl, btns[SLOT_CYCLE], 0, AtlasRect{}, 0, AtlasRect{}, AST_RUNE_6,
-                        0.0f, 1.0f, accent, accent, false, 0.0f, false, 0.94f);
-    g_force_white_rune_icon = false;
+    {
+        const float map_white[3] = {255.0f, 255.0f, 255.0f};
+        auto rmp = ring_for(CUT_MAP_BTN);
+        draw_organic_button(dl, btns[SLOT_DYNAMIC_MAP], rmp.first, rmp.second,
+                            0, AtlasRect{}, AST_MAP_BTN,
+                            0.0f, 1.0f, map_white, accent, false, 0.0f, false, 0.96f);
+    }
+    draw_organic_button(dl, btns[SLOT_CYCLE], 0, AtlasRect{}, 0, AtlasRect{}, AST_BIKE_BTN,
+                        0.0f, 1.0f, accent, accent, false, 0.0f, false, 0.96f);
     draw_organic_button(dl, btns[SLOT_HORSE], 0, AtlasRect{}, 0, AtlasRect{}, AST_ACTION_HORSE,
                         0.0f, 1.0f, accent, accent, false, 0.0f, false, 0.90f);
 
@@ -4740,9 +4972,18 @@ extern "C" void custom_hud_draw_system_controls(void *dl_ptr, float rx, float ry
     float dw = bw, dh = bw / aspect;
     if (dh > bh) { dh = bh; dw = bh * aspect; }
     float cx = 0.5f * (bx0 + bx1), cy = 0.5f * (by0 + by1);
+    static uint64_t s_last_ms = 0, s_enter_ms = 0;
+    uint64_t now_ms = SDL_GetTicks();
+    if (s_last_ms == 0 || now_ms - s_last_ms > 80) s_enter_ms = now_ms;
+    s_last_ms = now_ms;
+    float ft = (float)(now_ms - s_enter_ms) / 120.0f;
+    if (ft < 0.0f) ft = 0.0f; else if (ft > 1.0f) ft = 1.0f;
+    float ease = ft * ft * (3.0f - 2.0f * ft);
+    int alpha_i = (int)(252.0f * ease);
+    if (alpha_i <= 2) return;
     dl->AddImage(s_tex, ImVec2(cx - 0.5f * dw, cy - 0.5f * dh),
                  ImVec2(cx + 0.5f * dw, cy + 0.5f * dh),
-                 ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, 252));
+                 ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), IM_COL32(255, 255, 255, alpha_i));
 }
 
 extern "C" int custom_hud_poll_direct_rune(void) {

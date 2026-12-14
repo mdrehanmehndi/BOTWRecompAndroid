@@ -44,6 +44,8 @@ typedef struct {
     float title_cover_min_h;
     float loading_band_y_thresh;
     float hud_suppressed_fade_alpha;
+    bool movie_ambient_fill;
+    float movie_ambient_intensity;
     uint64_t extra_backdrop_hashes[16];
     int n_extra_backdrop_hashes;
 } WidescreenConfig;

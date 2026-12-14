@@ -27,6 +27,14 @@
 #include "device_compat.h"
 #include "../output_scale.h"
 #include "../renderer.h"
+static unsigned int g_vk_surf_w, g_vk_surf_h;
+float vk_swapchain_aspect(void) {
+    unsigned int w = __atomic_load_n(&g_vk_surf_w, __ATOMIC_RELAXED);
+    unsigned int h = __atomic_load_n(&g_vk_surf_h, __ATOMIC_RELAXED);
+    return h > 0 ? (float)w / (float)h : 0.0f;
+}
+
+
 
 static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
 
@@ -1153,6 +1161,8 @@ static void create_swapchain(void) {
     // size, turned by the compositor (pre-rotation in the app would spare it that: docs/las/ANDROID-PORT.md, Fase 3)
     VkExtent2D ext = {(uint32_t)w, (uint32_t)h};
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    __atomic_store_n(&g_vk_surf_w, (unsigned int)(caps.currentExtent.width), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vk_surf_h, (unsigned int)(caps.currentExtent.height), __ATOMIC_RELAXED);
     LOG("[vk] swapchain: surface %ux%u transform %#x, window %dx%d, present mode %d, images %u-%u\n", caps.currentExtent.width,
         caps.currentExtent.height, caps.currentTransform, w, h, present_mode(), caps.minImageCount, caps.maxImageCount);
 #else
@@ -1802,9 +1812,13 @@ void backend_present(NvnTexture *t) {
             wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
             if (!isfinite(wide_test) || wide_test <= 0 || wide_test > 16.0) wide_test = 0;
         }
-        double eff_shape = wide_test > 0 ? wide_test : (dw > 0 && dh > 0 ? (dw / dh) / (16.0 / 9.0) : 1.0);
+        extern float widescreen_target_aspect(void);
+        double preset_ar = (double)widescreen_target_aspect();
+        double eff_shape = wide_test > 0 ? wide_test
+                         : preset_ar > 0.1 ? (preset_ar / (16.0 / 9.0))
+                         : (dw > 0 && dh > 0 ? (dw / dh) / (16.0 / 9.0) : 1.0);
         bool reshape_shape = isfinite(eff_shape) &&
-                             (eff_shape > 1.005 || (eff_shape < 0.995 && (wide_test > 0 ? eff_shape >= 9.0 / 16.0 : dw >= dh)));
+                             (eff_shape > 1.005 || (eff_shape < 0.995 && ((wide_test > 0 || preset_ar > 0.1) ? eff_shape >= 9.0 / 16.0 : dw >= dh)));
         if (!reshape_shape) eff_shape = 1.0;
         widescreen_set_shape((float)eff_shape);
         {
@@ -1838,7 +1852,11 @@ void backend_present(NvnTexture *t) {
         renderer_set_scale((float)sx, (float)sy);
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
         VkCommandBuffer cb = vk_cmd();
-        float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
+        extern bool widescreen_movie_ambient_active(double shape, float *out_intensity);
+        float movie_int = 0.0f;
+        bool movie_amb = widescreen_movie_ambient_active(shape, &movie_int);
+        float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, movie_amb ? (float)shape : 0.0f, movie_int, 0,
+                       crop[0], crop[1], crop[2], crop[3]};
         memcpy(g_shot_crop, crop, sizeof crop);
 #ifdef __ANDROID__
         fg_place.ok = true, fg_place.vx = (float)vx, fg_place.vy = (float)vy, fg_place.vw = (float)vw, fg_place.vh = (float)vh;

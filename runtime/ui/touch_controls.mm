@@ -57,8 +57,13 @@ bool widescreen_is_loading_tip_active(void);             // hle/widescreen.c
 bool widescreen_is_pause_menu_active(void);              // hle/widescreen.c
 bool widescreen_is_inventory_tab(void);                  // hle/widescreen.c
 bool widescreen_is_scope_active(void);                   // hle/widescreen.c
+bool native_is_scope_active(void);                       // native.c
 bool widescreen_hud_suppressed(void);                    // hle/widescreen.c
 bool widescreen_in_cutscene(void);                       // hle/widescreen.c
+uint32_t widescreen_modal_eui_sid(void);                 // hle/widescreen.c
+void widescreen_set_map3d_zoom(float z);                 // hle/widescreen.c
+float widescreen_get_map3d_zoom(void);                   // hle/widescreen.c
+int widescreen_get_map_sensor_state(void);               // hle/widescreen.c
 void widescreen_ui_rect(float w, float h, float *rx, float *ry, float *rw, float *rh);
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r);
 bool widescreen_talk(void);
@@ -68,8 +73,8 @@ uint8_t *fs_romfs_read(const char *path, size_t *size);  // services/fs.c
 // the Switch button bits (runtime/hle/input.c)
 enum { TB_A = 0, TB_B, TB_X, TB_Y, TB_LSTICK, TB_RSTICK, TB_L, TB_R, TB_ZL, TB_ZR, TB_PLUS, TB_MINUS,
        TB_LEFT, TB_UP, TB_RIGHT, TB_DOWN };
-enum { C_NONE = -1, C_STICK = 100, C_MENU = 101, C_DONE = 102, C_RESET = 103, C_CANCEL = 104, C_RSTICK = 105, C_VOICE = 108,
-       C_MAP_PAN = 109, C_MAP_EDGE = 110, C_PAD_FALLBACK = 111, C_UI_AREA = 112, C_HUB_BTN = 113, C_HUB_TAB0 = 120 };
+enum { C_NONE = -1, C_STICK = 100, C_MENU = 101, C_DONE = 102, C_RESET = 103, C_CANCEL = 104, C_RSTICK = 105, C_VOICE = 108, C_CAM_ZOOM = 109,
+       C_MAP_PAN = 109, C_MAP_EDGE = 110, C_PAD_FALLBACK = 111, C_UI_AREA = 112, C_HUB_BTN = 113, C_MAP3D_ZIN = 114, C_MAP3D_ZOUT = 115, C_HUB_TAB0 = 120 };
 // the controls, in g_settings.touch_pos order (TOUCH_NCTL entries; LAS's first twelve keep their places in saved layouts)
 enum { K_A, K_B, K_X, K_Y, K_L, K_ZL, K_R, K_ZR, K_MINUS, K_PLUS, K_MENU, K_STICK,
        K_RSTICK, K_LS, K_RS, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_N };
@@ -142,6 +147,7 @@ static float ui_acc_x, ui_acc_y;
 static bool ui_two_tap, ui_dragged;
 static float map_prev_pinch_d, map_two_avg_x0;
 static bool map_two_active;
+static float map3d_zoom = 1.0f;
 extern "C" {
 extern volatile int g_movie_playing;
 extern volatile int g_inject_plus;
@@ -164,6 +170,7 @@ uint64_t dt_native_last_eui_hit_ms(void);
 bool widescreen_is_modal_eui_active(void);
 bool widescreen_is_closable_menu_active(void);
 void custom_hud_draw_system_controls(void *dl_ptr, float rx, float ry, float rw, float rh);
+bool native_pause_tab_settled(void);
 bool framepace_fade_active_190(void);
 void dt_native_add_link_rot(float ddeg);
 void dt_native_reset_link_rot(void);
@@ -231,12 +238,22 @@ static bool icons_wanted(void) {
 }
 
 static bool custom_hud_active(void) {
-    return icons_on && !editing && ui_touch_mode == 0 && !scope_touch_on && !map_touch_on &&
+    bool active = icons_on && !editing && ui_touch_mode == 0 && !scope_touch_on && !map_touch_on &&
            !widescreen_is_loading_tip_active() && !framepace_is_movie_state() &&
            !widescreen_in_cutscene() &&
            __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 &&
            g_hub_tr_state == HUB_TR_IDLE &&
            (!framepace_paused() || custom_hud_picker_held());
+    static bool prev_active = false;
+    if (prev_active && !active && framepace_screen_active_190(42) && !framepace_paused()) {
+        fprintf(stderr, "[hud-drop] icons=%d ui=%d scope=%d map=%d cut=%d talk=%d mod=%d(sid=%u) cls=%d wp=%d sup=%d\n",
+                icons_on, ui_touch_mode, scope_touch_on, map_touch_on,
+                widescreen_in_cutscene(), widescreen_talk(),
+                widescreen_is_modal_eui_active(), widescreen_modal_eui_sid(),
+                widescreen_is_closable_menu_active(), widescreen_world_play(), widescreen_hud_suppressed());
+    }
+    prev_active = active;
+    return active;
 }
 
 static void default_pos(int k, float *x, float *y) {  // in pixels
@@ -383,15 +400,48 @@ static void hub_bar_band(float rx, float rw, float hu, float *bx, float *bw) {
     *bx = rx + (rw - *bw) * 0.5f;
 }
 
+// Aspect-adaptive soft-faded dark footer metrics: thicker on tall screens (4:3, 7:5), compact on 16:9 / ultrawide
+static void ui_footer_metrics(float rx, float ry, float rw, float rh, float u,
+                              float *core_y, float *mid_y, float *fade_y, float *cy, float *core_h_out) {
+    (void)rx; (void)rw;
+    float ar = (disp_h > 0.0f) ? (disp_w / disp_h) : (16.0f / 9.0f);
+    float tall_t = fmaxf(0.0f, fminf(1.0f, (1.72f - ar) / 0.34f));
+    float core_h = (6.2f + 2.6f * tall_t) * u;
+    float mid_h  = (8.4f + 3.1f * tall_t) * u;
+    float fade_h = (11.2f + 3.4f * tall_t) * u;
+    if (core_y) *core_y = ry + rh - core_h;
+    if (mid_y)  *mid_y  = ry + rh - mid_h;
+    if (fade_y) *fade_y = ry + rh - fade_h;
+    if (cy)     *cy     = ry + rh - core_h * 0.54f;
+    if (core_h_out) *core_h_out = core_h;
+}
+
 static int map_layout(Ctl *c) {
     const UiHudConfig *hc = config_ui_hud();
     float rx, ry, rw, rh, u;
     ui_vp_metrics(&rx, &ry, &rw, &rh, &u);
     float bx, bw;
     hub_bar_band(rx, rw, u, &bx, &bw);
+    float f_core, f_mid, f_fade, f_cy, f_h;
+    ui_footer_metrics(rx, ry, rw, rh, u, &f_core, &f_mid, &f_fade, &f_cy, &f_h);
     float cr = (hc->close_btn_radius_u > 0.5f ? hc->close_btn_radius_u : 2.6f) * u;
     int n = 0;
     c[n++] = (Ctl){bx + bw - 5.2f * u, ry + 5.0f * u, cr, TB_B, map_popup_open ? "BACK" : "CLOSE", false, 0, 0, -1};
+    bool pop62 = framepace_screen_active_190(62);
+    bool pop68 = framepace_screen_active_190(68);
+    if (!map_popup_open && !pop62 && !pop68) {
+        int sen_st = widescreen_get_map_sensor_state();
+        bool show_sensor = (sen_st > 0);
+        if (show_sensor) {
+            float sr = fminf(2.75f * u, f_h * 0.40f);
+            c[n++] = (Ctl){bx + bw - 5.2f * u, f_cy, sr, TB_Y, "SENSOR", false, 0, 0, -1};
+        }
+        if (framepace_screen_active_190(34)) {
+            float pw = 16.5f * u, ph = fminf(4.6f * u, f_h * 0.72f);
+            float lx = show_sensor ? (bx + bw - 18.8f * u) : (bx + bw - 10.5f * u);
+            c[n++] = (Ctl){lx, f_cy, 0, TB_X, "LEAVE AREA", true, pw, ph, -1};
+        }
+    }
     return n;
 }
 
@@ -399,6 +449,10 @@ static bool map_wanted(void) {
     if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return false;
     return widescreen_is_map_active();
 }
+
+static bool cam_pinch_active = false;
+static float cam_pinch_prev_d = 0.0f;
+static uint64_t cam_zoom_in_until = 0, cam_zoom_out_until = 0;
 
 static int scope_layout(Ctl *c) {
     const UiHudConfig *hc = config_ui_hud();
@@ -409,12 +463,29 @@ static int scope_layout(Ctl *c) {
     int n = 0;
     c[n++] = (Ctl){rx + rw - 5.5f * u, ry + 5.2f * u, cr, TB_B, "CLOSE", false, 0, 0, -1};
     c[n++] = (Ctl){rx + rw - 8.5f * u, ry + rh - 20.0f * u, 4.6f * u, TB_A, cam_mode ? "CAPTURE" : "PIN", false, 0, 0, -1};
+    if (cam_mode) {
+        c[n++] = (Ctl){rx + rw - 17.2f * u, ry + rh - 26.5f * u, 3.2f * u, TB_X, "SELFIE", false, 0, 0, -1};
+        c[n++] = (Ctl){rx + rw - 13.0f * u, ry + 5.2f * u, 2.7f * u, TB_MINUS, "ALBUM", false, 0, 0, -1};
+    }
     return n;
 }
 
 static bool scope_wanted(void) {
+    static bool cam_prev_active = false;
+    static uint64_t cam_exit_suppress_until = 0;
+    bool cam_now = framepace_screen_active_190(4);
+    uint64_t now = SDL_GetTicks();
+    if (cam_prev_active && !cam_now) {
+        // AppCamera_00 (sid=4) closes 2-3 frames before RuneMgr+0x90 bit 5 clears; suppress PIN flash
+        cam_exit_suppress_until = now + 260;
+    }
+    cam_prev_active = cam_now;
+    if (cam_now) cam_exit_suppress_until = 0;
+    if (now < cam_exit_suppress_until) return false;
     if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return false;
-    return widescreen_is_scope_active();
+    if (framepace_paused() || widescreen_is_title_active() || widescreen_is_map_active() ||
+        widescreen_in_cutscene() || widescreen_is_modal_eui_active()) return false;
+    return widescreen_is_scope_active() || native_is_scope_active() || cam_now;
 }
 
 static int ui_layout(Ctl *c) {
@@ -444,12 +515,16 @@ static int ui_layout(Ctl *c) {
     float close_x = (g_hub_mode == HUB_MODE_UNIFIED) ? (bx + bw - 5.2f * u) : (rx + rw - 5.5f * u);
     c[n++] = (Ctl){close_x, ry + 5.0f * u, cr, TB_B, "CLOSE", false, 0, 0, -1};
     if (hc->show_pause_pills && widescreen_is_inventory_tab() && hub_live_group_190() == 1 && hub_live_tab_190(1) == 1) {
-        c[n++] = (Ctl){rx + rw - 8.5f * u, py, 0, TB_Y, "SORT", true, pw, ph, -1};
+        float f_cy, f_h;
+        ui_footer_metrics(rx, ry, rw, rh, u, NULL, NULL, NULL, &f_cy, &f_h);
+        float sph = fminf(4.6f * u, f_h * 0.72f);
+        c[n++] = (Ctl){bx + bw - 8.8f * u, f_cy, 0, TB_Y, "SORT", true, pw, sph, -1};
     }
     return n;
 }
 
 static int ui_wanted(void) {
+    /* elixir-priority */ if (!framepace_paused() && !widescreen_is_title_active() && (framepace_screen_active_190(11) || framepace_screen_active_190(17) || framepace_screen_active_190(51) || framepace_screen_active_190(74) || framepace_screen_active_190(76))) return 3;
     static uint64_t modal_latch_until = 0;
     if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return 0;
     if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return 0;
@@ -457,10 +532,12 @@ static int ui_wanted(void) {
     if (widescreen_is_pause_menu_active()) return 2;
     uint64_t now = SDL_GetTicks();
     bool modal_now = widescreen_talk() || widescreen_is_modal_eui_active() || widescreen_is_closable_menu_active() ||
-                     framepace_screen_active_190(17) || framepace_screen_active_190(18) ||
-                     framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
-                     framepace_screen_active_190(21) || framepace_screen_active_190(23) ||
-                     framepace_screen_active_190(69) || framepace_screen_active_190(74) || framepace_screen_active_190(76);
+                     framepace_screen_active_190(11) || framepace_screen_active_190(17) ||
+                     framepace_screen_active_190(18) || framepace_screen_active_190(19) ||
+                     framepace_screen_active_190(20) || framepace_screen_active_190(21) ||
+                     framepace_screen_active_190(23) || framepace_screen_active_190(51) ||
+                     framepace_screen_active_190(69) || framepace_screen_active_190(74) ||
+                     framepace_screen_active_190(75) || framepace_screen_active_190(76);
     if (modal_now) {
         modal_latch_until = now + 450;
         return 3;
@@ -521,6 +598,7 @@ static int hub_hit_top_bar(float x, float y) {
 }
 
 static int g_hub_steps_rem = 0;
+static uint64_t g_hub_fade_start_ms = 0, g_hub_fade_release_ms = 0;
 
 static int hub_live_group_190(void) {
     if (!framepace_paused()) return 0;
@@ -576,11 +654,17 @@ static void hub_start_transition(int mode, int group, int idx, int hub_tab_id) {
             g_hub_tr_state = HUB_TR_IDLE;
         } else {
             // Both Sheikah Slate (group 2) and PauseMenu (group 1) jump directly via native hooks in 1 step
+            if (group == 1 && (diff >= 2 || diff <= -2)) {
+                g_hub_fade_start_ms = now;
+                g_hub_fade_release_ms = 0;
+            }
             g_hub_steps_rem = (diff > 0) ? 1 : -1;
             g_hub_tr_state = HUB_TR_STEP;
             g_hub_tr_wait_until = now;
         }
     } else {
+        g_hub_fade_start_ms = now;
+        g_hub_fade_release_ms = 0;
         g_hub_tr_pulse_bit = (group == 1) ? TB_PLUS : TB_MINUS;
         g_hub_tr_pulse_until = now + 90;
         g_hub_tr_state = HUB_TR_OPEN_WAIT;
@@ -627,6 +711,17 @@ static void hub_trans_apply(uint64_t *buttons_out) {
     } else if (g_hub_tr_pulse_bit >= 0 && now >= g_hub_tr_pulse_until) {
         g_hub_tr_pulse_bit = -1;
     }
+    if (g_hub_tr_state == HUB_TR_STEP && g_hub_steps_rem == 0) {
+        int cur_g = hub_live_group_190();
+        int cur_t = hub_live_tab_190(g_hub_tr_target_group);
+        bool settled = (g_hub_tr_target_group != 1) || native_pause_tab_settled();
+        if ((cur_g == g_hub_tr_target_group && cur_t == g_hub_tr_target_idx &&
+             g_hub_tr_pulse_bit < 0 && settled) || now >= g_hub_tr_wait_until) {
+            g_hub_tr_state = HUB_TR_IDLE;
+            if (g_hub_fade_start_ms && !g_hub_fade_release_ms) g_hub_fade_release_ms = now;
+        }
+        return;
+    }
     if (g_hub_tr_state == HUB_TR_IDLE || now < g_hub_tr_wait_until || g_hub_tr_pulse_bit >= 0) return;
 
     if (g_hub_tr_state == HUB_TR_CLOSE_WAIT) {
@@ -651,11 +746,13 @@ static void hub_trans_apply(uint64_t *buttons_out) {
             if (g_hub_tr_target_group == 2) {
                 g_hub_tr_cur_minus = g_hub_tr_target_idx;
                 g_hub_tr_state = HUB_TR_IDLE;
+                if (g_hub_fade_start_ms && !g_hub_fade_release_ms) g_hub_fade_release_ms = now;
             } else {
                 int cur = hub_live_tab_190(1);
                 int diff = g_hub_tr_target_idx - cur;
                 g_hub_steps_rem = (diff > 0) ? 1 : (diff < 0) ? -1 : 0;
                 g_hub_tr_state = (diff != 0) ? HUB_TR_STEP : HUB_TR_IDLE;
+                if (diff == 0 && g_hub_fade_start_ms && !g_hub_fade_release_ms) g_hub_fade_release_ms = now;
                 g_hub_tr_wait_until = now;
             }
         } else if (cur_g != 0 && now > g_hub_tr_wait_until + 450) {
@@ -678,7 +775,7 @@ static void hub_trans_apply(uint64_t *buttons_out) {
             g_hub_steps_rem -= dir;
             if (g_hub_tr_target_group == 1) g_hub_tr_cur_plus = g_hub_tr_target_idx;
             else g_hub_tr_cur_minus = g_hub_tr_target_idx;
-            if (g_hub_steps_rem == 0) g_hub_tr_state = HUB_TR_IDLE;
+            if (g_hub_steps_rem == 0) g_hub_tr_wait_until = now + 420;
             else g_hub_tr_wait_until = now + 340;
         }
     }
@@ -688,6 +785,12 @@ extern "C" void widescreen_ui_scale(float disp_w, float disp_h, float *kx, float
 extern "C" int dt_native_get_log_tab(void);
 extern "C" int dt_native_get_comp_cat(void);
 extern "C" void dt_native_set_comp_target(int cat);
+extern "C" int dt_native_take_comp_target(void);
+extern "C" int dt_native_take_log_target(void);
+extern "C" int dt_native_take_inv_cat_target(void);
+extern "C" bool dt_native_msg74_has_choices(void);
+extern "C" const char *framepace_event_name(void);
+extern "C" void framepace_dump_nonzero_sids_190(char *out, size_t cap);
 
 static void dt_ui_to_screen(float ux, float uy, float *sx, float *sy) {
     float kx, ky;
@@ -696,11 +799,22 @@ static void dt_ui_to_screen(float ux, float uy, float *sx, float *sy) {
     *sy = disp_h * 0.5f - uy * ky;
 }
 
+extern "C" {
+bool widescreen_is_title_active(void);
+bool widescreen_is_title_subscreen_active(void);
+bool widescreen_ui_centred(void);
+float widescreen_factor(void);
+}
 static void dt_screen_to_ui(float sx, float sy, float *ux, float *uy) {
     float kx, ky;
     widescreen_ui_scale(disp_w, disp_h, &kx, &ky);
     *ux = (sx - disp_w * 0.5f) / kx;
     *uy = (disp_h * 0.5f - sy) / ky;
+    /* title-wide-touch */
+    if (widescreen_is_title_active() && !widescreen_is_title_subscreen_active() && widescreen_ui_centred()) {
+        float wg = widescreen_factor();
+        if (wg > 1.001f) *ux -= 640.0f * (wg - 1.0f);
+    }
 }
 
 static int g_dt_popup_idx = 0;
@@ -896,7 +1010,11 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
         *k = -1;
         return C_NONE;
     }
-    if (!editing && widescreen_in_cutscene()) {
+    bool talk_or_get = !framepace_paused() &&
+                       (framepace_screen_active_190(11) || framepace_screen_active_190(17) ||
+                        framepace_screen_active_190(51) || framepace_screen_active_190(74) ||
+                        framepace_screen_active_190(76));
+    if (!editing && !talk_or_get && widescreen_in_cutscene()) {
         if (framepace_screen_active_190(86)) {
             pulse_until[TB_X] = SDL_GetTicks() + 120;
             g_inject_plus = 10;
@@ -904,24 +1022,26 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
         *k = -1;
         return C_NONE;
     }
-    if (!editing && !widescreen_is_title_active() && !framepace_paused() && widescreen_is_loading_tip_active()) {
+    if (!editing && !talk_or_get && !widescreen_is_title_active() && !framepace_paused() && widescreen_is_loading_tip_active()) {
         *k = -1;
         return C_NONE;
     }
-    if (map_touch_on) {
-        float rx, ry, rw, rh, u;
-        ui_vp_metrics(&rx, &ry, &rw, &rh, &u);
-        // Tap directly on Map's built-in bottom-right Shrine Sensor icon
-        if (x >= rx + rw - 24.5f * u && y >= ry + rh - 16.5f * u) {
-            *k = -1;
-            return TB_Y;
-        }
-    }
+
     if (scope_touch_on) {
         *k = -1;
         Ctl c[8];
         int n = scope_layout(c);
         for (int i = 0; i < n; i++) if (in_ctl(&c[i], x, y)) return c[i].bit;
+        float jx, jy, jR;
+        custom_hud_joystick_rest(disp_w, disp_h, &jx, &jy, &jR);
+        float dx = x - jx, dy = y - jy;
+        if (dx * dx + dy * dy <= (jR * 1.45f) * (jR * 1.45f))
+            return C_STICK;
+        if (framepace_screen_active_190(4) && x >= disp_w * 0.16f && x <= disp_w * 0.35f &&
+            y >= disp_h * 0.18f && y <= disp_h * 0.72f)
+            return C_CAM_ZOOM;
+        if (x < disp_w * 0.34f && y > disp_h * 0.48f)
+            return C_STICK;
         return C_RSTICK;
     }
     if (ui_touch_mode) {
@@ -940,6 +1060,7 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
         Ctl c[8];
         int n = map_layout(c);
         for (int i = 0; i < n; i++) if (in_ctl(&c[i], x, y)) return c[i].bit;
+
         int ht = hub_hit_top_bar(x, y);
         if (ht != C_NONE) return ht;
         return C_MAP_PAN;
@@ -1027,7 +1148,14 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
         }
         if (framepace_screen_active_190(34)) {
             g_touch_lx = g_touch_ly = 0;
-            map_pinch_delta = 0;
+            if (fabsf(map_pinch_delta) >= 0.5f) {
+                map3d_zoom *= expf((map_pinch_delta / fmaxf(200.0f, disp_h)) * 2.2f);
+                map_pinch_delta = 0;
+                float max_z = (disp_h > 0.0f && (disp_w / disp_h) > 1.86f) ? 1.45f : 1.65f;
+                if (map3d_zoom < 0.70f) map3d_zoom = 0.70f;
+                if (map3d_zoom > max_z) map3d_zoom = max_z;
+                widescreen_set_map3d_zoom(map3d_zoom);
+            }
             if (map_pan_dx == 0 && map_pan_dy == 0) {
                 uint64_t now_ms = SDL_GetTicks();
                 if (now_ms < map_inertia_until) {
@@ -1341,6 +1469,10 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
         g_touch_buttons = b;
         return;
     }
+    if (scope_touch_on) {
+        if (now < cam_zoom_in_until)  b |= 1ull << TB_UP;
+        if (now < cam_zoom_out_until) b |= 1ull << TB_DOWN;
+    }
     hub_trans_apply(&b);
     g_touch_buttons = b;
     // (a picker or the rune wheel held: the right stick is theirs)
@@ -1374,15 +1506,23 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     if (ui_touch_mode == 2) {
         {
             uint64_t _lv_now = SDL_GetTicks();
-            if (g_dt_log_target >= 0 && _lv_now >= g_dt_rstick_next) {
+            int _nt_comp = dt_native_take_comp_target();
+            if (_nt_comp >= 0) { g_dt_comp_target = _nt_comp; g_dt_comp_steps = 0; g_dt_rstick_rem = 0; g_dt_rstick_next = _lv_now; }
+            int _nt_log = dt_native_take_log_target();
+            if (_nt_log >= 0) { g_dt_log_target = _nt_log; g_dt_log_steps = 0; g_dt_rstick_rem = 0; g_dt_rstick_next = _lv_now; }
+            int _nt_inv = dt_native_take_inv_cat_target();
+            if (_nt_inv >= 0 && _nt_inv <= 6) { g_dt_cat_idx = 100 + _nt_inv; }
+
+            if (g_dt_log_target >= 0 && g_dt_rstick_rem == 0 && _lv_now >= g_dt_rstick_next) {
                 int live_l = dt_native_get_log_tab();
                 if (ui_touch_mode != 2 || hub_live_group_190() != 1 || hub_live_tab_190(1) != 0 ||
                     live_l < 0 || live_l == g_dt_log_target || g_dt_log_steps >= 6) {
                     g_dt_log_target = -1;
                     g_dt_log_steps = 0;
                 } else {
-                    ui_queue_step(g_dt_log_target > live_l ? TB_ZR : TB_ZL, 0);
-                    g_dt_rstick_next = _lv_now + 220;
+                    g_dt_rstick_dir = (g_dt_log_target > live_l) ? 1 : -1;
+                    g_dt_rstick_rem = 1;
+                    g_dt_rstick_next = _lv_now;
                     g_dt_log_steps++;
                 }
             }
@@ -1445,6 +1585,22 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
                 g_touch_rx = 0;
                 g_touch_ry = 0;
             }
+        }
+    } else if (ui_touch_mode == 3 && g_dt_rstick_rem > 0) {
+        g_dt_cat_goal = -1;
+        g_dt_log_target = -1;
+        g_dt_comp_target = -1;
+        if (now >= g_dt_rstick_next && now < g_dt_rstick_next + 110) {
+            g_touch_rx = (int32_t)(g_dt_rstick_dir * 32767);
+            g_touch_ry = 0;
+        } else if (now >= g_dt_rstick_next + 110 && now < g_dt_rstick_next + 220) {
+            g_touch_rx = 0;
+            g_touch_ry = 0;
+        } else if (now >= g_dt_rstick_next + 220) {
+            g_dt_rstick_rem--;
+            g_dt_rstick_next = now;
+            g_touch_rx = 0;
+            g_touch_ry = 0;
         }
     } else {
         g_dt_cat_goal = -1;
@@ -1543,6 +1699,10 @@ static void mode_check(void) {
         ui_acc_x = ui_acc_y = 0;
         ui_two_tap = ui_dragged = false;
         map_two_active = false;
+        map3d_zoom = 1.0f;
+        widescreen_set_map3d_zoom(1.0f);
+        cam_pinch_active = false;
+        cam_zoom_in_until = cam_zoom_out_until = 0;
         if (mp) {
             g_hub_mode = HUB_MODE_UNIFIED;
         } else if (um == 2) {
@@ -1658,6 +1818,20 @@ static bool cap_btn_hit(float x, float y) { (void)x; (void)y; return false; }
 
 static bool overlay_drag(const SDL_Event *e, float x, float y) {  // true: the finger is the overlay's
     if (e->type == SDL_EVENT_FINGER_DOWN) {
+        if (!editing && !framepace_paused() &&
+            (framepace_screen_active_190(74) || framepace_screen_active_190(11) ||
+             framepace_screen_active_190(17) || framepace_screen_active_190(76))) {
+            bool in_shop_fd = framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
+                              framepace_screen_active_190(21) || framepace_screen_active_190(23);
+            bool c68_fd = framepace_screen_active_190(68);
+            if (!c68_fd && !in_shop_fd) {
+                pulse_until[TB_A] = SDL_GetTicks() + 140;
+            }
+            fprintf(stderr, "[fdown-74] ui=%d map=%d scope=%d cut=%d mov=%d tip=%d c68=%d shop=%d nf=%d ev='%s'\n",
+                    ui_touch_mode, map_touch_on, scope_touch_on,
+                    widescreen_in_cutscene(), framepace_is_movie_state(),
+                    widescreen_is_loading_tip_active(), c68_fd, in_shop_fd, nfingers, framepace_event_name());
+        }
         const float *r = g_perf_rect;
         if (overlay_dragging || !g_settings.show_fps || r[2] <= 0 || x < r[0] || x > r[0] + r[2] || y < r[1] || y > r[1] + r[3])
             return false;
@@ -1774,7 +1948,19 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             ctl = hit(x, y, &k);
         }
         int s = ctl == C_STICK ? 0 : ctl == C_RSTICK ? 1 : -1;
-        if (s >= 0 && stick[s].on && !editing) ctl = C_NONE, s = -1;  // (one finger per stick)
+        if (s >= 0 && stick[s].on && !editing) {
+            if (scope_touch_on && s == 1) {
+                // Allow a 2nd C_RSTICK finger in Scope/Camera mode for 2-finger pinch zoom; stop single-finger pitch
+                s = -1;
+                stick[1].on = false;
+                drag_dx = drag_dy = drag_vx = drag_vy = 0;
+                for (int i = 0; i < nfingers; i++) {
+                    if (fingers[i].ctl == C_RSTICK) fingers[i].cam = false;
+                }
+            } else {
+                ctl = C_NONE, s = -1;  // (one finger per stick)
+            }
+        }
         float cx, cy;
         if (k >= 0 && icons_on) pos_of2(k, &cx, &cy);
         else if (k >= 0) pos_of(k, &cx, &cy);
@@ -1818,6 +2004,22 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             float ux, uy;
             dt_screen_to_ui(x, y, &ux, &uy);
             dt_native_eui_input(ux, uy, true, false, false);
+            if (ui_touch_mode == 3) {
+                bool in_get = framepace_screen_active_190(11) || framepace_screen_active_190(51) || framepace_screen_active_190(75);
+                bool in_talk = framepace_screen_active_190(17) || framepace_screen_active_190(74) || framepace_screen_active_190(76) || widescreen_talk();
+                bool in_shop = framepace_screen_active_190(19) || framepace_screen_active_190(20) || framepace_screen_active_190(21) || framepace_screen_active_190(23);
+                bool c68 = framepace_screen_active_190(68);
+                if (in_get || (in_talk && !in_shop && !c68)) {
+                    uint64_t now_d = SDL_GetTicks();
+                    pulse_until[TB_A] = now_d + 110;
+                }
+                if (framepace_screen_active_190(74)) {
+                    char sbuf[160];
+                    framepace_dump_nonzero_sids_190(sbuf, sizeof sbuf);
+                    fprintf(stderr, "[elixir-dn] mode=%d talk=%d shop=%d c68=%d ev='%s' ux=%.0f uy=%.0f sids=[%s]\n",
+                            ui_touch_mode, in_talk, in_shop, c68, framepace_event_name(), ux, uy, sbuf);
+                }
+            }
         } else if (ctl >= C_HUB_TAB0 && ctl < C_HUB_TAB0 + HUB_TAB_COUNT) {
             hub_switch_to_tab(ctl - C_HUB_TAB0);
             fingers[nfingers - 1].ctl = C_NONE;
@@ -1852,6 +2054,22 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                                           fingers[p_idx[1]].y - fingers[p_idx[0]].y);
                 map_two_avg_x0 = 0.5f * (fingers[p_idx[0]].x + fingers[p_idx[1]].x);
                 map_pan_dx = map_pan_dy = 0;
+            }
+        }
+        if (scope_touch_on && ctl == C_RSTICK) {
+            int n_cam = 0, c_idx[2] = {-1, -1};
+            for (int i = 0; i < nfingers; i++) {
+                if (fingers[i].ctl == C_RSTICK && n_cam < 2) c_idx[n_cam++] = i;
+            }
+            if (n_cam == 2) {
+                cam_pinch_active = true;
+                cam_pinch_prev_d = hypotf(fingers[c_idx[1]].x - fingers[c_idx[0]].x,
+                                          fingers[c_idx[1]].y - fingers[c_idx[0]].y);
+                drag_dx = drag_dy = drag_vx = drag_vy = 0;
+                stick_release(1);
+                for (int i = 0; i < nfingers; i++) {
+                    if (fingers[i].ctl == C_RSTICK) fingers[i].cam = false;
+                }
             }
         }
         if (ctl == C_MENU && !editing) act = C_MENU;
@@ -1894,7 +2112,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 } else if (fabsf(tdx) > 70.0f && fabsf(tdx) > fabsf(tdy) * 1.4f) {
                     ui_dragged = true;
                 }
-            } else if (ui_touch_mode == 2 && fabsf(tdx) > 70.0f && fabsf(tdx) > fabsf(tdy) * 1.4f) {
+            } else if ((ui_touch_mode == 2 || ui_touch_mode == 3) && fabsf(tdx) > 70.0f && fabsf(tdx) > fabsf(tdy) * 1.4f) {
                 ui_dragged = true;
             } else {
                 bool is_vlist = (ui_touch_mode == 1 && widescreen_is_title_subscreen_active()) ||
@@ -1935,12 +2153,35 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 }
             }
         }
-        if (fingers[f].cam && !editing && !cam_busy) {  // (its travel turns the camera: cam_drag)
+        if (scope_touch_on) {
+            if (fingers[f].ctl == C_CAM_ZOOM && framepace_screen_active_190(4)) {
+                float dy_rail = y - py;
+                uint64_t znow = SDL_GetTicks();
+                if (dy_rail < -1.5f) { cam_zoom_in_until = znow + 110; cam_zoom_out_until = 0; }
+                else if (dy_rail > 1.5f) { cam_zoom_out_until = znow + 110; cam_zoom_in_until = 0; }
+            } else if (fingers[f].ctl == C_RSTICK) {
+                int n_cam = 0, c_idx[2] = {-1, -1};
+                for (int i = 0; i < nfingers; i++) {
+                    if (fingers[i].ctl == C_RSTICK && n_cam < 2) c_idx[n_cam++] = i;
+                }
+                if (n_cam >= 2) {
+                    cam_pinch_active = true;
+                    float d = hypotf(fingers[c_idx[1]].x - fingers[c_idx[0]].x,
+                                     fingers[c_idx[1]].y - fingers[c_idx[0]].y);
+                    float dd = d - cam_pinch_prev_d;
+                    cam_pinch_prev_d = d;
+                    uint64_t znow = SDL_GetTicks();
+                    if (dd > 2.2f) { cam_zoom_in_until = znow + 120; cam_zoom_out_until = 0; }
+                    else if (dd < -2.2f) { cam_zoom_out_until = znow + 120; cam_zoom_in_until = 0; }
+                }
+            }
+        }
+        if (fingers[f].cam && !editing && !cam_busy && !cam_pinch_active) {  // (its travel turns the camera: cam_drag)
             bool aims = fingers[f].ctl != C_RSTICK;
             // (motion controls on, or a finger on the camera: those aim)
             if (!aims || (!g_settings.motion && !stick[1].on)) cam_drag(x - px, y - py, aims);
         }
-        if (fingers[f].ctl == C_RSTICK && drag_camera()) {  // (its travel: drag_frame turns it into the tilt)
+        if (fingers[f].ctl == C_RSTICK && drag_camera() && !cam_pinch_active) {  // (its travel: drag_frame turns it into the tilt)
             drag_dx += x - px, drag_dy += y - py;
             stick[1].kx = x, stick[1].ky = y;
         } else if (fingers[f].ctl >= C_EDIT2 || (fingers[f].ctl >= 200 && fingers[f].ctl < 200 + K_N)) {
@@ -1950,7 +2191,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             float nx = (x + fingers[f].dx) / disp_w, ny = (y + fingers[f].dy) / disp_h;
             p[0] = nx < 0.02f ? 0.02f : nx > 0.98f ? 0.98f : nx;
             p[1] = ny < 0.03f ? 0.03f : ny > 0.97f ? 0.97f : ny;
-        } else if ((fingers[f].ctl == C_STICK || fingers[f].ctl == C_RSTICK) && !editing) {
+        } else if ((fingers[f].ctl == C_STICK || (fingers[f].ctl == C_RSTICK && !cam_pinch_active)) && !editing) {
             int s = fingers[f].ctl == C_RSTICK;
             stick[s].kx = x, stick[s].ky = y;
             stick_update(s);
@@ -1960,8 +2201,13 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             uint64_t now = SDL_GetTicks();
             if (fingers[f].ctl == C_RSTICK) {
                 float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
-                if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 18.0f * 18.0f)
+                if (!cam_pinch_active && now - fingers[f].t0 < 220 && dx * dx + dy * dy < 18.0f * 18.0f)
                     pulse_until[TB_A] = now + PULSE_MS;
+                int rem_cam = 0;
+                for (int i = 0; i < nfingers; i++) {
+                    if (i != f && fingers[i].ctl == C_RSTICK) rem_cam++;
+                }
+                if (rem_cam == 0) cam_pinch_active = false;
             } else if (fingers[f].ctl >= 0 && fingers[f].ctl < 16 && now - fingers[f].t0 < PULSE_MS) {
                 pulse_until[fingers[f].ctl] = fingers[f].t0 + PULSE_MS;
             }
@@ -1988,20 +2234,33 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                     bool down_hit = dt_native_had_down_hit();
                     dt_native_eui_input(ux, uy, false, false, true);
                     if (ui_touch_mode == 3) {
-                        // Talk / Merchant / Game Over: native HitMgr handles choices & shop items;
-                        // tapping BOTW's own bottom-right "B Back" prompt cancels; tapping dialogue box advances
-                        if (!down_hit) {
-                            bool in_talk = framepace_screen_active_190(17) || framepace_screen_active_190(74) ||
-                                           framepace_screen_active_190(76) || widescreen_talk();
-                            bool in_shop = framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
-                                           framepace_screen_active_190(21) || framepace_screen_active_190(23);
-                            bool on_choice_stack = (ux >= 280.0f && uy >= -270.0f && uy <= -30.0f);
-                            if (ux >= 340.0f && uy <= -275.0f) {
+                        bool in_get_card = framepace_screen_active_190(11) || framepace_screen_active_190(51) ||
+                                           framepace_screen_active_190(75);
+                        bool in_talk = framepace_screen_active_190(17) || framepace_screen_active_190(74) ||
+                                       framepace_screen_active_190(76) || widescreen_talk();
+                        bool in_shop = framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
+                                       framepace_screen_active_190(21) || framepace_screen_active_190(23);
+                        bool has_choices = dt_native_msg74_has_choices();
+                        uint64_t a_hold = (PULSE_MS > 180) ? PULSE_MS : 180;
+                        bool cursor68 = framepace_screen_active_190(68);
+                        if (framepace_screen_active_190(74)) {
+                            fprintf(stderr, "[elixir-up] talk=%d shop=%d get=%d c68=%d ch=%d down=%d ev='%s' ux=%.0f uy=%.0f\n",
+                                    in_talk, in_shop, in_get_card, cursor68, has_choices, down_hit, framepace_event_name(), ux, uy);
+                        }
+                        if (in_get_card || (in_talk && !in_shop && !cursor68)) {
+                            pulse_until[TB_A] = now + 110;
+                        } else if (!down_hit) {
+                            bool on_choice_stack = has_choices && (ux >= 280.0f && uy >= -270.0f && uy <= -30.0f);
+                            if (in_shop && !has_choices && uy >= 165.0f && uy <= 320.0f && ux >= -520.0f && ux <= -40.0f) {
+                                // Merchant Sell upper category strip fallback: step category left/right
+                                g_dt_rstick_dir = (ux < -280.0f) ? -1 : 1;
+                                g_dt_rstick_rem = 1;
+                                g_dt_rstick_next = now;
+                            } else if (ux >= 340.0f && uy <= -275.0f) {
                                 pulse_until[TB_B] = now + PULSE_MS;
-                            } else if (in_talk && !on_choice_stack) {
-                                // Advance text only when tapping dialogue bubble (never accidentally trigger top choice!)
-                                if (!in_shop || (ux >= -380.0f && ux <= 270.0f && uy <= -135.0f)) {
-                                    pulse_until[TB_A] = now + PULSE_MS;
+                            } else if (in_talk && !on_choice_stack && !(in_shop && uy >= 160.0f)) {
+                                if (!in_shop || !has_choices || (ux >= -380.0f && ux <= 270.0f && uy <= -135.0f)) {
+                                    pulse_until[TB_A] = now + a_hold;
                                 }
                             }
                         }
@@ -2034,7 +2293,15 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                     }
                 } else {
                     dt_native_eui_cancel();
-                    if (ui_touch_mode == 2 && fabsf(dx) > 70.0f && fabsf(dx) > fabsf(dy) * 1.3f) {
+                    if (ui_touch_mode == 3 && fabsf(dx) > 70.0f && fabsf(dx) > fabsf(dy) * 1.3f) {
+                        bool in_shop = framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
+                                       framepace_screen_active_190(21) || framepace_screen_active_190(23);
+                        if (in_shop && !dt_native_msg74_has_choices()) {
+                            g_dt_rstick_dir = (dx < 0.0f) ? 1 : -1;
+                            g_dt_rstick_rem = 1;
+                            g_dt_rstick_next = now;
+                        }
+                    } else if (ui_touch_mode == 2 && fabsf(dx) > 70.0f && fabsf(dx) > fabsf(dy) * 1.3f) {
                         float sux, suy;
                         dt_screen_to_ui(fingers[f].sx, fingers[f].sy, &sux, &suy);
                         bool inv_ok = widescreen_is_inventory_tab() && sux <= 60.0f;
@@ -2064,6 +2331,8 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             if (fingers[f].ctl == C_MAP_PAN) {
                 if (map_two_active) {
                     map_two_active = false;
+        cam_pinch_active = false;
+        cam_zoom_in_until = cam_zoom_out_until = 0;
                     map_pinch_delta = 0;
                     g_touch_ry = 0;
                 } else if (fingers[f].sy < hy) {
@@ -2657,7 +2926,24 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
             custom_hud_draw(dl, font, display, alpha, op_eff);
         }
     }
-    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && (map_touch_on || ui_touch_mode == 2) && g_hub_mode == HUB_MODE_UNIFIED) {
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && (map_touch_on || ui_touch_mode == 2) &&
+        g_hub_mode == HUB_MODE_UNIFIED && !framepace_screen_active_190(57) && !framepace_screen_active_190(4)) {
+        float frx, fry, frw, frh, fu;
+        ui_vp_metrics(&frx, &fry, &frw, &frh, &fu);
+        float f_core, f_mid, f_fade;
+        ui_footer_metrics(frx, fry, frw, frh, fu, &f_core, &f_mid, &f_fade, NULL, NULL);
+        // Smooth 3-stop upward fade matching the GTA-style top header (zero hard lines)
+        dl->AddRectFilledMultiColor(ImVec2(frx, f_fade), ImVec2(frx + frw, f_mid),
+                                    IM_COL32(0, 0, 0, 0),   IM_COL32(0, 0, 0, 0),
+                                    IM_COL32(0, 0, 0, 105), IM_COL32(0, 0, 0, 105));
+        dl->AddRectFilledMultiColor(ImVec2(frx, f_mid), ImVec2(frx + frw, f_core),
+                                    IM_COL32(0, 0, 0, 105), IM_COL32(0, 0, 0, 105),
+                                    IM_COL32(0, 0, 0, 232), IM_COL32(0, 0, 0, 232));
+        dl->AddRectFilledMultiColor(ImVec2(frx, f_core), ImVec2(frx + frw, fry + frh),
+                                    IM_COL32(0, 0, 0, 232), IM_COL32(0, 0, 0, 232),
+                                    IM_COL32(0, 0, 0, 250), IM_COL32(0, 0, 0, 250));
+    }
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && (map_touch_on || ui_touch_mode == 2) && g_hub_mode == HUB_MODE_UNIFIED && !framepace_screen_active_190(4)) {
         static const char *kHubLabels[HUB_TAB_COUNT] = {
             "ADVENTURE LOG", "MAP", "ALBUM", "COMPENDIUM", "RUNES", "SYSTEM"
         };
@@ -2724,10 +3010,38 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         !framepace_screen_active_190(59) && !framepace_screen_active_190(60) &&
         !framepace_screen_active_190(61) && !framepace_screen_active_190(62) &&
         !framepace_screen_active_190(63) && !framepace_screen_active_190(74) &&
-        !framepace_screen_active_190(76)) {
+        !framepace_screen_active_190(76) &&
+        g_hub_tr_state == HUB_TR_IDLE && g_hub_cur_tab == HUB_TAB_SYS &&
+        native_pause_tab_settled()) {
         float rx, ry, rw, rh;
         widescreen_ui_rect(disp_w, disp_h, &rx, &ry, &rw, &rh);
         custom_hud_draw_system_controls(dl, rx, ry, rw, rh);
+    }
+    if (g_hub_fade_start_ms) {
+        if (!framepace_paused()) {
+            g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
+        } else {
+            uint64_t fnow = SDL_GetTicks();
+            float veil_a = 0.0f;
+            if (!g_hub_fade_release_ms && g_hub_tr_state != HUB_TR_IDLE && fnow - g_hub_fade_start_ms < 450) {
+                float tin = fminf(1.0f, (float)(fnow - g_hub_fade_start_ms) / 45.0f);
+                veil_a = 150.0f * tin;
+            } else {
+                if (!g_hub_fade_release_ms) g_hub_fade_release_ms = fnow;
+                float tout = (float)(fnow - g_hub_fade_release_ms) / 135.0f;
+                if (tout >= 1.0f) {
+                    g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
+                } else {
+                    float rem = 1.0f - tout;
+                    veil_a = 150.0f * rem * rem;
+                }
+            }
+            if (veil_a > 2.0f) {
+                float vrx, vry, vrw, vrh, vhu;
+                ui_vp_metrics(&vrx, &vry, &vrw, &vrh, &vhu);
+                dl->AddRectFilled(ImVec2(0.0f, vry + 9.8f * vhu), ImVec2(disp_w, disp_h), IM_COL32(8, 12, 16, (int)veil_a));
+            }
+        }
     }
     if (ui_touch_mode == 2 && getenv("LARECOMP_DEBUG_HITBOX")) {
         DirectUiBox dbg[DIRECT_UI_MAX_BOXES];
@@ -2752,28 +3066,68 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         float st = hc->stroke_width > 0.4f ? hc->stroke_width : 1.5f;
         for (int i = 0; i < n; i++) {
             bool on = c[i].bit >= 0 && c[i].bit < 16 && (held >> c[i].bit & 1);
+            if (!on && (c[i].bit == C_MAP3D_ZIN || c[i].bit == C_MAP3D_ZOUT)) {
+                for (int fi = 0; fi < nfingers; fi++)
+                    if (fingers[fi].ctl == c[i].bit) { on = true; break; }
+            }
             ImU32 col = on ? m_cyan : m_ivory;
             if (!c[i].rect) {
                 ImVec2 ctr(c[i].x, c[i].y);
                 float r = c[i].r;
-                bool is_close = strcmp(c[i].label, "SENSOR") && strcmp(c[i].label, "EDIT") &&
-                                strcmp(c[i].label, "PIN") && strcmp(c[i].label, "CAPTURE");
+                int scope_kind = !strcmp(c[i].label, "PIN") ? 0 : !strcmp(c[i].label, "CAPTURE") ? 1 :
+                                 !strcmp(c[i].label, "SELFIE") ? 2 : !strcmp(c[i].label, "ALBUM") ? 3 : -1;
+                bool is_close = (scope_kind < 0) && strcmp(c[i].label, "SENSOR") && strcmp(c[i].label, "EDIT") && strcmp(c[i].label, "Z+") && strcmp(c[i].label, "Z-");
                 if (is_close && custom_hud_draw_close_icon(dl, ctr.x, ctr.y, r, col, map_touch_on)) {
                     // Rendered borderless cyan cross.png + cross_glow.png directly (no circle stroke/fill)
-                } else if ((!strcmp(c[i].label, "PIN") || !strcmp(c[i].label, "CAPTURE")) &&
-                           custom_hud_draw_scope_button(dl, ctr.x, ctr.y, r,
-                                                        !strcmp(c[i].label, "CAPTURE"), on, op)) {
-                    // Rendered sumi-e cyan enso Pin or Camera Capture shutter button
+                } else if (scope_kind >= 0 &&
+                           custom_hud_draw_scope_button(dl, ctr.x, ctr.y, r, scope_kind, on, op)) {
+                    // Rendered sumi-e Scope Pin, Camera Capture, Selfie, or Album button
                 } else {
                     dl->AddCircleFilled(ctr, r, on ? m_fill_on : m_fill, 32);
                     dl->AddCircle(ctr, r, col, 32, st);
-                    if (!strcmp(c[i].label, "SENSOR")) {
-                        // Minimalist Sheikah Shrine / Sensor radar glyph
-                        dl->AddQuad(ImVec2(ctr.x, ctr.y - r * 0.34f), ImVec2(ctr.x + r * 0.28f, ctr.y + r * 0.04f),
-                                    ImVec2(ctr.x, ctr.y + r * 0.34f), ImVec2(ctr.x - r * 0.28f, ctr.y + r * 0.04f), col, st);
-                        dl->AddCircleFilled(ImVec2(ctr.x, ctr.y + r * 0.04f), fmaxf(1.8f, r * 0.09f), col, 12);
-                        dl->PathArcTo(ctr, r * 0.56f, -2.35f, -0.79f, 12);
-                        dl->PathStroke(col, 0, st);
+                    if (!strcmp(c[i].label, "Z+") || !strcmp(c[i].label, "Z-")) {
+                        float arm = r * 0.38f;
+                        float lw = fmaxf(2.0f, st * 1.25f);
+                        dl->AddLine(ImVec2(ctr.x - arm, ctr.y), ImVec2(ctr.x + arm, ctr.y), col, lw);
+                        if (!strcmp(c[i].label, "Z+"))
+                            dl->AddLine(ImVec2(ctr.x, ctr.y - arm), ImVec2(ctr.x, ctr.y + arm), col, lw);
+                    } else if (!strcmp(c[i].label, "SENSOR")) {
+                        int sen_st = widescreen_get_map_sensor_state();
+                        bool is_lv2 = (sen_st == 3 || sen_st == 4);
+                        bool is_on  = (sen_st == 2 || sen_st == 4);
+                        ImU32 scol = on ? m_cyan :
+                                     (is_on && is_lv2) ? IM_COL32(82, 244, 146, (int)(242 * op)) :
+                                     is_on ? IM_COL32(72, 224, 255, (int)(242 * op)) :
+                                     IM_COL32(175, 182, 178, (int)(155 * alpha));
+                        if (!on && is_on) {
+                            ImU32 glow_fill = is_lv2 ? IM_COL32(20, 74, 44, (int)(115 * alpha))
+                                                     : IM_COL32(16, 58, 76, (int)(115 * alpha));
+                            dl->AddCircleFilled(ctr, r, glow_fill, 32);
+                            dl->AddCircle(ctr, r, scol, 32, st * 1.15f);
+                        }
+                        if (is_lv2) {
+                            // Upgraded Sheikah Sensor+ (emerald): double diamond + bright core + twin radar arcs
+                            dl->AddQuad(ImVec2(ctr.x, ctr.y - r * 0.32f), ImVec2(ctr.x + r * 0.32f, ctr.y + r * 0.06f),
+                                        ImVec2(ctr.x, ctr.y + r * 0.40f), ImVec2(ctr.x - r * 0.32f, ctr.y + r * 0.06f), scol, st);
+                            dl->AddCircleFilled(ImVec2(ctr.x, ctr.y + r * 0.06f), fmaxf(2.4f, r * 0.14f), scol, 16);
+                            dl->PathArcTo(ImVec2(ctr.x, ctr.y + r * 0.06f), r * 0.50f, -2.35f, -0.79f, 12);
+                            dl->PathStroke(scol, 0, st);
+                            dl->PathArcTo(ImVec2(ctr.x, ctr.y + r * 0.06f), r * 0.72f, -2.25f, -0.89f, 12);
+                            dl->PathStroke(scol, 0, st * 0.9f);
+                        } else {
+                            // Classic Sheikah Shrine Sensor (cyan): shrine diamond + dot + twin radar arcs
+                            dl->AddQuad(ImVec2(ctr.x, ctr.y - r * 0.30f), ImVec2(ctr.x + r * 0.26f, ctr.y + r * 0.06f),
+                                        ImVec2(ctr.x, ctr.y + r * 0.38f), ImVec2(ctr.x - r * 0.26f, ctr.y + r * 0.06f), scol, st);
+                            dl->AddCircleFilled(ImVec2(ctr.x, ctr.y + r * 0.06f), fmaxf(2.0f, r * 0.10f), scol, 12);
+                            dl->PathArcTo(ImVec2(ctr.x, ctr.y + r * 0.06f), r * 0.54f, -2.35f, -0.79f, 12);
+                            dl->PathStroke(scol, 0, st);
+                            dl->PathArcTo(ImVec2(ctr.x, ctr.y + r * 0.06f), r * 0.74f, -2.22f, -0.92f, 12);
+                            dl->PathStroke(scol, 0, st * 0.85f);
+                        }
+                        if (!is_on) {
+                            float sl = r * 0.52f;
+                            dl->AddLine(ImVec2(ctr.x - sl, ctr.y + sl), ImVec2(ctr.x + sl, ctr.y - sl), scol, st * 1.15f);
+                        }
                     } else if (!strcmp(c[i].label, "EDIT")) {
                         // Minimalist Ghost Edit Pins glyph (pin + pencil diagonal)
                         ImVec2 head(ctr.x - r * 0.14f, ctr.y - r * 0.14f);
@@ -2798,12 +3152,22 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
                     }
                 }
             } else {
-                float fs = c[i].h * 0.44f;
-                ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, c[i].label);
+                bool use_botw = botw_font_ready();
+                float fs = c[i].h * (use_botw ? 0.56f : 0.44f);
+                float trk = use_botw ? fmaxf(0.4f, c[i].h * 0.018f) : 0.0f;
+                constexpr float kPillShear = 0.16f;
+                ImVec2 ts = use_botw ? botw_font_calc_size(fs, c[i].label, NULL, trk)
+                                     : font->CalcTextSizeA(fs, FLT_MAX, 0, c[i].label);
                 ImVec2 a(c[i].x - c[i].w / 2, c[i].y - c[i].h / 2), b(c[i].x + c[i].w / 2, c[i].y + c[i].h / 2);
                 dl->AddRectFilled(a, b, on ? m_fill_on : m_fill, c[i].h * 0.45f);
                 dl->AddRect(a, b, col, c[i].h * 0.45f, 0, st);
-                dl->AddText(font, fs, ImVec2(c[i].x - ts.x / 2, c[i].y - ts.y / 2), col, c[i].label);
+                float tx = c[i].x - ts.x * 0.5f - (use_botw ? fs * kPillShear * 0.45f : 0.0f);
+                float ty = c[i].y - ts.y * 0.5f;
+                if (use_botw) {
+                    botw_font_draw_text(dl, ImVec2(tx, ty), fs, col, c[i].label, true, NULL, trk, kPillShear, true);
+                } else {
+                    dl->AddText(font, fs, ImVec2(tx, ty), col, c[i].label);
+                }
             }
         }
         return;
@@ -2842,6 +3206,13 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
     }
     // the sticks: where each started (or its resting place) and the knob - none for the drag camera, and only while a
     // finger holds them with "only while touched" (but always while editing the layout: they're dragged into place)
+    if (scope_touch_on && !editing) {
+        pthread_mutex_lock(&t_lock);
+        bool s_on = stick[0].on;
+        float scx = stick[0].cx, scy = stick[0].cy, skx = stick[0].kx, sky = stick[0].ky;
+        pthread_mutex_unlock(&t_lock);
+        custom_hud_draw_scope_joystick(dl, ImVec2(disp_w, disp_h), s_on, scx, scy, skx, sky, op);
+    }
     for (int s = 0; s < 2 && !custom_hud_active() && !icons_on; s++) {
         if (s == 1 && drag_camera()) continue;
         pthread_mutex_lock(&t_lock);

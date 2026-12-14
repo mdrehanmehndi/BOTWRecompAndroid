@@ -477,6 +477,43 @@ bool framepace_screen_active_190(int sid) {
     return st == 1 || st == 2;
 }
 
+void framepace_dump_nonzero_sids_190(char *out, size_t cap) {
+    if (!out || cap < 8) return;
+    out[0] = 0;
+    if (g_game_version < 190 || !GUEST_LO) return;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!valid_guest_ptr(holder)) return;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    if (!valid_guest_ptr(mgr) || mgr + 0x40 >= GUEST_HI) return;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    if (!valid_guest_ptr(list) || cnt > 128 || list + (uint64_t)cnt * 8 >= GUEST_HI) return;
+    size_t pos = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t scr = *(uint64_t *)(uintptr_t)(list + (uint64_t)i * 8);
+        if (!valid_guest_ptr(scr) || scr + 0x108 >= GUEST_HI) continue;
+        uint8_t st = *(uint8_t *)(uintptr_t)(scr + 0xfe);
+        if (st != 0 && pos + 12 < cap) {
+            pos += (size_t)snprintf(out + pos, cap - pos, "%u(s%u) ", i, (unsigned)st);
+        }
+    }
+}
+
+bool framepace_screen_visible_190(int sid) {
+    if (g_game_version < 190 || !GUEST_LO || sid < 0 || sid >= 128) return false;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!valid_guest_ptr(holder)) return false;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    if (!valid_guest_ptr(mgr) || mgr + 0x40 >= GUEST_HI) return false;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    if (!valid_guest_ptr(list) || (uint32_t)sid >= cnt || cnt > 128 || list + (uint64_t)cnt * 8 >= GUEST_HI) return false;
+    uint64_t scr = *(uint64_t *)(uintptr_t)(list + (uint64_t)sid * 8);
+    if (!valid_guest_ptr(scr) || scr + 0x108 >= GUEST_HI) return false;
+    uint8_t st = *(uint8_t *)(uintptr_t)(scr + 0xfe);
+    return st == 1 || st == 2 || st == 3;
+}
+
 bool framepace_scope_active_190(void) {
     // Do not force Screen 13 as Scope (causes false trigger during Runes); let scope_frame decide Scope HUD
     return false;

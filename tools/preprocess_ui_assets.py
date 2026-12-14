@@ -81,6 +81,7 @@ CONTEXTUAL_SPECS = [
     ("action_pull",      "ring_cut_pull",      0.86, 8),
     ("action_pin",       "ring_cut_pin",       0.84, 8),
     ("action_capture",   "ring_cut_capture",   0.86, 8),
+    ("action_selfie",    "ring_cut_selfie",    0.86, 8),
 ]
 
 
@@ -1035,6 +1036,32 @@ def generate_contextual_icon(stem: str) -> Image.Image:
         c_dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
         a = np.maximum(a, 1.0 - smoothstep(s * 0.036, s * 0.044, c_dist))
 
+    elif stem == "action_selfie":
+        # Japanese sumi-e Self-Portrait / Selfie: minimalist brushed portrait silhouette + camera-flip cycle arc
+        h_cx, h_cy = cx - s * 0.02, cy - s * 0.055
+        head_pts = _arc_pts(h_cx, h_cy, s * 0.115, s * 0.125, 0.0, 360.0, 24)
+        a = np.maximum(a, _brush_stroke_polyline(
+            s, head_pts, lambda t: s * (0.036 + 0.009 * np.sin(t * 2.0 * math.pi)), 923))
+        sh_pts = _arc_pts(h_cx, cy + s * 0.255, s * 0.22, s * 0.16, 198.0, 342.0, 22)
+        a = np.maximum(a, _brush_stroke_polyline(
+            s, sh_pts, lambda t: s * (0.042 * np.sin(t * math.pi) + 0.016), 925))
+        arc1 = _arc_pts(cx, cy, s * 0.305, s * 0.305, -135.0, 20.0, 28)
+        a = np.maximum(a, _brush_stroke_polyline(
+            s, arc1, lambda t: s * (0.026 + 0.016 * np.sin(t * math.pi)), 927))
+        tip1 = arc1[-1]
+        ang1 = math.radians(20.0 + 95.0)
+        for da in (-2.55, 2.55):
+            pa = (tip1[0] + math.cos(ang1 + da) * s * 0.095, tip1[1] + math.sin(ang1 + da) * s * 0.095)
+            a = np.maximum(a, _brush_stroke_polyline(s, [tip1, pa], lambda t: s * (0.032 - 0.014 * t), 929))
+        arc2 = _arc_pts(cx, cy, s * 0.305, s * 0.305, 55.0, 175.0, 22)
+        a = np.maximum(a, _brush_stroke_polyline(
+            s, arc2, lambda t: s * (0.022 + 0.014 * np.sin(t * math.pi)), 931))
+        tip2 = arc2[-1]
+        ang2 = math.radians(175.0 + 95.0)
+        for da in (-2.55, 2.55):
+            pa = (tip2[0] + math.cos(ang2 + da) * s * 0.085, tip2[1] + math.sin(ang2 + da) * s * 0.085)
+            a = np.maximum(a, _brush_stroke_polyline(s, [tip2, pa], lambda t: s * (0.030 - 0.012 * t), 933))
+
     else:
         # action_pull: Downward double Japanese brush chevron (Magnesis Pull Closer)
         for idx_c, y_off in enumerate((-s * 0.13, s * 0.11)):
@@ -1282,6 +1309,81 @@ def save_pair(stem: str, norm_rgba: Image.Image, glow_rgba: Image.Image, manifes
     print(f"[ui_assets] {src_label:28s} -> {stem}.png + _glow.png {norm_rgba.size}")
 
 
+def generate_wheel_swirl_tex(w: int = 320, h: int = 320) -> Image.Image:
+    """Procedural high-contrast black Sheikah wind-eddy / concentric swirl texture (no external image)."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    u = xx / float(w)
+    v = yy / float(h)
+    two_pi = 2.0 * math.pi
+
+    # Gentle seamless periodic domain warp so swirl circles stay organic / hand-carved
+    ax = two_pi * u
+    ay = two_pi * v
+    wx = 0.036 * np.sin(ax * 2.0 + 0.8 * np.cos(ay * 2.0)) + 0.018 * np.cos(ay * 3.0 - ax * 2.0)
+    wy = 0.036 * np.cos(ay * 2.0 + 0.8 * np.sin(ax * 2.0)) + 0.018 * np.sin(ax * 3.0 + ay * 2.0)
+    ux = (u + wx) % 1.0
+    vy = (v + wy) % 1.0
+
+    # Single smooth C^inf stream function psi = gentle wave + summed Gaussian swirl eddies
+    # Level curves of psi naturally form nested concentric vortex eyes linked by bundled waves!
+    psi = (
+        0.34 * np.sin(two_pi * (ux * 2.0 + 0.35 * np.sin(two_pi * vy)))
+        + 0.28 * np.cos(two_pi * (vy * 2.0 - 0.35 * np.cos(two_pi * ux)))
+        + 0.14 * np.sin(two_pi * (ux * 3.0 + vy * 2.0))
+    )
+
+    eddies = [
+        (0.16, 0.20, 0.15,  1.95),
+        (0.52, 0.15, 0.13, -1.85),
+        (0.84, 0.24, 0.14,  1.90),
+        (0.33, 0.49, 0.16, -2.10),
+        (0.71, 0.54, 0.16,  2.05),
+        (0.15, 0.78, 0.14, -1.85),
+        (0.49, 0.84, 0.15,  1.95),
+        (0.86, 0.82, 0.14, -1.90),
+        (0.59, 0.37, 0.10,  1.45),
+        (0.17, 0.50, 0.10,  1.40),
+        (0.87, 0.52, 0.10, -1.35),
+    ]
+    for cx_e, cy_e, sig, amp in eddies:
+        dx = ((ux - cx_e + 0.5) % 1.0) - 0.5
+        dy = ((vy - cy_e + 0.5) % 1.0) - 0.5
+        r2 = dx * dx + dy * dy
+        psi += amp * np.exp(-r2 / (2.0 * sig * sig))
+
+    # Periodic central-difference gradient so contour strokes stay crisp & uniform thickness
+    freq = 7.4 * math.pi
+    phase = psi * freq
+    dpx = 0.5 * (np.roll(phase, -1, axis=1) - np.roll(phase, 1, axis=1))
+    dpy = 0.5 * (np.roll(phase, -1, axis=0) - np.roll(phase, 1, axis=0))
+    grad = np.hypot(dpx, dpy)
+
+    # Crisp pixel-space contour strokes (~1.05px half-width) with wide black troughs between lines
+    dist_px = np.abs(np.cos(phase)) / np.maximum(grad, 1e-4)
+    flat_damp = smoothstep(0.18, 0.52, grad)  # Flat saddle plateaus drop to deep black, zero fog
+    ridge = np.clip(1.0 - smoothstep(0.28, 1.05, dist_px), 0.0, 1.0) * flat_damp
+
+    # Subtle dry-ink paper grain & dark ink pools while keeping abundant swirl coverage
+    fine_grain = make_value_noise(h, w, 96, 96, seed=733)
+    pool_mask = make_value_noise(h, w, 9, 9, seed=409)
+    ridge = ridge * np.clip(0.58 + 0.42 * fine_grain, 0.0, 1.0) * np.clip((pool_mask + 0.14) * 1.15, 0.34, 1.0)
+    ridge = np.power(np.clip(ridge, 0.0, 1.0), 1.25)
+
+    # Pure deep jet-black (#000000) in ~78% negative space + crisp muted slate-cyan swirl strokes
+    lum = ridge * 175.0
+    r_ch = np.clip(lum * 0.68, 0.0, 255.0).round().astype(np.uint8)
+    g_ch = np.clip(lum * 0.90, 0.0, 255.0).round().astype(np.uint8)
+    b_ch = np.clip(lum * 0.96, 0.0, 255.0).round().astype(np.uint8)
+    # Translucent pure-black valleys (~128) + crisp higher-alpha swirl strokes (~244)
+    a_ch = np.clip(128.0 + ridge * 116.0, 0.0, 244.0).round().astype(np.uint8)
+    return Image.merge("RGBA", (
+        Image.fromarray(r_ch, mode="L"),
+        Image.fromarray(g_ch, mode="L"),
+        Image.fromarray(b_ch, mode="L"),
+        Image.fromarray(a_ch, mode="L"),
+    ))
+
+
 def main() -> int:
     if not os.path.isdir(SRC_DIR):
         print(f"ERROR: Source UI directory missing: {SRC_DIR}", file=sys.stderr)
@@ -1387,6 +1489,10 @@ def main() -> int:
     fan_arch = generate_rune_fan_arch(608, 304)
     fan_arch.save(os.path.join(DST_DIR, "rune_fan_arch.png"), format="PNG", optimize=True)
     print(f"[ui_assets] sumi_arch                    -> rune_fan_arch.png {fan_arch.size}")
+
+    swirl_tex = generate_wheel_swirl_tex(320, 320)
+    swirl_tex.save(os.path.join(DST_DIR, "wheel_swirl_tex.png"), format="PNG", optimize=True)
+    print(f"[ui_assets] wheel_swirl                  -> wheel_swirl_tex.png {swirl_tex.size}")
 
     with open(os.path.join(DST_DIR, "manifest.json"), "w", encoding="utf-8") as mf:
         json.dump(manifest, mf, indent=2)

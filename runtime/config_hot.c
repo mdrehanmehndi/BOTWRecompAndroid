@@ -66,6 +66,8 @@ static void set_ws_defaults(WidescreenConfig *c) {
     c->title_cover_min_h = 480.0f;
     c->loading_band_y_thresh = 350.0f;
     c->hud_suppressed_fade_alpha = 0.85f;
+    c->movie_ambient_fill = true;
+    c->movie_ambient_intensity = 0.38f;
     c->n_extra_backdrop_hashes = 0;
 }
 
@@ -207,13 +209,16 @@ static void write_ws_defaults_if_missing(const char *path, const WidescreenConfi
             "  \"title_cover_min_h\": %.1f,\n"
             "  \"loading_band_y_thresh\": %.1f,\n"
             "  \"hud_suppressed_fade_alpha\": %.2f,\n"
+            "  \"movie_ambient_fill\": %s,\n"
+            "  \"movie_ambient_intensity\": %.2f,\n"
             "  \"extra_backdrop_hashes\": []\n"
             "}\n",
             c->map_bottom_bar_y_offset, c->map_top_bar_y_offset,
             c->map_backdrop_min_w, c->map_backdrop_min_h,
             c->dimmer_min_w, c->dimmer_min_h, c->dimmer_max_center_x,
             c->title_cover_min_w, c->title_cover_min_h,
-            c->loading_band_y_thresh, c->hud_suppressed_fade_alpha);
+            c->loading_band_y_thresh, c->hud_suppressed_fade_alpha,
+            c->movie_ambient_fill ? "true" : "false", c->movie_ambient_intensity);
     fclose(f);
 }
 
@@ -481,6 +486,8 @@ void config_hot_reload(void) {
         json_float(wjson, "title_cover_min_h", &ws.title_cover_min_h, 300.0f, 2000.0f);
         json_float(wjson, "loading_band_y_thresh", &ws.loading_band_y_thresh, 200.0f, 360.0f);
         json_float(wjson, "hud_suppressed_fade_alpha", &ws.hud_suppressed_fade_alpha, 0.1f, 1.0f);
+        json_bool(wjson, "movie_ambient_fill", &ws.movie_ambient_fill);
+        json_float(wjson, "movie_ambient_intensity", &ws.movie_ambient_intensity, 0.0f, 1.5f);
         parse_extra_hashes(wjson, &ws);
         free(wjson);
     }

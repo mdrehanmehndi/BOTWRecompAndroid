@@ -3151,11 +3151,20 @@ static VkRect2D scissor_rect(void) {
         extern float widescreen_factor(void);
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
         float g = widescreen_factor();
-        if (t0 && g_off_layout && g > 1.001f && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
+        extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void);
+        extern bool framepace_screen_visible_190(int);
+        bool unclip_wide = widescreen_is_title_active() || widescreen_is_real_loading() ||
+                           (g_game_version >= 190 && framepace_screen_visible_190(4));
+        if (t0 && g_off_layout && !unclip_wide && g > 1.001f && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
             vk_texture_scale_group(t0) == RS_OUT) {
             int b0 = (int)floorf(w * (1 - 1 / g) * 0.5f), b1 = w - b0;
             if (x < b0) { sw -= b0 - x; x = b0; }
             if (x + sw > b1) sw = b1 - x;
+                } else if (t0 && sw > 0 && sh > 0 && g < 0.999f && widescreen_ui_centred() && widescreen_in_menu() &&
+                   vk_texture_scale_group(t0) == RS_OUT) {
+            int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
+            if (y <= b0 + 28) { sh += y; y = 0; }
+            if (y + sh >= b1 - 28) { sh = h - y; }
         }
     }
     if (x >= w || y >= h) { x = y = 0; sw = sh = 0; }
@@ -5406,7 +5415,7 @@ static bool tall_full_cover(const float *f) {
     float y0 = f[23] + f[21] * (f[135] - f[133]), y1 = f[23] + f[21] * f[135];
     if (y0 > y1) { float t = y0; y0 = y1; y1 = t; }
     if (!isfinite(x0) || !isfinite(x1) || !isfinite(y0) || !isfinite(y1)) return false;
-    return (x1 - x0) >= 1279.5f && x0 < 639.5f && x1 > -639.5f && y0 <= -359.5f && y1 >= 359.5f;
+    return (x1 - x0) >= 1220.0f && (y1 - y0) >= 660.0f && x0 <= -600.0f && x1 >= 600.0f && y0 <= -325.0f && y1 >= 325.0f;
 }
 
 static void tall_fit_proj(float *m, float g, bool vert_plus, bool fixed) {
@@ -5444,6 +5453,69 @@ static void panefix_log(const char *why, const float *f) {
     extern bool widescreen_in_menu(void);
     LOG("[panefix] frame %llu fs %016llx %s x %.1f r33 %.0f %.0f r11 %.0f %.0f menu %d/%d\n", (unsigned long long)renderer_present_count(),
         (unsigned long long)g_cur_fs_hash, why, f[19], f[132], f[133], f[44], f[45], framepace_in_menu(), widescreen_in_menu());
+}
+
+static bool g_scope_matte_pending = false;
+static uint64_t g_scope_matte_frame = 0;
+
+static void vk_draw_scope_matte(VkCommandBuffer cb) {
+    g_scope_matte_pending = false;
+    if (!pass_ncolor || pass_w == 0 || pass_h == 0) return;
+    NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+    if (!t0 || vk_texture_scale_group(t0) != RS_OUT) return;
+    uint64_t pf = renderer_present_count();
+    if (g_scope_matte_frame == pf) return;
+    g_scope_matte_frame = pf;
+
+    extern float widescreen_factor(void);
+    extern bool widescreen_ui_centred(void);
+    float g = widescreen_ui_centred() ? widescreen_factor() : 1.0f;
+    if (!isfinite(g) || g < 0.50f || g > 3.0f) g = 1.0f;
+
+    float fy = (g < 0.999f) ? ((304.0f / 360.0f) * g) : (304.0f / 360.0f);
+    int y_top = (int)ceilf((float)pass_h * 0.5f * (1.0f - fy)) + 1;
+    int y_bot = (int)floorf((float)pass_h * 0.5f * (1.0f + fy)) - 1;
+    if (y_top < 0) y_top = 0;
+    if (y_top > (int)pass_h) y_top = (int)pass_h;
+    if (y_bot < 0) y_bot = 0;
+    if (y_bot > (int)pass_h) y_bot = (int)pass_h;
+
+    VkClearRect rects[4];
+    int nr = 0;
+    if (y_top > 0) {
+        rects[nr++] = (VkClearRect){{{0, 0}, {pass_w, (uint32_t)y_top}}, 0, 1};
+    }
+    if (y_bot < (int)pass_h) {
+        rects[nr++] = (VkClearRect){{{0, y_bot}, {pass_w, pass_h - (uint32_t)y_bot}}, 0, 1};
+    }
+    if (g > 1.001f) {
+        float fx = 1.0f / g;
+        int x_left = (int)ceilf((float)pass_w * 0.5f * (1.0f - fx)) + 2;
+        int x_right = (int)floorf((float)pass_w * 0.5f * (1.0f + fx)) - 2;
+        if (x_left > (int)pass_w) x_left = (int)pass_w;
+        if (x_right < 0) x_right = 0;
+        if (x_left > 0) {
+            rects[nr++] = (VkClearRect){{{0, 0}, {(uint32_t)x_left, pass_h}}, 0, 1};
+        }
+        if (x_right < (int)pass_w) {
+            rects[nr++] = (VkClearRect){{{x_right, 0}, {pass_w - (uint32_t)x_right, pass_h}}, 0, 1};
+        }
+    }
+    if (nr > 0) {
+        VkClearAttachment att = {0};
+        att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        att.colorAttachment = 0;
+        att.clearValue.color.float32[0] = 0.008f;
+        att.clearValue.color.float32[1] = 0.011f;
+        att.clearValue.color.float32[2] = 0.016f;
+        att.clearValue.color.float32[3] = 1.0f;
+        vkCmdClearAttachments(cb, 1, &att, (uint32_t)nr, rects);
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            LOG("[scope-matte] armed g=%.4f pass=%ux%u rects=%d y=(%d..%d)\n", g, pass_w, pass_h, nr, y_top, y_bot);
+        }
+    }
 }
 
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -5610,7 +5682,25 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     size >= 0x230 ? f[19] : 0, size >= 0x230 ? f[23] : 0, size >= 0x230 ? f[16] : 0, size >= 0x230 ? f[21] : 0, f[0], f[5],
                     f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[15]);
         }
-        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 && f[2] == 0 &&
+        {
+            // 1-shot diagnostic for non-pane RS_OUT draws while 2D Map is open (to verify map place-name UBOs)
+            extern bool widescreen_map_open(float wide);
+            static uint64_t s_map_diag_frames = 0, s_map_diag_last_pf = 0;
+            static int s_map_diag_n = 0;
+            if (t0 && vk_texture_scale_group(t0) == RS_OUT && widescreen_map_open(widescreen_factor())) {
+                uint64_t pf_d = renderer_present_count();
+                if (pf_d != s_map_diag_last_pf) { s_map_diag_last_pf = pf_d; s_map_diag_frames++; }
+                if (s_map_diag_frames == 15 && s_map_diag_n < 25 && (size < 0x230 || f[15] != 0.0f)) {
+                    s_map_diag_n++;
+                    LOG("[map-txt-diag] fs=%016llx sz=%#llx r0=(%.4f,%.4f,%.4f,%.3f) r1=(%.4f,%.4f,%.4f,%.3f) r3=(%.2f,%.2f,%.2f,%.2f)\n",
+                        (unsigned long long)g_cur_fs_hash, (unsigned long long)size,
+                        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[12], f[13], f[14], f[15]);
+                }
+            }
+        }
+        bool _ui_axis_ok = (f[1] == 0 && f[2] == 0) ||
+                           (f[15] > 1.0f && f[2] == 0 && fabsf(f[1]) <= fabsf(f[0]) * 1.5f && fabsf(f[4]) <= fabsf(f[5]) * 1.5f);
+        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && _ui_axis_ok &&
             f[0] > 0) {
             // The minimap group up top with the on-screen controls (widescreen.c widescreen_hud_top): a pane's y (f[23],
             // layout units) and a text's origin (its rows 1 plus a share of row 3: 360 layout units an NDC unit) - and
@@ -5636,6 +5726,36 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             : 0;
             // (the disc itself, at 510, -240: the same shader draws another piece of the group at 328, -302 - in a shrine,
             // with no minimap, it came and went and took the group up and down with it every second, #261)
+            bool is_scope_mask = pane && fabsf(f[23]) < 2.0f &&
+                ((fabsf(fabsf(f[19]) - 960.0f) < 4.0f && fabsf(f[132] - 960.0f) < 4.0f && fabsf(f[133] - 960.0f) < 4.0f) ||
+                 (fabsf(fabsf(f[19]) - 640.0f) < 4.0f && fabsf(f[132] - 640.0f) < 4.0f && fabsf(f[133] - 800.0f) < 4.0f) ||
+                 (fabsf(fabsf(f[19]) - 640.0f) < 4.0f && fabsf(f[132] - 320.0f) < 4.0f && fabsf(f[133] - 608.0f) < 4.0f));
+            if (is_scope_mask) {
+                extern void widescreen_scope_seen(void);
+                widescreen_scope_seen();
+                bool is_univ_960 = (f[132] > 900.0f);
+                if (tall) {
+                    VkSpan c = vk_transient_copy(f, size, 256);
+                    float *m = (float *)c.ptr;
+                    tall_fit_proj(m, g, vert_plus, fixed);
+                    if (!is_univ_960) {
+                        float half_h = f[133] * 0.5f;
+                        float s = fmaxf(1.0f, (360.0f / (half_h * g)) * 1.01f);
+                        for (int i = 0; i < 4; i++) m[i] *= s;
+                        for (int i = 4; i < 8; i++) m[i] *= s;
+                    }
+                    return ubo_span(c, size);
+                }
+                if (g > 1.001f) {
+                    VkSpan c = vk_transient_copy(f, size, 256);
+                    float *m = (float *)c.ptr;
+                    float s = is_univ_960 ? 1.0f : (fmaxf(g, 360.0f / (f[133] * 0.5f)) * 1.01f);
+                    float sx = fixed ? (s / g) : s;
+                    for (int i = 0; i < 4; i++) m[i] *= sx;
+                    for (int i = 4; i < 8; i++) m[i] *= s;
+                    return ubo_span(c, size);
+                }
+            }
             if (pane && g_cur_fs_hash == 0xd1d87dfe0c81ad63ull && fabsf(lx - 510.0f) < 30.0f && fabsf(ly + 240.0f) < 30.0f) {
                 extern void widescreen_minimap_seen(void);  // (the minimap's disc, at 510, -240: it's on screen)
                 widescreen_minimap_seen();
@@ -5658,22 +5778,28 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && full_width_pane(f) && widescreen_in_menu())
                     widescreen_map_seen();  // (the map's terrain)
                 bool cropped = widescreen_cropped();
-                if (!cropped && widescreen_in_menu() && pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && full_width_pane(f)) {
-                    // Stretch map terrain vertically to fill the narrow display (matching map_open markers/headers).
+                if (!cropped && widescreen_in_menu() && pane && g_cur_fs_hash == 0xe91b1fb6e1eb920bull && (full_width_pane(f) || widescreen_map_open(g))) {
+                    // Uniform 1:1 cover-fill for map terrain on narrow screens (zero vertical stretch).
                     panefix_log("tall-map-terrain", f);
-                    if (adapted) {
+                    if (adapted || fixed) {
                         VkSpan c = vk_transient_copy(f, size, 256);
                         float *m = (float *)c.ptr;
-                        if (vert_plus) { for (int i = 4; i < 8; i++) m[i] /= g; }
-                        else { for (int i = 0; i < 4; i++) m[i] *= g; }
+                        if (adapted && vert_plus) {
+                            for (int i = 0; i < 4; i++) m[i] /= g;
+                            for (int i = 4; i < 8; i++) m[i] /= g;
+                        } else {
+                            for (int i = 0; i < 4; i++) m[i] /= g;
+                        }
                         return ubo_span(c, size);
                     }
                 } else {
                     // Preserve full-height covers (fades, blurred pause world, 4542-wide sliding dimmers) while
                     // leaving title/scope unstretched so present_crop letterboxes them cleanly.
-                    bool is_backdrop = pane && g_wide_backdrop && fabsf(f[19]) < 1.0f &&
-                                       (g_cur_fs_hash == 0xc94630386244616eull || g_cur_fs_hash == 0xd4fa32dabc35066cull);
-                    bool is_cover = !cropped && pane && tall_full_cover(f);
+                    extern bool widescreen_is_title_active(void);
+                    bool title_art_t = widescreen_is_title_active() && pane && (f[133] > 725.0f || f[132] > 1285.0f);
+                    bool is_backdrop = !title_art_t && pane && g_wide_backdrop && fabsf(f[19]) < 8.0f &&
+                                       fabsf(f[16]) * f[132] >= 1180.0f && fabsf(f[21]) * f[133] >= 660.0f;
+                    bool is_cover = !title_art_t && !cropped && !widescreen_map_open(g) && pane && tall_full_cover(f);
                     // Full-width edge bands (e.g. loading screen 1280x275 cream header) extend their outer screen-touching
                     // edge to +-360/g while pinning their interior seam in place.
                     float y_lo = 0, y_hi = 0, e_need = 0;
@@ -5701,6 +5827,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             if (vert_plus) { for (int i = 4; i < 8; i++) m[i] /= g; }
                             else { for (int i = 0; i < 4; i++) m[i] *= g; }
                             return ubo_span(c, size);
+                        } else if (fixed && (is_backdrop || is_cover)) {
+                            VkSpan c = vk_transient_copy(f, size, 256);
+                            float *m = (float *)c.ptr;
+                            tall_fit_proj(m, g, vert_plus, fixed);
+                            for (int i = 20; i < 24; i++) m[i] /= g;
+                            return ubo_span(c, size);
                         }
                     } else if (top_band || bot_band) {
                         if (!widescreen_in_menu()) {
@@ -5721,29 +5853,60 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                             return ubo_span(c, size);
                         }
                     } else if (!cropped && widescreen_map_open(g) && ((pane && (adapted || fixed)) || text)) {
-                        // Spread map panes/markers/texts vertically to match full-height terrain, keeping full-width
-                        // map headers/bars (height >= 607.5 or y beyond +-360.5) stretched with the terrain.
                         panefix_log(pane ? "tall-map-pane" : "tall-map-text", f);
                         VkSpan c = vk_transient_copy(f, size, 256);
                         float *m = (float *)c.ptr;
+                        float e = 360.0f * (1.0f / g - 1.0f);
                         if (pane) {
-                            tall_fit_proj(m, g, vert_plus, fixed);
-                            bool stretch_y = full_width_pane(f) ||
-                                             (fabsf(f[23]) < 1.0f &&
-                                              (f[133] >= 607.5f || f[135] - f[133] < -360.5f || f[135] > 360.5f));
-                            if (stretch_y) {
-                                for (int i = 20; i < 24; i++) m[i] /= g;
+                            float my_lo = f[23] + f[21] * (f[135] - f[133]);
+                            float my_hi = f[23] + f[21] * f[135];
+                            bool hbar = fabsf(f[20]) < 0.01f && f[21] > 0.01f && fabsf(f[22]) < 0.01f &&
+                                        f[132] >= 600.0f && f[133] >= 12.0f && f[133] <= 220.0f &&
+                                        isfinite(my_lo) && isfinite(my_hi);
+                            bool map_corner_top = fabsf(lx) >= 480.0f && ly >= 285.0f && f[132] <= 360.0f && f[133] <= 220.0f;
+                            bool map_corner_bot = fabsf(lx) >= 480.0f && ly <= -285.0f && f[132] <= 360.0f && f[133] <= 220.0f;
+                            bool map_top_bar = fabsf(ly) < 380.0f && ((hbar && my_hi >= 295.0f && my_lo >= 230.0f) || map_corner_top);
+                            bool map_bot_bar = fabsf(ly) < 380.0f && ((hbar && my_lo <= -295.0f && my_hi <= -230.0f) || map_corner_bot);
+                            bool map_bg = ((g_cur_fs_hash == 0x10e88719ecc264caull || g_cur_fs_hash == 0x788c13ca6535ac0full) &&
+                                           full_width_pane(f) && f[133] >= 680.0f && fabsf(f[19]) <= 60.0f);
+                            bool map_corner_gauge = (ly >= -360.0f && ly <= -140.0f) &&
+                                                    ((fabsf(lx) >= 520.0f && f[132] <= 340.0f) ||
+                                                     (lx >= 360.0f && ly <= -210.0f && f[132] <= 340.0f) ||
+                                                     (lx >= 320.0f && f[132] >= 120.0f && f[132] <= 460.0f));
+                            if (map_top_bar) {
+                                tall_fit_proj(m, g, vert_plus, fixed);
+                                m[23] = f[23] + e;
+                            } else if (map_bot_bar || map_corner_gauge) {
+                                tall_fit_proj(m, g, vert_plus, fixed);
+                                m[23] = f[23] - e;
+                            } else if (map_bg) {
+                                tall_fit_proj(m, g, vert_plus, fixed);
+                                if (f[133] < 850.0f) for (int i = 20; i < 24; i++) m[i] /= g;
                             } else {
-                                m[23] = fabsf(f[23]) <= 360.0f ? f[23] / g
-                                                               : f[23] + copysignf(360.0f * (1.0f / g - 1.0f), f[23]);
+                                if (adapted && vert_plus) {
+                                    for (int i = 0; i < 4; i++) m[i] /= g;
+                                    for (int i = 4; i < 8; i++) m[i] /= g;
+                                } else {
+                                    for (int i = 0; i < 4; i++) m[i] /= g;
+                                }
                             }
                         } else {
-                            if (vert_plus) {
-                                if (fixed) { for (int i = 4; i < 7; i++) m[i] *= g; }
-                                else m[7] /= g;
+                            bool top_bar_txt = (ly >= 295.0f);
+                            bool bot_bar_txt = (ly <= -295.0f) ||
+                                               (lx <= -460.0f && ly <= -140.0f && ly >= -360.0f);
+                            if (top_bar_txt) {
+                                tall_fit_proj(m, g, vert_plus, fixed);
+                                for (int i = 0; i < 4; i++) m[4 + i] += e * (fixed ? 1.0f : g) / 360.0f * m[12 + i];
+                            } else if (bot_bar_txt) {
+                                tall_fit_proj(m, g, vert_plus, fixed);
+                                for (int i = 0; i < 4; i++) m[4 + i] -= e * (fixed ? 1.0f : g) / 360.0f * m[12 + i];
+                            } else if (vert_plus && !fixed) {
+                                // Match tall-map-terrain 1/g cover-fill on BOTH axes (including condensed place-name fonts)
+                                for (int i = 0; i < 4; i++) m[i] /= g;
+                                for (int i = 4; i < 8; i++) m[i] /= g;
                             } else {
-                                if (!fixed) { for (int i = 0; i < 4; i++) m[i] *= g; }
-                                for (int i = 4; i < 7; i++) m[i] *= g;
+                                // Fixed 16:9 camera text on tall cover-fill map: widen X by 1/g so labels stay locked to terrain
+                                for (int i = 0; i < 4; i++) m[i] /= g;
                             }
                         }
                         return ubo_span(c, size);
@@ -5755,8 +5918,17 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                    (text ? widescreen_hud_anchor_text(lx, ly) : widescreen_hud_anchor(lx, ly));
                         float dx = widescreen_hud_top_dx(lx, ly);
                         if (vert_plus) {
+                            extern bool framepace_is_movie_state(void);
+                            bool is_movie_crop = cropped && framepace_is_movie_state();
                             if (!fixed) {
-                                if (dy != 0 || dx != 0) {
+                                if (is_movie_crop) {
+                                    // Movies present without UV crop (crop[3]=1, vh*=g): undo vert_plus Y shrink for subtitles
+                                    VkSpan c = vk_transient_copy(f, size, 256);
+                                    float *m = (float *)c.ptr;
+                                    for (int i = 4; i < 8; i++) m[i] /= g;
+                                    return ubo_span(c, size);
+                                }
+                                if (!cropped && (dy != 0 || dx != 0)) {
                                     VkSpan c = vk_transient_copy(f, size, 256);
                                     float *m = (float *)c.ptr;
                                     if (pane) { m[23] += dy; m[19] += dx; }
@@ -5766,13 +5938,17 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                     }
                                     return ubo_span(c, size);
                                 }
-                            } else {
+                            } else if (!is_movie_crop) {
+                                // Fixed 16:9 camera (including centered 16:9 map popups where present_crop uses crop[3]=g):
+                                // scale Y by g so it lands 1:1 inside the [-g, +g] vertical band with zero stretch.
                                 VkSpan c = vk_transient_copy(f, size, 256);
                                 float *m = (float *)c.ptr;
-                                if (pane && dy != 0) m[23] += dy;
-                                if (pane && dx != 0) m[19] += dx;
-                                if (text && dy != 0) for (int i = 0; i < 4; i++) m[4 + i] += dy / 360.0f * m[12 + i];
-                                if (text && dx != 0) for (int i = 0; i < 4; i++) m[i] += dx / 640.0f * m[12 + i];
+                                if (!cropped) {
+                                    if (pane && dy != 0) m[23] += dy;
+                                    if (pane && dx != 0) m[19] += dx;
+                                    if (text && dy != 0) for (int i = 0; i < 4; i++) m[4 + i] += dy / 360.0f * m[12 + i];
+                                    if (text && dx != 0) for (int i = 0; i < 4; i++) m[i] += dx / 640.0f * m[12 + i];
+                                }
                                 for (int i = 4; i < 8; i++) m[i] *= g;
                                 return ubo_span(c, size);
                             }
@@ -5807,9 +5983,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             }
         }
         if (widescreen_ui_centred() && widescreen_factor() > 1.001f && t0 && vk_texture_scale_group(t0) == RS_OUT &&
-            f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 && f[2] == 0) {
+            f[12] == 0 && f[13] == 0 && f[14] == -1.0f && _ui_axis_ok) {
             float g = widescreen_factor();
-            extern bool framepace_in_menu(void);
+            extern bool framepace_in_menu(void), widescreen_is_real_loading(void);
             if (g_debug_frame && size >= 0x230 && f[15] == 0)
                 LOG("[pane] fs %016llx x %.1f y %.1f m %.3f %.3f proj %.3f %.3f wide %d\n", (unsigned long long)g_cur_fs_hash, f[19],
                     f[23], f[16], f[21], f[0], f[5], g_wide_backdrop);
@@ -5829,16 +6005,78 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 extern void widescreen_scope_seen(void);  // (the scope's frame bars: the view keeps 16:9 with bars)
                 widescreen_scope_seen();
             }
-            if (size >= 0x230 && f[15] == 0 && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f * g) < 0.01f && g_wide_backdrop &&
-                fabsf(f[19]) < 1.0f && (g_cur_fs_hash == 0xd4fa32dabc35066cull || g_cur_fs_hash == 0xc94630386244616eull)) {
-                // (the blurred world: nn::ui2d's textured pane shader, centred; and the pause menu's layer over it that
-                // holds the 3D Link and the menu's darkening, c9463038 - left in the middle 16:9 part, it darkened only
-                // that part: an edge each side, 2026-10-28)
-                VkSpan c = vk_transient_copy(f, size, 256);  // (the pane's x row, about the layout's middle)
+            extern bool widescreen_is_title_active(void), widescreen_is_title_subscreen_active(void), widescreen_talk(void);
+            extern bool framepace_screen_active_190(int);
+            bool title_sub_w = widescreen_is_title_subscreen_active();
+            bool title_art_w = widescreen_is_title_active() && !g_wide_backdrop && size >= 0x230 && f[15] == 0 &&
+                               (f[132] >= 1590.0f || f[133] >= 790.0f);
+            bool is_cliff_w = widescreen_is_title_active() && size >= 0x230 && f[15] == 0 &&
+                              fabsf(f[132] - 624.0f) < 2.0f && fabsf(f[133] - 900.0f) < 2.0f;
+            if (is_cliff_w) {
+                // Seal TitleBGLink cliff right edge >= 640*g + 4 regardless of .bflan pan across all wide ratios
+                VkSpan c = vk_transient_copy(f, size, 256);
+                float *m = (float *)c.ptr;
+                float edge_r = 640.0f * g + 4.0f;
+                float cur_r = m[19] + m[16] * (f[134] + f[132]);
+                if (cur_r < edge_r) m[19] += (edge_r - cur_r);
+                return ubo_span(c, size);
+            }
+            bool is_title_vign_l = widescreen_is_title_active() && title_sub_w && size >= 0x230 && f[15] == 0 &&
+                                   fabsf(f[19] - 160.0f) < 1.0f && fabsf(f[23]) < 1.0f &&
+                                   fabsf(f[132] - 480.0f) < 1.0f && fabsf(f[133] - 720.0f) < 1.0f;
+            if (is_title_vign_l) {
+                // Keep Title_00 FBLayout_00/01 joined seamlessly to FBLayout_02/03 behind Load Save / Options
+                VkSpan c = vk_transient_copy(f, size, 256);
+                ((float *)c.ptr)[19] += 640.0f * (g - 1.0f);
+                return ubo_span(c, size);
+            }
+            bool map_slide_cap = widescreen_map_open(g) && !widescreen_map_centred(g) && g_wide_backdrop &&
+                                 fabsf(f[16]) * f[132] >= 1200.0f && fabsf(f[21]) * f[133] >= 680.0f;
+            bool is_wide_glass = (g_wide_backdrop && fabsf(f[19]) < 8.0f &&
+                                  fabsf(f[16]) * f[132] >= 1180.0f && fabsf(f[21]) * f[133] >= 660.0f) || map_slide_cap;
+            bool is_scaled_full = (size >= 0x230 && f[15] == 0 && tall_full_cover(f));
+            extern bool framepace_screen_visible_190(int), widescreen_in_menu(void);
+            bool is_1280_slice_geom = (f[134] <= -639.0f || f[134] + f[132] >= 639.0f ||
+                                       (f[132] >= 960.0f && fabsf(f[134] + f[132] * 0.5f) < 1.0f));
+            bool is_centered_1280_wnd = (widescreen_in_menu() && size >= 0x230 && f[15] == 0 &&
+                                         fabsf(f[23]) < 1.0f && fabsf(f[19]) < 640.0f &&
+                                         f[44] >= 1279.5f && f[44] <= 1360.0f &&
+                                         f[45] >= 580.0f && f[45] <= 760.0f &&
+                                         f[46] == 0.0f && f[47] == 0.0f && is_1280_slice_geom);
+            if (g_cur_fs_hash == 0x9b989759db6e6606ull) {
+                static int s_pfs = 0;
+                if (s_pfs < 2) {
+                    s_pfs++;
+                    for (int ci = 0; ci < 6; ci++) {
+                        if (st.ubuf[1][ci].addr && st.ubuf[1][ci].size >= 16) {
+                            const float *pf = (const float *)(uintptr_t)st.ubuf[1][ci].addr;
+                            LOG("[pill-fs] cb%d sz=%llu f0..7=(%.4f,%.4f,%.4f,%.4f | %.4f,%.4f,%.4f,%.4f)\n",
+                                ci, (unsigned long long)st.ubuf[1][ci].size,
+                                pf[0], pf[1], pf[2], pf[3],
+                                st.ubuf[1][ci].size >= 32 ? pf[4] : 0.0f, st.ubuf[1][ci].size >= 32 ? pf[5] : 0.0f,
+                                st.ubuf[1][ci].size >= 32 ? pf[6] : 0.0f, st.ubuf[1][ci].size >= 32 ? pf[7] : 0.0f);
+                        }
+                    }
+                }
+            }
+            if (size >= 0x230 && f[15] == 0 && widescreen_talk() && fabsf(f[23] + 235.0f) < 25.0f && fabsf(f[19]) < 40.0f) {
+                static int s_pl_log = 0;
+                if (s_pl_log < 6) {
+                    s_pl_log++;
+                    LOG("[pill-diag] fs=%016llx wb=%d x=%.1f y=%.1f sc=(%.2f,%.2f) sz=(%.0f,%.0f) r11=(%.0f,%.0f) r33=(%.1f,%.1f) uv=(%.3f,%.3f,%.3f,%.3f)\n",
+                        (unsigned long long)g_cur_fs_hash, g_wide_backdrop, f[19], f[23], f[16], f[21], f[132], f[133], f[44], f[45], f[134], f[135],
+                        f[24], f[25], f[26], f[27]);
+                }
+            }
+
+            if (!title_art_w && size >= 0x230 && f[15] == 0 && f[0] > 0 && fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f * g) < 0.01f &&
+                (is_wide_glass || is_centered_1280_wnd)) {
+                // Universal widened world/blur backdrop & centered 1280w 9-slice menu vignettes/dimmers (never triggers band_block)
+                VkSpan c = vk_transient_copy(f, size, 256);
                 for (int i = 16; i < 20; i++) ((float *)c.ptr)[i] *= g;
                 return ubo_span(c, size);
-            } else if (size >= 0x230 && f[15] == 0 && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f * g) < 0.01f &&
-                       full_width_pane(f)) {
+            } else if (!title_art_w && size >= 0x230 && f[15] == 0 && f[0] > 0 && fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f * g) < 0.01f &&
+                       (full_width_pane(f) || is_scaled_full)) {
                 panefix_log("full-width", f);
                 extern void widescreen_band_seen(void);  // (a screen of its own: the HUD stays put, widescreen_hud_shift)
                 widescreen_band_seen();
@@ -5853,27 +6091,59 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 return ubo_span(c, size);
             } else if (widescreen_map_open(g) && !widescreen_map_centred(g) && size >= 0x230 && f[15] == 0 && f[0] > 0 &&
                        (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f * g) < 0.01f || fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f)) {
-                // The map (map_open): its terrain is stretched g times across the wide screen (full-width above), so
-                // everything placed on it - markers, names, the frame's pieces - goes g times farther from the middle,
-                // keeping its own shape. In the middle 16:9 part they drifted off their places as the map moved
-                // sideways, and the frame stopped short of the screen's sides (2026-11-02). (A layout through its own
-                // 16:9 camera: narrowed to the widened camera's first, as below.)
                 VkSpan c = vk_transient_copy(f, size, 256);
                 float *m = (float *)c.ptr;
-                if (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f) for (int i = 0; i < 4; i++) m[i] /= g;
-                // (A piece of a layout-wide window, or of the map's dark frame - four panes about the middle, their
-                // rectangles reaching +-750, past the layout's sides: stretched whole, or they stopped 50 units short
-                // of the screen's edges. A pane past the layout's side - the frame's side pillars, at +-699: moved by
-                // the margin it gained, as far over the screen's edge as it was over the 16:9 part's.)
+                bool fixed_169 = fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f;
+                if (fixed_169) for (int i = 0; i < 4; i++) m[i] /= g;
+                bool is_map_full = (g_cur_fs_hash == 0xe91b1fb6e1eb920bull) || (f[132] >= 1200.0f && f[133] >= 680.0f);
+                bool is_pillar = fabsf(fabsf(f[19]) - 699.0f) < 3.0f && f[132] <= 125.0f && f[133] >= 700.0f;
+                bool popup_68 = (g_game_version >= 190 && (framepace_screen_visible_190(68) || framepace_screen_visible_190(62)));
+                bool toast_43 = (g_game_version >= 190 && framepace_screen_visible_190(43));
+                bool is_real_wnd = full_width_window(f) &&
+                                   (f[134] <= -639.0f || f[134] + f[132] >= 639.0f || f[132] >= 900.0f);
+                bool is_cursor_tip_pane = !is_map_full && !is_pillar &&
+                                          ((fabsf(f[132] - 830.0f) < 2.0f && fabsf(f[133] - 160.0f) < 2.0f) ||
+                                           (fabsf(f[132] - 75.0f) < 2.0f && fabsf(f[133] - 75.0f) < 2.0f && fabsf(f[19]) < 140.0f && fabsf(f[23]) < 140.0f) ||
+                                           (fabsf(f[132] - 240.0f) < 2.0f && f[133] <= 2.5f && fabsf(f[19]) < 220.0f && fabsf(f[23]) < 50.0f) ||
+                                           (fabsf(f[132] - 24.0f) < 1.5f && fabsf(f[133] - 24.0f) < 1.5f && fabsf(f[23] - 12.0f) < 4.0f &&
+                                            (fabsf(f[19] - 255.7f) < 12.0f || fabsf(f[19] + 168.3f) < 12.0f)));
+                bool is_corner_bl = !is_map_full && !is_real_wnd && !is_pillar && !is_cursor_tip_pane &&
+                                    f[19] <= -420.0f && f[23] <= -140.0f && f[23] >= -315.0f;
+                bool is_toast_br = toast_43 && !is_map_full && !is_real_wnd && !is_pillar && !is_cursor_tip_pane &&
+                                   f[19] >= 180.0f && f[23] <= -130.0f;
+                bool is_popup_ui = !is_map_full && !is_real_wnd && !is_pillar && !is_cursor_tip_pane && !is_corner_bl && !is_toast_br &&
+                                   (fixed_169 || (popup_68 && f[23] <= -35.0f && f[19] > -420.0f && f[19] < 480.0f));
                 bool past = fabsf(f[19]) < 1.0f && (f[134] < -640.5f || f[134] + f[132] > 640.5f);
-                if (full_width_window(f) || past) for (int i = 16; i < 20; i++) m[i] *= g;
-                else m[19] = fabsf(f[19]) <= 640.0f ? f[19] * g : f[19] + copysignf(640.0f * (g - 1), f[19]);
+                if (is_cursor_tip_pane) { /* keep 830x160 tooltip glow, 75x75 cursor arrows, divider & stamp 1:1 */ }
+                else if (is_map_full || is_real_wnd || past) for (int i = 16; i < 20; i++) m[i] *= g;
+                else if (is_corner_bl) m[19] = f[19] - 640.0f * (g - 1.0f);
+                else if (is_toast_br)  m[19] = f[19] + 640.0f * (g - 1.0f);
+                else if (is_popup_ui)  { /* keep popups & BoxCursorTV 1:1 */ }
+                else m[19] = is_pillar ? (f[19] + copysignf(640.0f * (g - 1.0f), f[19])) : (f[19] * g);
                 return ubo_span(c, size);
-            } else if (widescreen_map_open(g) && !widescreen_map_centred(g) && f[15] > 1.0f && f[0] > 0) {  // (the map's texts: their origin, the same)
+            } else if (widescreen_map_open(g) && !widescreen_map_centred(g) && f[15] > 1.0f && f[0] > 0) {
+                float lx_t = f[3] / f[15] * g * 640.0f, ly_t = f[7] / f[15] * 360.0f;
+                bool fixed_169 = fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f;
+                bool popup_68 = (g_game_version >= 190 && (framepace_screen_visible_190(68) || framepace_screen_visible_190(62)));
+                bool toast_43 = (g_game_version >= 190 && framepace_screen_visible_190(43));
+                bool is_ui_txt = (g_cur_fs_hash != 0xb38c69ee985fcb46ull) && fabsf(fabsf(f[5]) - 2.7475f) < 0.02f;
                 VkSpan c = vk_transient_copy(f, size, 256);
                 float *m = (float *)c.ptr;
-                if (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f) for (int i = 0; i < 3; i++) m[i] /= g;  // (narrowed, its
-                else m[3] *= g;                                                                                // origin kept)
+                if (fixed_169) {
+                    for (int i = 0; i < 3; i++) m[i] /= g;
+                } else if (is_ui_txt && lx_t <= -420.0f && ly_t <= -140.0f && ly_t >= -315.0f) {
+                    float k = -(g - 1.0f) / g;
+                    for (int i = 0; i < 4; i++) m[i] += k * m[12 + i];
+                } else if (is_ui_txt && toast_43 && lx_t >= 180.0f && ly_t <= -130.0f) {
+                    float k = (g - 1.0f) / g;
+                    for (int i = 0; i < 4; i++) m[i] += k * m[12 + i];
+                } else if (is_ui_txt && popup_68 && ly_t <= -35.0f && lx_t > -420.0f && lx_t < 480.0f) {
+                    /* keep Sensor/Travel/Stamp popup text 1:1 */
+                } else if (is_ui_txt && fabsf(lx_t) < 410.0f && fabsf(ly_t) < 90.0f) {
+                    /* keep PaAppMapCursor_00 crisp text AND blur-mask text 1:1 */
+                } else {
+                    m[3] *= g;
+                }
                 return ubo_span(c, size);
             } else if (size >= 0x230 && f[15] == 0 && f[0] > 0 && g > 1.001f && fabsf(f[5] / f[0] - 16.0f / 9.0f) < 0.01f) {
                 // A layout drawn through a camera of its own left at 16:9 - the inventory's cursor, the loading
@@ -5886,10 +6156,13 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 VkSpan c = vk_transient_copy(f, size, 256);
                 float *m = (float *)c.ptr;
                 for (int i = 0; i < 4; i++) m[i] /= g;
-                if (full_width_pane(f)) {
+                if (!title_art_w && (full_width_pane(f) || is_wide_glass || is_scaled_full || is_centered_1280_wnd)) {
                     for (int i = 16; i < 20; i++) m[i] *= g;
                     extern void widescreen_band_seen(void);
                     widescreen_band_seen();
+                } else {
+                    float d = widescreen_hud_shift(f[19], f[23]);
+                    if (d != 0) m[19] += d;
                 }
                 return ubo_span(c, size);
             } else if (size >= 0x230 && f[15] == 0 && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f * g) < 0.01f) {
@@ -5900,11 +6173,19 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     ((float *)c.ptr)[19] += d;
                     return ubo_span(c, size);
                 }
-            } else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f) < 0.01f) {
-                // Text through a layout camera left at 16:9 (a loading screen's tip): its x row narrowed like the
-                // panes' projection above, or it sat apart from its box (2026-10-28)
+            } else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 &&
+                       (fabsf(fabsf(f[5] / f[0]) - 16.0f / 9.0f) < 0.01f ||
+                        (widescreen_is_real_loading() && fabsf(f[5] / f[0]) < (16.0f / 9.0f) * (1.0f + g) * 0.5f))) {
+                // Text through a fixed 16:9 camera (loading screen tips including italic/condensed fonts, Title cursor/labels)
+                extern float widescreen_hud_shift_text(float x, float y);
+                float d = widescreen_hud_shift_text(f[3] / f[15] * 640.0f, f[7] / f[15] * 360.0f);
                 VkSpan c = vk_transient_copy(f, size, 256);
-                for (int i = 0; i < 4; i++) ((float *)c.ptr)[i] /= g;
+                float *m = (float *)c.ptr;
+                for (int i = 0; i < 4; i++) m[i] /= g;
+                if (d != 0) {
+                    float k = d / (640.0f * g);
+                    for (int i = 0; i < 4; i++) m[i] += k * m[12 + i];
+                }
                 return ubo_span(c, size);
             } else if (f[15] > 1.0f) {
                 extern float widescreen_hud_shift_text(float x, float y);
@@ -8866,10 +9147,14 @@ static void draw_(CmdRec *r, bool indexed) {
             g_wide_backdrop = false;
             NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL, *t;
             float sx, sy;
-            if (widescreen_ui_centred() && rt && vk_texture_scale_group(rt) == RS_OUT && pr->fi && pr->fi->ntex &&
-                (t = shader_texture_object(1, &pr->fi->tex[0])) && t->target == 1) {
-                renderer_texture_scale(t, &sx, &sy);
-                g_wide_backdrop = sx > sy * 1.01f || sx < sy * 0.99f;
+            if (widescreen_ui_centred() && rt && vk_texture_scale_group(rt) == RS_OUT && pr->fi && pr->fi->ntex) {
+                for (int ti = 0; ti < pr->fi->ntex; ti++) {
+                    t = shader_texture_object(1, &pr->fi->tex[ti]);
+                    if (t && t->target == 1) {
+                        renderer_texture_scale(t, &sx, &sy);
+                        if (sx > sy * 1.01f || sx < sy * 0.99f) { g_wide_backdrop = true; break; }
+                    }
+                }
             }
             // A menu layout's pane or text, clipped to the 16:9 screen's part (scissor_rect): the pages slide in and out
             // past its sides when the menu turns to another (Inventory, System), and on the wide screen those sides
@@ -8882,7 +9167,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 // (text: one matrix, its constants shorter than a pane's - the labels, not clipped, slid past the sides)
                 const float *f = (const float *)(uintptr_t)u->addr;
                 bool layout = f[12] == 0 && f[13] == 0 && f[14] == -1.0f;
-                bool picture = g_wide_backdrop && u->size >= 0x230 && fabsf(f[19]) < 1.0f;
+                bool picture = g_wide_backdrop && u->size >= 0x230 && fabsf(f[19]) < 8.0f && fabsf(f[16]) * f[132] >= 1180.0f && fabsf(f[21]) * f[133] >= 660.0f;
                 g_off_layout = layout && (f[15] > 1.0f || (f[15] == 0 && u->size >= 0x230 && !picture && !full_width_window(f)));
             }
             {   // LARECOMP_LOG_MENUCLIP=1 (diagnosis): the layout draws of the frames where a pane sits past the 16:9 sides
@@ -9648,6 +9933,7 @@ static void draw_(CmdRec *r, bool indexed) {
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
     // ---- draw
+    if (g_scope_matte_pending) vk_draw_scope_matte(cb);
     if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
 #ifdef __ANDROID__
@@ -10121,12 +10407,12 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 }
 
 // ================================================================== present helpers (device.c)
-static VkPipelineLayout present_layout;
-static VkDescriptorSetLayout present_set_layout;
+static VkPipelineLayout present_layout, present_movie_layout;
+static VkDescriptorSetLayout present_set_layout, present_movie_set_layout;
 
-static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) {  // alpha: the texture's own (debug pass dumps)
-    static struct { VkFormat f; bool a; VkPipeline p; } cache[6];
-    for (int i = 0; i < 6; i++) if (cache[i].p && cache[i].f == fmt && cache[i].a == alpha) return cache[i].p;
+static VkPipeline present_pipeline_mode(VkFormat fmt, int mode) {  // 0: normal, 1: alpha (debug pass dumps), 2: movie ambient
+    static struct { VkFormat f; int m; VkPipeline p; } cache[12];
+    for (int i = 0; i < 12; i++) if (cache[i].p && cache[i].f == fmt && cache[i].m == mode) return cache[i].p;
     if (!present_layout) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
@@ -10136,11 +10422,23 @@ static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) {  // alpha: the 
                                          .pSetLayouts = &present_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_layout));
     }
+    if (mode == 2 && !present_movie_layout) {
+        VkDescriptorSetLayoutBinding b[2] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &present_movie_set_layout));
+        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
+        VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                         .pSetLayouts = &present_movie_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_movie_layout));
+    }
+    const char *fs = mode == 1 ? "present_a.frag" : mode == 2 ? "present_movie.frag" : "present.frag";
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vk_builtin_shader("present.vert"), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = vk_builtin_shader(alpha ? "present_a.frag" : "present.frag"), .pName = "main"}};
+         .module = vk_builtin_shader(fs), .pName = "main"}};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -10160,7 +10458,8 @@ static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) {  // alpha: the 
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2,
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
-                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = present_layout};
+                                       .pColorBlendState = &cb, .pDynamicState = &dy,
+                                       .layout = mode == 2 ? present_movie_layout : present_layout};
     if (!g_vk.dyn_render) {  // (no dynamic rendering: against a compatible render pass, rpcompat.c)
         VkRenderPass crp = vk_rp_compat(1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, ms.rasterizationSamples);
         if (!crp) return VK_NULL_HANDLE;
@@ -10171,10 +10470,11 @@ static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) {  // alpha: the 
         LOG("[vk] present pipeline failed\n");
         return VK_NULL_HANDLE;
     }
-    for (int i = 0; i < 6; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].a = alpha; cache[i].p = p; break; }
+    for (int i = 0; i < 12; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].m = mode; cache[i].p = p; break; }
     return p;
 }
-static VkPipeline present_pipeline(VkFormat fmt) { return present_pipeline_a(fmt, false); }
+static VkPipeline present_pipeline_a(VkFormat fmt, bool alpha) { return present_pipeline_mode(fmt, alpha ? 1 : 0); }
+static VkPipeline present_pipeline(VkFormat fmt) { return present_pipeline_mode(fmt, 0); }
 
 // Scanout shows the bytes the game wrote: sRGB images are read through a UNORM view (no decode), like metal.m.
 uint32_t vk_dump_depth_layer = ~0u;
@@ -10250,8 +10550,9 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 }
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
-// output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 8 };  // (7: the Color pass)
+// output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale);
+// 7: Color pass; 8, 9: 64x36 movie ambient blur ping-pong.
+enum { POST_IMAGES = 10 };
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -10504,22 +10805,46 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     }
 }
 
+static VkImageView movie_ambient_blur(VkCommandBuffer cb, VkImageView src) {
+    extern void vk_frame_suspend(void);
+    extern void vk_frame_resume(void);
+    vk_frame_suspend();
+    TexBackend *d0 = post_image(8, 64, 36, VK_FORMAT_R8G8B8A8_UNORM);
+    TexBackend *d1 = post_image(9, 64, 36, VK_FORMAT_R8G8B8A8_UNORM);
+    float pc[8] = {1.0f / 64.0f, 1.0f / 36.0f, 64.0f, 36.0f};
+    VkImageView in0[3] = {src};
+    post_pass(cb, "movie_down.frag", in0, 1, d0, pc, false);
+    VkImageView in1[3] = {post_view(d0)};
+    post_pass(cb, "movie_blur.frag", in1, 1, d1, pc, false);
+    vk_full_barrier(cb);
+    vk_frame_resume();
+    return post_view(d1);
+}
+
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
     VkImageView src = post_process(cb, b, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh);
-    VkPipeline p = present_pipeline(g_vk.sc_format);
+    bool movie_amb = pv[1] > 1.005f;
+    VkImageView amb = movie_amb ? movie_ambient_blur(cb, src) : VK_NULL_HANDLE;
+    VkPipeline p = present_pipeline_mode(g_vk.sc_format, movie_amb ? 2 : 0);
     if (!p || !vk_rendering_active()) return;
-    VkDescriptorSet ds = vk_alloc_set(present_set_layout);
-    VkDescriptorImageInfo ii = {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
-                              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
-    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    VkPipelineLayout lay = movie_amb ? present_movie_layout : present_layout;
+    VkDescriptorSet ds = vk_alloc_set(movie_amb ? present_movie_set_layout : present_set_layout);
+    VkDescriptorImageInfo ii[2] = {
+        {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(true), amb, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[2] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[0]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[1]}};
+    vkUpdateDescriptorSets(g_vk.dev, movie_amb ? 2u : 1u, w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, lay, 0, 1, &ds, 0, NULL);
     VkViewport vp = {vx, vy, vw, vh, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    vkCmdPushConstants(cb, lay, movie_amb ? (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) : VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};

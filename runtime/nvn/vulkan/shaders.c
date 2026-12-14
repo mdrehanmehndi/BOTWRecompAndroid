@@ -321,6 +321,90 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(location = 0) out vec4 o;\n"
                "void main() { o = texture(t, uv); }\n";
     }
+    if (!strcmp(name, "present_movie.frag")) {
+        *stage = STAGE_FRAGMENT;
+        // 2-binding movie ambient fill: binding 0 = sharp movie, binding 1 = 64x36 blurred ambient (pc.a.y = shape, pc.a.z = intensity).
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D t_amb;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 crop; } pc;\n"
+               "layout(location = 0) in vec2 uv;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  float s = pc.a.y;\n"
+               "  float intensity = pc.a.z;\n"
+               "  float u_vid = (uv.x - 0.5) * s + 0.5;\n"
+               "  float edge_dist = min(u_vid, 1.0 - u_vid);\n"
+               "  float crisp_mask = smoothstep(-0.004, 0.020, edge_dist);\n"
+               "  if (crisp_mask >= 0.999) {\n"
+               "    o = vec4(texture(t, vec2(u_vid, uv.y)).rgb, 1.0);\n"
+               "    return;\n"
+               "  }\n"
+               "  bool is_left = u_vid < 0.5;\n"
+               "  float abs_outside_u = is_left ? max(-u_vid, 0.0) : max(u_vid - 1.0, 0.0);\n"
+               "  float wing_max = max(0.5 * (s - 1.0), 0.0001);\n"
+               "  float wing_t = clamp(abs_outside_u / wing_max, 0.0, 1.0);\n"
+               "  float u_amb = is_left ? mix(0.05, 0.30, wing_t) : mix(0.95, 0.70, wing_t);\n"
+               "  vec3 amb = texture(t_amb, vec2(u_amb, clamp(uv.y, 0.01, 0.99))).rgb;\n"
+               "  amb = pow(max(amb, vec3(0.0)), vec3(1.10));\n"
+               "  float luma = dot(amb, vec3(0.2126, 0.7152, 0.0722));\n"
+               "  amb = max(mix(vec3(luma), amb, 1.08), vec3(0.0));\n"
+               "  float falloff = mix(0.78, 0.12, pow(smoothstep(0.0, 1.0, wing_t), 0.70)) * (intensity / 0.38);\n"
+               "  amb *= falloff;\n"
+               "  if (dot(amb, vec3(1.0)) > 1e-5) {\n"
+               "    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+               "    amb = max(amb + (ign - 0.5) / 255.0, vec3(0.0));\n"
+               "  }\n"
+               "  vec3 col = amb;\n"
+               "  if (crisp_mask > 0.0) {\n"
+               "    vec3 crisp = texture(t, vec2(clamp(u_vid, 0.0, 1.0), uv.y)).rgb;\n"
+               "    col = mix(amb, crisp, crisp_mask);\n"
+               "  }\n"
+               "  o = vec4(col, 1.0);\n"
+               "}\n";
+    }
+    if (!strcmp(name, "movie_down.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
+               "  vec2 step_uv = pc.a.xy * 0.25;\n"
+               "  vec3 acc = vec3(0.0);\n"
+               "  for (int j = -1; j <= 2; j++) {\n"
+               "    for (int i = -1; i <= 2; i++) {\n"
+               "      vec2 suv = clamp(uv + (vec2(float(i), float(j)) - 0.5) * step_uv, vec2(0.004), vec2(0.996));\n"
+               "      acc += texture(ps0, suv).rgb;\n"
+               "    }\n"
+               "  }\n"
+               "  o = vec4(acc * (1.0 / 16.0), 1.0);\n"
+               "}\n";
+    }
+    if (!strcmp(name, "movie_blur.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D ps0;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  vec2 px = pc.a.xy;\n"
+               "  vec2 uv = gl_FragCoord.xy * px;\n"
+               "  vec3 acc = texture(ps0, uv).rgb * 0.20;\n"
+               "  vec2 d1 = px * 1.5;\n"
+               "  vec2 d2 = px * 3.5;\n"
+               "  acc += texture(ps0, clamp(uv + vec2(-d1.x, -d1.y), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  acc += texture(ps0, clamp(uv + vec2( d1.x, -d1.y), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  acc += texture(ps0, clamp(uv + vec2(-d1.x,  d1.y), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  acc += texture(ps0, clamp(uv + vec2( d1.x,  d1.y), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  acc += texture(ps0, clamp(uv + vec2(-d2.x,  0.0 ), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  acc += texture(ps0, clamp(uv + vec2( d2.x,  0.0 ), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  acc += texture(ps0, clamp(uv + vec2( 0.0,  -d2.y), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  acc += texture(ps0, clamp(uv + vec2( 0.0,   d2.y), vec2(0.008), vec2(0.992))).rgb * 0.10;\n"
+               "  o = vec4(acc, 1.0);\n"
+               "}\n";
+    }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.
     if (!strcmp(name, "post.vert")) {

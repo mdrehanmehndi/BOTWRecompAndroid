@@ -353,6 +353,25 @@ void mods_scan(void) {
 }
 
 bool mods_romfs_override(const char *path, char *out, size_t cap) {
+    if (!strcmp(path, "Pack/Title.pack")) {
+        extern float widescreen_target_aspect(void);
+        extern float widescreen_factor(void);
+        float tar = widescreen_target_aspect();
+        bool want_wide = (tar > 1.79f) || (tar <= 0.1f && widescreen_factor() > 1.005f);
+        if (want_wide) {
+            int lo = 0, hi = nfiles - 1, at = -1;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2, c = strcmp("Pack/Title_wide.pack", files[mid].rel);
+                if (c <= 0) { if (!c) at = mid; hi = mid - 1; }
+                else lo = mid + 1;
+            }
+            if (at >= 0) {
+                snprintf(out, cap, "%s", files[at].host);
+                LOG("[mods] wide title redirect: Pack/Title.pack -> %s\n", out);
+                return true;
+            }
+        }
+    }
     int lo = 0, hi = nfiles - 1, at = -1;
     while (lo <= hi) {  // (the first entry with this path: the lowest-ranked mod)
         int mid = (lo + hi) / 2, c = strcmp(path, files[mid].rel);
@@ -366,11 +385,43 @@ bool mods_romfs_override(const char *path, char *out, size_t cap) {
 
 int mods_file_count(void) { return nfiles; }
 
+static int mods_title_tier(void) {
+    // -1 = tall (<1.75: 4:3, 7:5, 16:10 -> Title_tall.pack)
+    //  0 = 16:9 (1.75..1.80 -> untouched stock Title.pack)
+    // +1 = wide (>1.80: 18:9, 20:9, 21:9, 32:9 -> Title_wide.pack)
+    extern float widescreen_target_aspect(void);
+    extern float vk_swapchain_aspect(void);
+    float ar = widescreen_target_aspect();
+    if (ar <= 0.1f) ar = vk_swapchain_aspect();
+    if (ar <= 0.1f) return 0;
+    if (ar < 1.75f) return -1;
+    if (ar > 1.80f) return 1;
+    return 0;
+}
+
 bool mods_file(int i, const char **path, const char **host) {
     if (i < 0 || i >= nfiles) return false;
     bool repeat = i > 0 && !strcmp(files[i].rel, files[i - 1].rel);  // (a later mod's copy: the first one wins)
-    *path = repeat ? NULL : files[i].rel;
     *host = files[i].host;
+    if (!strcmp(files[i].rel, "Pack/Title_tall.pack")) {
+        if (!repeat && mods_title_tier() < 0) {
+            *path = "Pack/Title.pack";
+            LOG("[mods] universal title (tall): Pack/Title.pack -> %s\n", *host);
+        } else {
+            *path = NULL;
+        }
+        return true;
+    }
+    if (!strcmp(files[i].rel, "Pack/Title_wide.pack")) {
+        if (!repeat && mods_title_tier() > 0) {
+            *path = "Pack/Title.pack";
+            LOG("[mods] universal title (wide): Pack/Title.pack -> %s\n", *host);
+        } else {
+            *path = NULL;
+        }
+        return true;
+    }
+    *path = repeat ? NULL : files[i].rel;
     return true;
 }
 

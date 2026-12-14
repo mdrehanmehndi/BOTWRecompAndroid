@@ -41,8 +41,10 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
 // Visual-only helper: renders the preprocessed cross.png icon with context-sensitive luminous gold (title/gameplay) or sky-blue (Map/Bag/menus) glow.
 bool custom_hud_draw_close_icon(ImDrawList *dl, float cx, float cy, float r, ImU32 col, bool use_blue_glow);
 
-// Visual-only helper: renders Japanese sumi-e Scope Pin (cyan-blue enso) or Camera Capture (shutter/ring) button.
-bool custom_hud_draw_scope_button(ImDrawList *dl, float cx, float cy, float r, bool is_capture, bool pressed, float vis_op);
+// Visual-only helper: renders Japanese sumi-e Scope Pin (0), Camera Capture (1), Selfie (2), or Album (3) button.
+bool custom_hud_draw_scope_button(ImDrawList *dl, float cx, float cy, float r, int kind, bool pressed, float vis_op);
+void custom_hud_joystick_rest(float w, float h, float *cx, float *cy, float *r);
+void custom_hud_draw_scope_joystick(ImDrawList *dl, ImVec2 display, bool stick_on, float scx, float scy, float skx, float sky, float vis_op);
 
 // Custom Action Layout Editor & persistence (custom_hud_layout.ini)
 bool custom_hud_layout_is_default(void);

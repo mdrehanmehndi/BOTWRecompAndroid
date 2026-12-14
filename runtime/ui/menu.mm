@@ -593,13 +593,14 @@ static void tab_display(void) {
     opt_begin("##video", scale);
     opt_page("Video", "Adjust the picture and the performance on your device.");
     opt_section("Display");
-    const char *aspects[] = {"Unlocked", "Original 16:9"};
-    opt_choice("Aspect ratio", &g_settings.aspect, aspects, 2, ASPECT_UNLOCKED,
-               "Unlocked: the view fills the screen, so wider screens show more of Hyrule, and the HUD moves out to its "
-               "edges (menus stay in the middle). Game versions 1.8.2 and 1.9.0 (1.0.0 and 1.6.0 keep 16:9 with bars); a change applies "
-               "when the game starts again (Quit -> Return to start, then Play). Original 16:9: the game's own framing, "
-               "with bars.");
-    if (g_settings.aspect == ASPECT_UNLOCKED)
+    const char *aspects[] = {
+        "Unlocked", "Original 16:9", "4:3", "7:5", "3:2", "16:10", "18:9", "19.5:9", "20:9", "21:9"
+    };
+    opt_choice("Aspect ratio", &g_settings.aspect, aspects, ASPECT_COUNT, ASPECT_UNLOCKED,
+               "Unlocked fills the physical screen; Original 16:9 uses standard 16:9 with bars; fixed ratios (4:3 to 21:9) "
+               "fit a viewport of that exact aspect ratio inside the display so you can test or play in any shape. "
+               "A change applies when the game starts again (Quit -> Return to start, then Play).");
+    if (g_settings.aspect != ASPECT_ORIGINAL)
         opt_toggle("Center world map at 16:9", &g_settings.center_world_map, false,
                    "Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.");
 #ifndef __ANDROID__  // (Android: always the whole screen)
