@@ -3083,6 +3083,8 @@ static VkRect2D scissor_rect(void) {
     if (!w) return (VkRect2D){{0, 0}, {pass_w, pass_h}};
     int x = st.scissor[0][0], y = st.scissor[0][1], sw = st.scissor[0][2], sh = st.scissor[0][3];
     float sx = vp_sx, sy = vp_sy, ox = vp_ox, oy = vp_oy;
+    bool has_orig_l = false;
+    float orig_lx = 0.0f, orig_ly = 0.0f;
     {   // The minimap group up top (widescreen.c widescreen_hud_top) and narrow world HUD edge anchors
         // (widescreen_hud_anchor): move scissors alongside their panes in guest target coordinates before scaling.
         extern float widescreen_hud_top(float x, float y);
@@ -3093,6 +3095,7 @@ static VkRect2D scissor_rect(void) {
             !(x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height)) {
             float k = t0->height / 720.0f;  // (target pixels a layout unit)
             float lx = (x + sw * 0.5f - t0->width * 0.5f) / k, ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;
+            has_orig_l = true; orig_lx = lx; orig_ly = ly;
             float dy = widescreen_hud_top(lx, ly) + widescreen_hud_anchor(lx, ly);
             float dx = widescreen_hud_top_dx(lx, ly);
             if (dy != 0) y -= (int)lroundf(dy * k);
@@ -3110,8 +3113,9 @@ static VkRect2D scissor_rect(void) {
             extern float widescreen_hud_shift(float x, float y);
             extern float widescreen_factor(void);
             float k = t0->width / 1280.0f, g = widescreen_factor();
-            x += (int)lroundf(widescreen_hud_shift(((float)x + sw * 0.5f - t0->width * 0.5f) / k,
-                                                   (t0->height * 0.5f - (y + sh * 0.5f)) / (t0->height / 720.0f)) * k);
+            float slx = has_orig_l ? orig_lx : (((float)x + sw * 0.5f - t0->width * 0.5f) / k);
+            float sly = has_orig_l ? orig_ly : ((t0->height * 0.5f - (y + sh * 0.5f)) / (t0->height / 720.0f));
+            x += (int)lroundf(widescreen_hud_shift(slx, sly) * k);
             if (widescreen_map_open(g)) {  // (the map's clips spread out with its stretched terrain: width for wide, height for tall)
                 if (g > 1.001f) {
                     if (widescreen_map_centred(g)) {}  // (centred at 16:9: nothing spread)
@@ -3151,9 +3155,27 @@ static VkRect2D scissor_rect(void) {
         extern float widescreen_factor(void);
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
         float g = widescreen_factor();
-        extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void);
-        extern bool framepace_screen_visible_190(int);
-        bool unclip_wide = widescreen_is_title_active() || widescreen_is_real_loading() ||
+        extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void), widescreen_is_inventory_tab(void);
+        extern bool framepace_paused(void), framepace_screen_visible_190(int), framepace_screen_active_190(int), native_pause_tab_settled(void);
+        bool shortcut_open = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(45) &&
+                             !framepace_screen_active_190(46) && !framepace_screen_active_190(44) &&
+                             !framepace_screen_active_190(42) && !framepace_screen_active_190(34);
+        bool comp_arrow_unclip = false;
+        if (g_game_version >= 190 && framepace_screen_active_190(33) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x230) {
+            const float *uf = (const float *)(uintptr_t)st.ubuf[0][0].addr;
+            if (uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0 &&
+                uf[132] <= 95.0f && uf[133] <= 115.0f && fabsf(uf[19]) >= 585.0f && fabsf(uf[23] + 16.0f) < 48.0f)
+                comp_arrow_unclip = true;
+        }
+        bool unclip_sheikah_ui = (g_game_version >= 190) &&
+                                 !framepace_screen_active_190(32) && !framepace_screen_active_190(33) &&
+                                 (framepace_screen_active_190(31) ||
+                                  (framepace_screen_active_190(46) && !widescreen_is_inventory_tab() && native_pause_tab_settled()) ||
+                                  framepace_screen_active_190(52) || framepace_screen_active_190(53) ||
+                                  framepace_screen_active_190(55) || framepace_screen_active_190(56) ||
+                                  framepace_screen_active_190(23));
+        bool unclip_wide = widescreen_is_title_active() || widescreen_is_real_loading() || unclip_sheikah_ui ||
+                           shortcut_open || comp_arrow_unclip ||
                            (g_game_version >= 190 && framepace_screen_visible_190(4));
         if (t0 && g_off_layout && !unclip_wide && g > 1.001f && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
             vk_texture_scale_group(t0) == RS_OUT) {
@@ -5799,7 +5821,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     bool title_art_t = widescreen_is_title_active() && pane && (f[133] > 725.0f || f[132] > 1285.0f);
                     bool is_backdrop = !title_art_t && pane && g_wide_backdrop && fabsf(f[19]) < 8.0f &&
                                        fabsf(f[16]) * f[132] >= 1180.0f && fabsf(f[21]) * f[133] >= 660.0f;
-                    bool is_cover = !title_art_t && !cropped && !widescreen_map_open(g) && pane && tall_full_cover(f);
+                    extern bool framepace_paused(void), framepace_screen_active_190(int);
+                    bool sc_vign_t = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(45) &&
+                                     !framepace_screen_active_190(46) && !framepace_screen_active_190(44) &&
+                                     pane && f[132] >= 1000.0f && f[133] >= 650.0f && fabsf(f[19]) < 8.0f;
+                    bool is_cover = !title_art_t && !cropped && !widescreen_map_open(g) && pane && (tall_full_cover(f) || sc_vign_t);
                     // Full-width edge bands (e.g. loading screen 1280x275 cream header) extend their outer screen-touching
                     // edge to +-360/g while pinning their interior seam in place.
                     float y_lo = 0, y_hi = 0, e_need = 0;
@@ -6021,7 +6047,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 if (cur_r < edge_r) m[19] += (edge_r - cur_r);
                 return ubo_span(c, size);
             }
-            bool is_title_vign_l = widescreen_is_title_active() && title_sub_w && size >= 0x230 && f[15] == 0 &&
+            bool is_title_vign_l = widescreen_is_title_active() && size >= 0x230 && f[15] == 0 &&
                                    fabsf(f[19] - 160.0f) < 1.0f && fabsf(f[23]) < 1.0f &&
                                    fabsf(f[132] - 480.0f) < 1.0f && fabsf(f[133] - 720.0f) < 1.0f;
             if (is_title_vign_l) {
@@ -6034,11 +6060,15 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                                  fabsf(f[16]) * f[132] >= 1200.0f && fabsf(f[21]) * f[133] >= 680.0f;
             bool is_wide_glass = (g_wide_backdrop && fabsf(f[19]) < 8.0f &&
                                   fabsf(f[16]) * f[132] >= 1180.0f && fabsf(f[21]) * f[133] >= 660.0f) || map_slide_cap;
-            bool is_scaled_full = (size >= 0x230 && f[15] == 0 && tall_full_cover(f));
+            extern bool framepace_paused(void);
+            bool is_sc_vign_w = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(45) &&
+                                !framepace_screen_active_190(46) && !framepace_screen_active_190(44) &&
+                                size >= 0x230 && f[15] == 0 && f[132] >= 1000.0f && f[133] >= 650.0f && fabsf(f[19]) < 8.0f;
+            bool is_scaled_full = (size >= 0x230 && f[15] == 0 && (tall_full_cover(f) || is_sc_vign_w));
             extern bool framepace_screen_visible_190(int), widescreen_in_menu(void);
             bool is_1280_slice_geom = (f[134] <= -639.0f || f[134] + f[132] >= 639.0f ||
                                        (f[132] >= 960.0f && fabsf(f[134] + f[132] * 0.5f) < 1.0f));
-            bool is_centered_1280_wnd = (widescreen_in_menu() && size >= 0x230 && f[15] == 0 &&
+            bool is_centered_1280_wnd = ((widescreen_in_menu() || title_sub_w) && size >= 0x230 && f[15] == 0 &&
                                          fabsf(f[23]) < 1.0f && fabsf(f[19]) < 640.0f &&
                                          f[44] >= 1279.5f && f[44] <= 1360.0f &&
                                          f[45] >= 580.0f && f[45] <= 760.0f &&
@@ -6162,11 +6192,21 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     widescreen_band_seen();
                 } else {
                     float d = widescreen_hud_shift(f[19], f[23]);
+                    if (d == 0 && title_sub_w && fabsf(f[16]) * f[132] >= 320.0f && fabsf(f[21]) * f[133] >= 220.0f) {
+                        float td = 640.0f * (g - 1.0f);
+                        if ((f[19] <= -150.0f && f[19] >= -430.0f && f[23] >= -140.0f && f[23] <= 80.0f) || (f[19] <= -150.0f && f[23] >= 150.0f)) d = -td;
+                        else if (f[19] >= 150.0f && f[19] <= 675.0f) d = td;
+                    }
                     if (d != 0) m[19] += d;
                 }
                 return ubo_span(c, size);
             } else if (size >= 0x230 && f[15] == 0 && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f * g) < 0.01f) {
                 float d = widescreen_hud_shift(f[19], f[23]);
+                if (d == 0 && title_sub_w && fabsf(f[16]) * f[132] >= 320.0f && fabsf(f[21]) * f[133] >= 220.0f) {
+                    float td = 640.0f * (g - 1.0f);
+                    if ((f[19] <= -150.0f && f[19] >= -430.0f && f[23] >= -140.0f && f[23] <= 80.0f) || (f[19] <= -150.0f && f[23] >= 150.0f)) d = -td;
+                    else if (f[19] >= 150.0f && f[19] <= 675.0f) d = td;
+                }
                 if (d != 0) {
                     panefix_log("hud-shift", f);
                     VkSpan c = vk_transient_copy(f, size, 256);

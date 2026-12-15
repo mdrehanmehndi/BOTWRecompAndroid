@@ -685,6 +685,7 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
                             framepace_screen_active_190(21) || framepace_screen_active_190(23);
             if (inv_top && y >= 260.0f && y <= 360.0f) return e_top;
             if (shop_top && x >= 340.0f && y >= 255.0f && y <= 360.0f) return e_top;
+            // Universal Sheikah brown borders render directly in viewport space via custom_hud
         }
         if (framepace_is_movie_state() || framepace_screen_active_190(11) ||
             framepace_screen_active_190(44) || framepace_screen_active_190(46) ||
@@ -728,9 +729,9 @@ float widescreen_hud_anchor_text(float x, float y) { return hud_anchor_wide(x, y
 // (row: below this y the prompts' row - a pane's centre or a text's origin, widescreen_hud_shift / _text)
 bool widescreen_is_real_loading(void) {
     extern bool widescreen_is_title_active(void), widescreen_is_loading_tip_active(void);
-    extern bool framepace_screen_visible_190(int);
+    extern bool framepace_screen_active_190(int), framepace_screen_visible_190(int);
+    if (g_game_version >= 190 && framepace_screen_visible_190(78) && !framepace_screen_active_190(56) && !framepace_screen_active_190(55) && (framepace_screen_active_190(84) || !framepace_screen_visible_190(1))) return true;
     if (widescreen_is_title_active()) return false;
-    if (g_game_version >= 190 && framepace_screen_visible_190(78) && framepace_screen_visible_190(84)) return true;
     return !in_world() && widescreen_is_loading_tip_active();
 }
 
@@ -742,30 +743,31 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
         extern bool widescreen_is_title_active(void), widescreen_is_title_subscreen_active(void);
         extern bool widescreen_is_loading_tip_active(void), framepace_screen_active_190(int), framepace_screen_visible_190(int);
         float d = 640.0f * (wide - 1.0f);
-        if (widescreen_is_title_active()) {
-            bool sub = widescreen_is_title_subscreen_active();
-            if (!sub) {
-                if ((x <= -150.0f && x >= -430.0f && y >= -140.0f && y <= 80.0f) || (x <= -150.0f && y >= 150.0f)) return -d;
-                if (x >= 150.0f && x <= 675.0f) return d;
-            } else {
-                // Keep outer Title art/logo/cliff anchored behind Save/Options without shifting [-244..+244] save slots
-                if (x <= -260.0f && x >= -430.0f && y >= -140.0f && y <= 80.0f) return -d;
-                if (x >= 300.0f && x <= 675.0f) return d;
-            }
-            return 0;
-        }
-        bool load_now = (g_game_version >= 190 && framepace_screen_visible_190(78) && framepace_screen_visible_190(84)) ||
+        bool load_now = (g_game_version >= 190 && framepace_screen_visible_190(78) && !framepace_screen_active_190(56) && !framepace_screen_active_190(55) && (framepace_screen_active_190(84) || !framepace_screen_visible_190(1))) ||
                         (!in_world() && !widescreen_is_title_active() && widescreen_is_loading_tip_active());
         if (load_now) {
             float ax = x < 0 ? -x : x;
             if (ax >= 40.0f && ax < 639.0f) return x < 0 ? -d : d;
             return 0;
         }
+        if (widescreen_is_title_active()) {
+            bool sub = widescreen_is_title_subscreen_active();
+            if (!sub) {
+                if ((x <= -150.0f && x >= -430.0f && y >= -140.0f && y <= 80.0f) || (x <= -150.0f && y >= 150.0f)) return -d;
+                if (x >= 150.0f && x <= 675.0f) return d;
+            } else {
+                // Keep outer Title art/logo/cliff anchored behind Save/Options without shifting [-244..+244] save slots;
+                // once loading (sid=84) starts behind Fade (78), anchor bottom-left loading circle/tips to widescreen immediately!
+                if (framepace_screen_active_190(84) && x <= -300.0f && x > -639.0f && y <= -150.0f) return -d;
+                if (x >= 340.0f && x <= 675.0f) return d;
+            }
+            return 0;
+        }
     }
     if (!in_world()) return 0;
     uint64_t now = renderer_present_count();
     if (g_game_version >= 190) {
-        extern bool framepace_is_movie_state(void), framepace_fade_active_190(void), framepace_hud_active_190(void), framepace_screen_active_190(int), framepace_screen_visible_190(int);
+        extern bool framepace_paused(void), framepace_is_movie_state(void), framepace_fade_active_190(void), framepace_hud_active_190(void), framepace_screen_active_190(int), framepace_screen_visible_190(int);
         extern bool widescreen_is_scope_active(void), widescreen_is_title_active(void), widescreen_is_modal_eui_active(void);
         bool cam4 = framepace_screen_active_190(4);
         bool scope_now = widescreen_is_scope_active();
@@ -773,15 +775,7 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
         bool slate_nonmap = !widescreen_map_open(wide) &&
                             (framepace_screen_active_190(44) || framepace_screen_active_190(31) ||
                              framepace_screen_active_190(32) || framepace_screen_active_190(33));
-        if (slate_nonmap) {
-            float ax = x < 0 ? -x : x;
-            // Shift only outer Sheikah bezel corners & side deco text (leave Compendium/Album/Runes content centered)
-            if ((fabsf(y) >= 300.0f && ax >= 360.0f) || ax >= 575.0f) {
-                float d = 640.0f * (wide - 1.0f);
-                return x < 0 ? -d : d;
-            }
-            return 0;
-        }
+        if (slate_nonmap) return 0;
         if (cam4 || scope_now) {
             if (framepace_is_movie_state() || framepace_fade_active_190() ||
                 widescreen_is_title_active() || widescreen_is_modal_eui_active() ||
@@ -912,12 +906,16 @@ bool widescreen_map_open(float wide) {
     extern int framepace_slate_tab_190(void);
     if (g_game_version >= 190 && framepace_screen_active_190(34)) return false;
     if (g_game_version >= 190) {
-        extern bool framepace_screen_visible_190(int);
-        bool slate_up = framepace_screen_visible_190(44);
-        bool map_vis = framepace_screen_visible_190(42) || framepace_screen_visible_190(34);
+        bool slate_up = framepace_screen_active_190(44);
+        bool map_vis = framepace_screen_active_190(42) || framepace_screen_active_190(34);
         bool other_tab = framepace_screen_active_190(31) || framepace_screen_active_190(32) || framepace_screen_active_190(33);
-        if (!slate_up || !map_vis || other_tab) return false;
-        return framepace_paused() || framepace_slate_tab_190() == 1;
+        if (!slate_up) return false;
+        if (map_vis) {
+            if (other_tab && framepace_slate_tab_190() != 1) return false;
+            return framepace_paused() || framepace_slate_tab_190() == 1;
+        }
+        uint64_t seen = atomic_load_explicit(&map_frame, memory_order_acquire);
+        return framepace_paused() && !other_tab && frame_recent(renderer_present_count(), seen, 10);
     }
     int sl = framepace_slate_tab_190();
     if (sl >= 0 && sl != 1) return false;
@@ -951,7 +949,8 @@ void widescreen_title_seen(void) {
 bool widescreen_is_title_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_paused(void);
-    extern bool framepace_screen_active_190(int sid), framepace_title_has_subscreen(void);
+    extern bool framepace_screen_active_190(int sid), framepace_screen_visible_190(int sid), framepace_title_has_subscreen(void);
+    if (g_game_version >= 190 && framepace_screen_visible_190(78) && !framepace_screen_active_190(56) && !framepace_screen_active_190(55) && (framepace_screen_active_190(84) || !framepace_screen_visible_190(1))) return false;
     if (framepace_on_title()) return true;
     if (g_game_version >= 190 && (framepace_screen_active_190(1) || framepace_title_has_subscreen())) return true;
     if (g_game_version < 182 || framepace_paused() || in_world()) return false;
@@ -968,9 +967,12 @@ bool widescreen_is_title_subscreen_active(void) {
     extern uint64_t renderer_present_count(void);
     extern bool framepace_title_has_subscreen(void);
     if (!widescreen_is_title_active()) return false;
-    if (framepace_title_has_subscreen()) return true;
+    if (framepace_title_has_subscreen()) {
+        atomic_store_explicit(&title_sub_frame, renderer_present_count(), memory_order_release);
+        return true;
+    }
     uint64_t sf = atomic_load_explicit(&title_sub_frame, memory_order_acquire);
-    return frame_recent(renderer_present_count(), sf, 8);
+    return frame_recent(renderer_present_count(), sf, 12);
 }
 
 void widescreen_pause_inventory_seen(void) {

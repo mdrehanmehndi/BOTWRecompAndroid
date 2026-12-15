@@ -617,6 +617,7 @@ bool native_pause_tab_settled(void) {
 
 static int fix_pause_open_tab_190(Cpu *c) {
     extern int dt_native_take_pause_target(void);
+    extern void sid30_latch_pause_eng_190(int eng);
     extern void dt_native_set_pause_live(int vis_tab, int inv_cat, int inv_page);
     extern void dt_native_reset_link_rot(void);
     uint64_t pscr = c->x[19];
@@ -624,6 +625,7 @@ static int fix_pause_open_tab_190(Cpu *c) {
         g_pause_scr_190 = pscr;
         dt_native_reset_link_rot();
         int tgt = dt_native_take_pause_target();
+        if (tgt >= 0 && tgt <= 2) sid30_latch_pause_eng_190(tgt);
         if (tgt >= 0 && tgt <= 2) {
             *(uint32_t *)(uintptr_t)(pscr + 0x3a48) = (uint32_t)tgt;
             *(uint32_t *)(uintptr_t)(pscr + 0x3a4c) = (uint32_t)tgt;
@@ -641,12 +643,14 @@ static int fix_pause_open_tab_190(Cpu *c) {
 
 static int fix_pause_tab_switch_190(Cpu *c) {
     extern int dt_native_take_pause_target(void);
+    extern void sid30_latch_pause_eng_190(int eng);
     extern void dt_native_set_pause_live(int vis_tab, int inv_cat, int inv_page);
     uint64_t pscr = c->x[19];
     if (pscr >= GUEST_LO && pscr + 0x3c00 < GUEST_HI) {
         g_pause_scr_190 = pscr;
         uint32_t cur = *(const uint32_t *)(uintptr_t)(pscr + 0x3a48);
         int tgt = dt_native_take_pause_target();
+        if (tgt >= 0 && tgt <= 2) sid30_latch_pause_eng_190(tgt);
         if (tgt >= 0 && tgt <= 2) {
             *(uint32_t *)(uintptr_t)(pscr + 0x3a4c) = (uint32_t)tgt;
             int snap = ((cur == 1 && tgt == 2) || (cur == 2 && tgt == 1)) ? 1 : 0;
@@ -780,7 +784,10 @@ static void eui_hide_fullscreen_bg_walk(uint32_t sid, uint64_t pane, uint64_t ro
 static uint64_t g_rguide_logged_scrs[8];
 static int g_rguide_logged_n = 0;
 
-static bool native_on_runes_or_compendium_190(void);
+static bool native_want_sid30_sheikah_bg_190(void);
+static void sid30_apply_sheikah_bg_walk(uint64_t pane, uint64_t root, int depth, bool hide_borders);
+static void sid30_force_hide_walk(uint64_t pane, uint64_t root, int depth);
+static void sid30_force_hide_cached(void);
 
 static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t root, int depth, int *visited,
                                         bool do_log, bool map_open, int pause_tab,
@@ -890,38 +897,60 @@ static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t ro
             }
         }
         if (sid == 42 && (!strcmp(pnm, "N_Cut_00") || !strcmp(pnm, "N_Cut_01"))) {
-            extern float widescreen_factor(void);
-            float g = widescreen_factor();
-            if (!isfinite(g) || g < 0.55f) g = 0.55f;
-            if (g > 2.2f) g = 2.2f;
-            float base_h = !strcmp(pnm, "N_Cut_01") ? 1500.0f : 960.0f;
-            *(float *)(uintptr_t)(pane + 0x50) = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, g) + 240.0f);
-            *(float *)(uintptr_t)(pane + 0x54) = fmaxf(base_h, 720.0f / fminf(1.0f, g) + 240.0f);
+            // Only widen AppMap_00 N_Cut while full Map is open; restore native minimap bounds in gameplay/Scope
+            static uint64_t s_ncut_p[2] = {0, 0};
+            static float s_ncut_w[2] = {0.0f, 0.0f}, s_ncut_h[2] = {0.0f, 0.0f};
+            int ci = !strcmp(pnm, "N_Cut_01") ? 1 : 0;
+            float *pw = (float *)(uintptr_t)(pane + 0x50);
+            float *ph = (float *)(uintptr_t)(pane + 0x54);
+            extern bool framepace_paused(void), framepace_screen_active_190(int);
+            bool keep_map_cut = map_open || (framepace_paused() && framepace_screen_active_190(44));
+            if (keep_map_cut) {
+                if (s_ncut_p[ci] != pane && *pw > 1.0f && *pw < 1450.0f) {
+                    s_ncut_p[ci] = pane;
+                    s_ncut_w[ci] = *pw;
+                    s_ncut_h[ci] = *ph;
+                }
+                extern float widescreen_factor(void);
+                float g = widescreen_factor();
+                if (!isfinite(g) || g < 0.55f) g = 0.55f;
+                if (g > 2.2f) g = 2.2f;
+                float base_h = ci ? 1500.0f : 960.0f;
+                *pw = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, g) + 240.0f);
+                *ph = fmaxf(base_h, 720.0f / fminf(1.0f, g) + 240.0f);
+            } else if (s_ncut_p[ci] == pane && s_ncut_w[ci] > 1.0f) {
+                *pw = s_ncut_w[ci];
+                *ph = s_ncut_h[ci];
+            }
         } else if (sid == 42 && !strcmp(pnm, "W_Shadow_00")) {
             extern float widescreen_factor(void);
             float g = widescreen_factor();
             if (!isfinite(g) || g < 0.55f) g = 0.55f;
             if (g > 2.2f) g = 2.2f;
-            *(float *)(uintptr_t)(pane + 0x50) = 1500.0f;
+            *(float *)(uintptr_t)(pane + 0x50) = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, g) + 240.0f);
             *(float *)(uintptr_t)(pane + 0x54) = (g < 0.999f) ? fmaxf(960.0f, 720.0f / g + 240.0f) : 960.0f;
         }
         if ((sid == 4 && (!strcmp(pnm, "W_Shadow_00") || !strcmp(pnm, "N_Scissor_00"))) ||
-            (sid == 44 && !native_on_runes_or_compendium_190() &&
-             (!strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05")))) {
+            (sid == 44 && (!strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05"))) ||
+            ((sid == 52 || sid == 55 || sid == 56) &&
+             (!strcmp(pnm, "W_Shadow_00") || !strcmp(pnm, "W_BlackBG_00") || !strcmp(pnm, "P_BlackBG_00") ||
+              !strcmp(pnm, "W_Bg_00") || !strcmp(pnm, "P_Bg_00") || !strcmp(pnm, "P_Base_00")))) {
             extern float widescreen_factor(void);
             float g = widescreen_factor();
             if (!isfinite(g) || g < 0.55f) g = 0.55f;
             if (g > 2.2f) g = 2.2f;
-            *(float *)(uintptr_t)(pane + 0x50) = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, g) + 240.0f);
-            *(float *)(uintptr_t)(pane + 0x54) = fmaxf(960.0f, 720.0f / fminf(1.0f, g) + 240.0f);
-
+            float *pw = (float *)(uintptr_t)(pane + 0x50);
+            float *ph = (float *)(uintptr_t)(pane + 0x54);
+            if (sid == 4 || sid == 44 || (*pw >= 1200.0f && *ph >= 600.0f)) {
+                *pw = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, g) + 240.0f);
+                *ph = fmaxf(960.0f, 720.0f / fminf(1.0f, g) + 240.0f);
+            }
         } else if (sid == 44 && !strcmp(pnm, "W_Shadow_00")) {
-            extern float widescreen_factor(void);
-            float g = widescreen_factor();
-            if (!isfinite(g) || g < 0.55f) g = 0.55f;
-            if (g > 2.2f) g = 2.2f;
-            *(float *)(uintptr_t)(pane + 0x50) = 1280.0f;
-            *(float *)(uintptr_t)(pane + 0x54) = (g < 0.999f) ? fmaxf(608.0f, 720.0f / g - 112.0f) : 608.0f;
+            // Hide SeekPadMenuBG_00 W_Shadow_00 top/bottom dark footer vignette on Map & Slate
+            *fl &= (uint8_t)~1u;
+            *al = 0;
+            *ga = 0;
+            return;
         }
 
         if ((is_slate_sid || sid == 4 || sid == 37) && !strcmp(pnm, "Pa_ScanningLine_00")) {
@@ -945,35 +974,80 @@ static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t ro
                 else if (!strcmp(pnm, "P_Ind_08"))    orig_w = 1086.0f;
                 if (orig_w > 0.0f) {
                     *(float *)(uintptr_t)(pane + 0x50) = orig_w + dx2;
-                } else if ((sid == 4 || sid == 37) && dx2 > 0.0f &&
+                } else if (is_slate_sid && !strcmp(pnm, "P_ScanningLine_00")) {
+                    // Expand subtle scanlines across the entire viewport so no +-304 edge line ever appears
+                    float gw = (isfinite(g) && g >= 0.55f && g <= 2.2f) ? g : 1.0f;
+                    *(float *)(uintptr_t)(pane + 0x50) = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, gw) + 240.0f);
+                    *(float *)(uintptr_t)(pane + 0x54) = fmaxf(960.0f, 720.0f / fminf(1.0f, gw) + 240.0f);
+                } else if ((sid == 4 || sid == 37 || is_slate_sid) && dx2 > 0.0f &&
                            (!strcmp(pnm, "P_ScanningLine_00") || !strcmp(pnm, "P_WallU_00") || !strcmp(pnm, "P_WallD_00") ||
                             !strcmp(pnm, "P_MoyaU_00") || !strcmp(pnm, "P_MoyaD_00") ||
                             !strcmp(pnm, "P_MoyaU_01") || !strcmp(pnm, "P_MoyaD_01") ||
                             !strcmp(pnm, "T_DecoU_00") || !strcmp(pnm, "T_DecoD_00"))) {
                     *(float *)(uintptr_t)(pane + 0x50) = 1280.0f + dx2 + 64.0f;
+                } else if (is_slate_sid && isfinite(g) && g >= 0.55f && g < 0.999f &&
+                           (!strcmp(pnm, "P_WallL_00") || !strcmp(pnm, "P_WallR_00") ||
+                            !strcmp(pnm, "P_MoyaL_00") || !strcmp(pnm, "P_MoyaR_00"))) {
+                    *(float *)(uintptr_t)(pane + 0x54) = fmaxf(720.0f, 720.0f / g + 64.0f);
                 }
             }
             if (is_slate_sid &&
                 (!strcmp(pnm, "N_CaptureText_01") || !strcmp(pnm, "N_Capture_01") ||
                  !strcmp(pnm, "P_Sh_00") || !strcmp(pnm, "P_Text_00") ||
                  !strcmp(pnm, "T_Title_00") || !strcmp(pnm, "T_LeftText_00") || !strcmp(pnm, "T_RightText_00") ||
-                 !strcmp(pnm, "Pa_BtnZL_00") || !strcmp(pnm, "Pa_BtnZR_00"))) {
+                 !strcmp(pnm, "Pa_BtnZL_00") || !strcmp(pnm, "Pa_BtnZR_00") ||
+                 !strcmp(pnm, "N_Deco_00") || !strcmp(pnm, "P_WallU_00") || !strcmp(pnm, "P_WallD_00") ||
+                 !strcmp(pnm, "P_MoyaU_00") || !strcmp(pnm, "P_MoyaD_00") ||
+                 !strcmp(pnm, "P_MoyaU_01") || !strcmp(pnm, "P_MoyaD_01"))) {
+                // Hide broken native ±452 border fragments on Slate; authentic viewport-locked frame renders via custom_hud
                 *fl &= (uint8_t)~1u;
                 *al = 0;
                 *ga = 0;
                 return;
             }
         }
-        //    b) PauseMenuInfo_00 (sid 47): hide title on Adventure Log (tab 0) & System (tab 2), keep Inventory (tab 1)
-        if (sid == 47 && (!strcmp(pnm, "T_Title_00") || !strcmp(pnm, "T_Title_01"))) {
+        // Widen fullscreen scissor/cut panes on Runes (31) / Album (32) / Slate (44) so Sheikah Eye VFX never clips to 16:9
+        if ((sid == 31 || sid == 32 || sid == 44) &&
+            (!strcmp(pnm, "N_Scissor_00") || !strcmp(pnm, "N_Cut_00") || !strcmp(pnm, "N_Cut_01"))) {
+            float *pw = (float *)(uintptr_t)(pane + 0x50);
+            float *ph = (float *)(uintptr_t)(pane + 0x54);
+            if (*pw >= 1200.0f && *ph >= 600.0f) {
+                extern float widescreen_factor(void);
+                float g = widescreen_factor();
+                if (!isfinite(g) || g < 0.55f) g = 0.55f;
+                if (g > 2.2f) g = 2.2f;
+                *pw = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, g) + 240.0f);
+                *ph = fmaxf(960.0f, 720.0f / fminf(1.0f, g) + 240.0f);
+            }
+        }
+        // Compendium (sid 33): hide unused bottom-right sensor-off icon & position < > arrows outside outer columns universally
+        if (sid == 33) {
+            if (!strcmp(pnm, "N_MapPos_00") || !strcmp(pnm, "Pa_SensorIcon_00")) {
+                *fl &= (uint8_t)~1u;
+                *al = 0;
+                *ga = 0;
+                return;
+            }
+            if (!strcmp(pnm, "Pa_ArrowL_00") || !strcmp(pnm, "Pa_ArrowR_00")) {
+                extern float widescreen_factor(void);
+                float g = widescreen_factor();
+                if (!isfinite(g) || g < 0.55f) g = 1.0f;
+                float ax = (g > 1.04f) ? fminf(640.0f * g - 48.0f, 675.0f) : 602.0f;
+                *(float *)(uintptr_t)(pane + 0x30) = (pnm[8] == 'L') ? -ax : ax;
+            }
+        }
+        //    b) PauseMenuInfo_00 (sid 47): hide title, Hearts & Rupees on Adventure Log (tab 0) & System (tab 2), keep Inventory (tab 1)
+        if (sid == 47 && (!strcmp(pnm, "T_Title_00") || !strcmp(pnm, "T_Title_01") ||
+                          !strncmp(pnm, "Pa_Heart", 8) || !strncmp(pnm, "N_Heart", 7) ||
+                          !strncmp(pnm, "Pa_Rupee", 8) || !strncmp(pnm, "N_Rupee", 7))) {
             if (pause_tab == 0 || pause_tab == 2) {
                 *fl &= (uint8_t)~1u;
                 *al = 0;
                 *ga = 0;
                 return;
-            } else if (pause_tab == 1 && !strcmp(pnm, "T_Title_00")) {
+            } else if (pause_tab == 1) {
                 *fl |= 1u;
-                if (*al == 0) *al = 200;
+                if (*al == 0) *al = (!strcmp(pnm, "T_Title_00") ? 200 : 255);
             }
         }
 
@@ -1032,20 +1106,29 @@ static void eui_hide_rstick_guides(void) {
     int pause_tab = dt_native_get_pause_tab();
     int sensor_state = 0;
 
-    const uint32_t sids[14] = {4, 19, 20, 21, 23, 30, 33, 34, 37, 42, 44, 45, 46, 47};
-    for (int k = 0; k < 14; k++) {
+    const uint32_t sids[19] = {4, 19, 20, 21, 23, 30, 31, 32, 33, 34, 37, 42, 44, 45, 46, 47, 52, 55, 56};
+    for (int k = 0; k < 19; k++) {
         uint32_t sid = sids[k];
-        if (sid >= cnt) continue;
+        if (sid >= cnt || arr + (sid + 1) * 8ull >= GUEST_HI) continue;
         uint64_t scr = *(const uint64_t *)(uintptr_t)(arr + sid * 8ull);
         if (scr < GUEST_LO || scr + 0x100 >= GUEST_HI) continue;
         uint8_t st = *(const uint8_t *)(uintptr_t)(scr + 0xfe);
-        if (st != 1 && st != 2) continue;
+        if (st != 1 && st != 2 && !(sid == 30 && st == 3)) continue;
         uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
         if (lyt < GUEST_LO || lyt + 0x20 >= GUEST_HI) continue;
         uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
         bool do_log = true;
         for (int i = 0; i < g_rguide_logged_n; i++) if (g_rguide_logged_scrs[i] == scr) { do_log = false; break; }
         if (do_log && g_rguide_logged_n < 8) g_rguide_logged_scrs[g_rguide_logged_n++] = scr;
+        if (sid == 30) {
+            extern uint64_t g_sid30_root_cache_ref(uint64_t r);
+            (void)g_sid30_root_cache_ref(root);
+            if (native_want_sid30_sheikah_bg_190())
+                sid30_apply_sheikah_bg_walk(root, root, 0, false);
+            else
+                sid30_force_hide_walk(root, root, 0);
+            continue;
+        }
         int visited = 0;
         eui_hide_rstick_guides_walk(sid, root, root, 0, &visited, do_log, map_open, pause_tab, false, false, &sensor_state);
     }
@@ -1289,10 +1372,12 @@ static void eui_sync_pause_and_link_yaw(void) {
     extern bool widescreen_is_scope_active(void);
     if (pause_up || framepace_screen_active_190(4) || widescreen_is_scope_active() ||
         framepace_screen_active_190(44) || framepace_screen_active_190(45) ||
-        framepace_screen_active_190(33) || framepace_screen_active_190(34) || framepace_screen_active_190(42) ||
+        framepace_screen_active_190(31) || framepace_screen_active_190(32) || framepace_screen_active_190(33) || framepace_screen_active_190(34) || framepace_screen_active_190(42) ||
         framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
-        framepace_screen_active_190(21) || framepace_screen_active_190(23))
+        framepace_screen_active_190(21) || framepace_screen_active_190(23) ||
+        framepace_screen_active_190(52) || framepace_screen_active_190(55) || framepace_screen_active_190(56))
         eui_hide_rstick_guides();
+    if (!native_want_sid30_sheikah_bg_190()) sid30_force_hide_cached();
 
     if (!pause_up) {
         __atomic_store_n(&g_native_pause_settled, 0, __ATOMIC_RELEASE);
@@ -1374,11 +1459,10 @@ static bool sc_subtree_has_capture(uint64_t pane, int depth, int *vis) {
 }
 
 static void sc_record_and_hide(uint64_t pane) {
+    // Only clear visibility bit on top-level non-capture branch roots; NEVER touch al/ga or N_All_00 children
     for (int i = 0; i < g_sc_bak_n; i++) {
         if (g_sc_bak[i].pane == pane) {
             *(uint8_t *)(uintptr_t)(pane + 0x58) &= (uint8_t)~1u;
-            *(uint8_t *)(uintptr_t)(pane + 0x59) = 0;
-            *(uint8_t *)(uintptr_t)(pane + 0x5a) = 0;
             return;
         }
     }
@@ -1391,25 +1475,10 @@ static void sc_record_and_hide(uint64_t pane) {
         };
     }
     *(uint8_t *)(uintptr_t)(pane + 0x58) &= (uint8_t)~1u;
-    *(uint8_t *)(uintptr_t)(pane + 0x59) = 0;
-    *(uint8_t *)(uintptr_t)(pane + 0x5a) = 0;
-}
-
-static void sc_hide_subtree_all(uint64_t pane, int depth, int *vis) {
-    if (depth > 12 || *vis >= 1024 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
-    (*vis)++;
-    sc_record_and_hide(pane);
-    uint64_t sent = pane + 0x20;
-    uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
-    for (int i = 0; i < 64 && link && link != sent; i++) {
-        if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
-        sc_hide_subtree_all(link - 0x08, depth + 1, vis);
-        link = *(const uint64_t *)(uintptr_t)(link + 0x08);
-    }
 }
 
 static void sc_hide_non_capture_walk(uint64_t pane, uint64_t root, int depth, int *vis, bool do_log) {
-    if (depth > 12 || *vis >= 1024 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
+    if (depth > 2 || *vis >= 64 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
     (*vis)++;
     char pnm[32];
     eui_find_pane_name(pane, pnm);
@@ -1423,7 +1492,7 @@ static void sc_hide_non_capture_walk(uint64_t pane, uint64_t root, int depth, in
         if (sc_is_capture_pane(pane, pnm)) return;  // Keep frozen 3D world snapshot 100% intact!
         int chk = 0;
         if (!sc_subtree_has_capture(pane, depth, &chk)) {
-            sc_hide_subtree_all(pane, depth, vis);
+            sc_record_and_hide(pane);
             return;
         }
     }
@@ -1440,10 +1509,16 @@ static void sc_restore_all(void) {
     for (int i = 0; i < g_sc_bak_n; i++) {
         uint64_t p = g_sc_bak[i].pane;
         if (p >= GUEST_LO && p + 0x60 < GUEST_HI) {
-            *(uint8_t *)(uintptr_t)(p + 0x58) =
-                (*(const uint8_t *)(uintptr_t)(p + 0x58) & (uint8_t)~1u) | (g_sc_bak[i].fl & 1u);
-            *(uint8_t *)(uintptr_t)(p + 0x59) = g_sc_bak[i].al;
-            *(uint8_t *)(uintptr_t)(p + 0x5a) = g_sc_bak[i].ga;
+            char pnm[32];
+            eui_find_pane_name(p, pnm);
+            // Restore visibility bit only (never overwrite live .bflan al/ga for Weapons/Bows/Arrows/Shields)
+            if (!strcmp(pnm, "P_Grad_00") || !strcmp(pnm, "N_All_00") ||
+                !strcmp(pnm, "N_CaptureText_00") || !strcmp(pnm, "N_CaptureTextBlur_00")) {
+                *(uint8_t *)(uintptr_t)(p + 0x58) |= 1u;
+            } else {
+                *(uint8_t *)(uintptr_t)(p + 0x58) =
+                    (*(const uint8_t *)(uintptr_t)(p + 0x58) & (uint8_t)~1u) | (g_sc_bak[i].fl & 1u);
+            }
         }
     }
     g_sc_bak_n = 0;
@@ -1490,7 +1565,8 @@ static void eui_sync_rune_shortcut_hide(void) {
 
     pthread_mutex_lock(&g_sc_mtx);
     bool non_rune_picker = (sc_scr != 0 && sc_mode >= 0 && sc_mode <= 3);
-    bool rune_or_closing = (sc_scr != 0 && (sc_mode == 4 || sc_mode < 0));
+    // MainShortCut_00 stays st==2 in live gameplay; only treat sc_mode==4/<0 as active rune hide while paused!
+    bool rune_or_closing = (sc_scr != 0 && paused && (sc_mode == 4 || sc_mode < 0));
     if (want_hide || (g_sc_latch_hide && rune_or_closing)) {
         g_sc_latch_hide = true;
         g_sc_unhide_delay = 18;
@@ -1535,59 +1611,102 @@ static void eui_sync_rune_shortcut_hide(void) {
     pthread_mutex_unlock(&g_sc_mtx);
 }
 
-typedef struct { uint64_t pane; uint8_t fl, al, ga; } Blur3bBak;
-static Blur3bBak g_blur3b_bak[1024];
-static int       g_blur3b_bak_n = 0;
-static uint64_t  g_sid30_root_cache = 0;
+static uint64_t g_sid30_root_cache = 0;
+uint64_t g_sid30_root_cache_ref(uint64_t r) { if (r) g_sid30_root_cache = r; return g_sid30_root_cache; }
 
-static bool native_on_runes_or_compendium_190(void) {
-    extern bool framepace_paused(void), framepace_screen_active_190(int), framepace_screen_visible_190(int);
-    extern bool widescreen_is_title_active(void);
-    extern int framepace_slate_tab_190(void);
-    extern int dt_native_peek_slate_target(void), dt_native_peek_pause_target(void);
-    if (!framepace_paused() || widescreen_is_title_active() || framepace_screen_active_190(4)) return false;
-    if (framepace_screen_visible_190(42) || framepace_screen_visible_190(34) || framepace_screen_visible_190(32)) return false;
-    int stgt = dt_native_peek_slate_target();
-    int ptgt = dt_native_peek_pause_target();
-    if (framepace_screen_visible_190(46) && stgt < 0) return false;
-    if (ptgt >= 0 && stgt < 0) return false;
-    if (stgt == 0 || stgt == 3) return true;
-    if (stgt >= 0) return false;
-    int st = framepace_slate_tab_190();
-    return framepace_screen_visible_190(31) || framepace_screen_visible_190(33) || st == 0 || st == 3;
-}
+static int g_sid30_latch_pause_eng = -1;
+void sid30_latch_pause_eng_190(int eng) { g_sid30_latch_pause_eng = eng; }
 
-static void blur3b_backup_once(uint64_t pane, uint8_t fl, uint8_t al, uint8_t ga) {
-    for (int i = 0; i < g_blur3b_bak_n; i++) {
-        if (g_blur3b_bak[i].pane == pane) return;
-    }
-    if (g_blur3b_bak_n < (int)(sizeof(g_blur3b_bak) / sizeof(g_blur3b_bak[0]))) {
-        g_blur3b_bak[g_blur3b_bak_n++] = (Blur3bBak){pane, fl, al, ga};
-    }
-}
-
-static void blur3b_restore_all(void) {
-    for (int i = 0; i < g_blur3b_bak_n; i++) {
-        uint64_t p = g_blur3b_bak[i].pane;
-        if (p >= GUEST_LO && p + 0x60 < GUEST_HI) {
-            *(uint8_t *)(uintptr_t)(p + 0x58) =
-                (*(const uint8_t *)(uintptr_t)(p + 0x58) & (uint8_t)~1u) | (g_blur3b_bak[i].fl & 1u);
-            *(uint8_t *)(uintptr_t)(p + 0x59) = g_blur3b_bak[i].al;
-            *(uint8_t *)(uintptr_t)(p + 0x5a) = g_blur3b_bak[i].ga;
+static int native_live_pause_eng_190(void) {
+    if (g_game_version != 190 || !MAIN_BASE) return -1;
+    uint64_t scr = 0;
+    uint64_t sm_ptr = MAIN_BASE + 0x1d66d58ull;
+    if (sm_ptr >= GUEST_LO && sm_ptr + 8 < GUEST_HI) {
+        uint64_t holder = *(const uint64_t *)(uintptr_t)sm_ptr;
+        if (holder >= GUEST_LO && holder + 8 < GUEST_HI) {
+            uint64_t sm = *(const uint64_t *)(uintptr_t)holder;
+            if (sm >= GUEST_LO && sm + 0x38 < GUEST_HI) {
+                uint32_t cnt = *(const uint32_t *)(uintptr_t)(sm + 0x28);
+                uint64_t arr = *(const uint64_t *)(uintptr_t)(sm + 0x30);
+                if (cnt > 46 && arr >= GUEST_LO && arr + 47 * 8ull < GUEST_HI) {
+                    uint64_t s46 = *(const uint64_t *)(uintptr_t)(arr + 46 * 8ull);
+                    if (s46 >= GUEST_LO && s46 + 0x3a60 < GUEST_HI) {
+                        uint8_t st = *(const uint8_t *)(uintptr_t)(s46 + 0xfe);
+                        if (st == 1 || st == 2) scr = s46;
+                    }
+                }
+            }
         }
     }
-    g_blur3b_bak_n = 0;
+    if (!scr && g_pause_scr_190 >= GUEST_LO && g_pause_scr_190 + 0x3a60 < GUEST_HI) {
+        uint8_t st = *(const uint8_t *)(uintptr_t)(g_pause_scr_190 + 0xfe);
+        if (st == 1 || st == 2) scr = g_pause_scr_190;
+    }
+    if (!scr) return -1;
+    uint32_t eng = *(const uint32_t *)(uintptr_t)(scr + 0x3a48);
+    uint32_t nxt = *(const uint32_t *)(uintptr_t)(scr + 0x3a4c);
+    // eng (+0x3a48) is authoritative on open (nxt can stay stale 0=Inv for 2-3 frames after Runes -> System/Log!)
+    if (eng <= 2) return (int)eng;
+    if (nxt <= 2) return (int)nxt;
+    return -1;
 }
 
-static bool blur3b_is_bg_or_border_name(uint32_t sid, const char *pnm) {
-    if (!strcmp(pnm, "W_Shadow_00") || !strcmp(pnm, "N_Bg_00") ||
-        !strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05") ||
-        !strcmp(pnm, "Pa_ScanningLine_00") || !strcmp(pnm, "P_ScanningLine_00") ||
-        !strncmp(pnm, "P_Wall", 6) || !strncmp(pnm, "P_Moya", 6) ||
-        !strcmp(pnm, "T_DecoU_00") || !strcmp(pnm, "T_DecoD_00"))
+static bool native_want_sid30_sheikah_bg_190(void) {
+    extern bool framepace_paused(void), framepace_screen_active_190(int);
+    extern bool widescreen_is_title_active(void);
+    extern int framepace_slate_tab_190(void);
+    extern int dt_native_get_pause_tab(void), dt_native_peek_pause_target(void), dt_native_peek_slate_target(void);
+    if (!framepace_paused() || widescreen_is_title_active() || framepace_screen_active_190(4)) {
+        g_sid30_latch_pause_eng = -1;
+        return false;
+    }
+    int stgt = dt_native_peek_slate_target();
+    int ptgt = dt_native_peek_pause_target();
+    if (ptgt >= 0 && ptgt <= 2) g_sid30_latch_pause_eng = ptgt;
+    if (stgt >= 0) g_sid30_latch_pause_eng = -1;
+
+    // Immediate decision on pending PauseMenu transition (covers any 1-frame gap between sid=44 close & sid=46 open)
+    if (ptgt == 1 || ptgt == 2) return true;
+    if (ptgt == 0) return false;
+
+    if (framepace_screen_active_190(42) || framepace_screen_active_190(34)) {
+        return (stgt == 0 || stgt == 2 || stgt == 3);
+    }
+    // Classic Sheikah Slate screens: Runes (31), Album (32), Compendium (33)
+    if (framepace_screen_active_190(31) || framepace_screen_active_190(32) || framepace_screen_active_190(33))
         return true;
-    if (sid == 30 && !strcmp(pnm, "N_InOut_00")) return true;
+    if (framepace_screen_active_190(44)) {
+        if (stgt == 1) return false;
+        if (stgt == 0 || stgt == 2 || stgt == 3) return true;
+        return framepace_slate_tab_190() != 1;
+    }
+    // In-game Saves / Load / Options / Ability Controls / DLC while paused
+    if (framepace_screen_active_190(55) || framepace_screen_active_190(56) ||
+        framepace_screen_active_190(52) || framepace_screen_active_190(53) ||
+        framepace_screen_active_190(23))
+        return true;
+    // PauseMenu (sid=46/47): read live eng/nxt directly from ScreenMgr (zero lag before 68/HitMgr runs!)
+    if (framepace_screen_active_190(46) || framepace_screen_active_190(47)) {
+        int live_eng = native_live_pause_eng_190();  // 0=Inv, 1=Sys, 2=Log
+        if (live_eng >= 0) {
+            g_sid30_latch_pause_eng = live_eng;
+            return (live_eng == 1 || live_eng == 2);
+        }
+        if (g_sid30_latch_pause_eng >= 0) return (g_sid30_latch_pause_eng == 1 || g_sid30_latch_pause_eng == 2);
+        int ptab = dt_native_get_pause_tab();  // 0=Log, 1=Inv, 2=Sys
+        return (ptab == 0 || ptab == 2);
+    }
+    // Bridge any 1-frame transition gap after ptgt was consumed before sid=46 becomes active
+    if (g_sid30_latch_pause_eng == 1 || g_sid30_latch_pause_eng == 2) return true;
     return false;
+}
+
+static bool sid30_is_bg_or_border_name(const char *pnm) {
+    return !strcmp(pnm, "W_Shadow_00") || !strcmp(pnm, "N_InOut_00") || !strcmp(pnm, "N_Bg_00") ||
+           !strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05") ||
+           !strcmp(pnm, "Pa_ScanningLine_00") || !strcmp(pnm, "P_ScanningLine_00") ||
+           !strncmp(pnm, "P_Wall", 6) || !strncmp(pnm, "P_Moya", 6) ||
+           !strcmp(pnm, "T_DecoU_00") || !strcmp(pnm, "T_DecoD_00");
 }
 
 static void sid30_force_hide_walk(uint64_t pane, uint64_t root, int depth) {
@@ -1595,7 +1714,7 @@ static void sid30_force_hide_walk(uint64_t pane, uint64_t root, int depth) {
     if (pane != root) {
         char pnm[32];
         eui_find_pane_name(pane, pnm);
-        if (blur3b_is_bg_or_border_name(30, pnm)) {
+        if (sid30_is_bg_or_border_name(pnm)) {
             *(uint8_t *)(uintptr_t)(pane + 0x58) &= (uint8_t)~1u;
             *(uint8_t *)(uintptr_t)(pane + 0x59) = 0;
             *(uint8_t *)(uintptr_t)(pane + 0x5a) = 0;
@@ -1611,95 +1730,212 @@ static void sid30_force_hide_walk(uint64_t pane, uint64_t root, int depth) {
     }
 }
 
-static void blur3b_apply_sid29_walk(uint64_t pane, uint64_t root, int depth) {
-    if (depth > 8 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
-    if (pane != root) {
+static void sid30_force_hide_cached(void) {
+    if (g_sid30_root_cache >= GUEST_LO && g_sid30_root_cache + 0x98 < GUEST_HI) {
+        sid30_force_hide_walk(g_sid30_root_cache, g_sid30_root_cache, 0);
+    }
+}
+
+static void sid30_apply_sheikah_bg_walk(uint64_t pane, uint64_t root, int depth, bool in_scan) {
+    if (depth > 10 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
+    if (pane == root) {
+        g_sid30_root_cache = root;
+        *(uint8_t *)(uintptr_t)(root + 0x58) |= 1u;
+        if (*(uint8_t *)(uintptr_t)(root + 0x59) == 0) *(uint8_t *)(uintptr_t)(root + 0x59) = 255;
+        if (*(uint8_t *)(uintptr_t)(root + 0x5a) == 0) *(uint8_t *)(uintptr_t)(root + 0x5a) = 255;
+    } else {
         char pnm[32];
         eui_find_pane_name(pane, pnm);
         uint8_t *fl = (uint8_t *)(uintptr_t)(pane + 0x58);
         uint8_t *al = (uint8_t *)(uintptr_t)(pane + 0x59);
         uint8_t *ga = (uint8_t *)(uintptr_t)(pane + 0x5a);
-        if (!strcmp(pnm, "W_BlackBG_00") || !strcmp(pnm, "W_Line_00") || !strcmp(pnm, "W_Line_02")) {
-            blur3b_backup_once(pane, *fl, *al, *ga);
+        if (!strcmp(pnm, "W_Shadow_00")) {
             *fl &= (uint8_t)~1u;
             *al = 0;
             *ga = 0;
             return;
         }
-        if (!strcmp(pnm, "N_Capture_00") || !strcmp(pnm, "N_InCap_00") || !strcmp(pnm, "P_Capture_00")) {
-            blur3b_backup_once(pane, *fl, *al, *ga);
+        if (!strcmp(pnm, "Pa_ScanningLine_00")) {
+            // Keep sid=30 strictly to the blue Sheikah backdrop; authentic brown frame renders universally via custom_hud
+            *fl &= (uint8_t)~1u;
+            *al = 0;
+            *ga = 0;
+            return;
+        } else if (in_scan) {
+            if (!strcmp(pnm, "N_CaptureText_01") || !strcmp(pnm, "N_Capture_01") ||
+                !strcmp(pnm, "P_Sh_00") || !strcmp(pnm, "P_Text_00") ||
+                !strcmp(pnm, "T_Title_00") || !strcmp(pnm, "T_LeftText_00") || !strcmp(pnm, "T_RightText_00") ||
+                !strcmp(pnm, "Pa_BtnZL_00") || !strcmp(pnm, "Pa_BtnZR_00")) {
+                *fl &= (uint8_t)~1u;
+                *al = 0;
+                *ga = 0;
+                return;
+            }
+            extern float widescreen_factor(void);
+            float g = widescreen_factor();
+            float dx2 = (isfinite(g) && g > 1.001f && g < 2.2f) ? (1280.0f * (g - 1.0f)) : 0.0f;
+            float orig_w = 0.0f;
+            if      (!strcmp(pnm, "P_Alb_02"))    orig_w = 855.0f;
+            else if (!strcmp(pnm, "P_Alb_09"))    orig_w = 908.0f;
+            else if (!strcmp(pnm, "P_Core_01"))   orig_w = 997.0f;
+            else if (!strcmp(pnm, "P_Core_06"))   orig_w = 1098.0f;
+            else if (!strcmp(pnm, "P_BlurSh_01")) orig_w = 979.0f;
+            else if (!strcmp(pnm, "P_BlurSh_06")) orig_w = 1082.0f;
+            else if (!strcmp(pnm, "P_Abst_01"))   orig_w = 979.0f;
+            else if (!strcmp(pnm, "P_Abst_06"))   orig_w = 1082.0f;
+            else if (!strcmp(pnm, "P_Ind_02"))    orig_w = 832.0f;
+            else if (!strcmp(pnm, "P_Ind_08"))    orig_w = 1086.0f;
+            if (orig_w > 0.0f) {
+                *(float *)(uintptr_t)(pane + 0x50) = orig_w + dx2;
+            } else if (dx2 > 0.0f &&
+                       (!strcmp(pnm, "P_ScanningLine_00") || !strcmp(pnm, "P_WallU_00") || !strcmp(pnm, "P_WallD_00") ||
+                        !strcmp(pnm, "P_MoyaU_00") || !strcmp(pnm, "P_MoyaD_00") ||
+                        !strcmp(pnm, "P_MoyaU_01") || !strcmp(pnm, "P_MoyaD_01") ||
+                        !strcmp(pnm, "T_DecoU_00") || !strcmp(pnm, "T_DecoD_00"))) {
+                *(float *)(uintptr_t)(pane + 0x50) = 1280.0f + dx2 + 64.0f;
+            } else if (isfinite(g) && g >= 0.55f && g < 0.999f &&
+                       (!strcmp(pnm, "P_WallL_00") || !strcmp(pnm, "P_WallR_00") ||
+                        !strcmp(pnm, "P_MoyaL_00") || !strcmp(pnm, "P_MoyaR_00"))) {
+                *(float *)(uintptr_t)(pane + 0x54) = fmaxf(720.0f, 720.0f / g + 64.0f);
+            }
+            if (!strncmp(pnm, "P_Wall", 6) || !strncmp(pnm, "P_Moya", 6) ||
+                !strcmp(pnm, "P_ScanningLine_00") || !strcmp(pnm, "T_DecoU_00") || !strcmp(pnm, "T_DecoD_00") ||
+                !strncmp(pnm, "N_Wall", 6) || !strncmp(pnm, "N_Moya", 6) || !strncmp(pnm, "N_InOut", 7)) {
+                *fl |= 1u;
+                if (*al == 0) *al = 255;
+                if (*ga == 0) *ga = 255;
+            }
+        } else if (!strcmp(pnm, "N_InOut_00") || !strcmp(pnm, "N_Bg_00")) {
             *fl |= 1u;
             *al = 255;
             *ga = 255;
+            *(float *)(uintptr_t)(pane + 0x30) = 0.0f;
+            *(float *)(uintptr_t)(pane + 0x34) = 0.0f;
+            *(float *)(uintptr_t)(pane + 0x48) = 1.0f;
+            *(float *)(uintptr_t)(pane + 0x4c) = 1.0f;
+        } else if (!strcmp(pnm, "P_BG_02") || !strcmp(pnm, "P_BG_03") || !strcmp(pnm, "P_Abstract_05")) {
+            extern float widescreen_factor(void);
+            float g = widescreen_factor();
+            if (!isfinite(g) || g < 0.55f) g = 0.55f;
+            if (g > 2.2f) g = 2.2f;
+            *(float *)(uintptr_t)(pane + 0x50) = fmaxf(1500.0f, 1280.0f * fmaxf(1.0f, g) + 240.0f);
+            *(float *)(uintptr_t)(pane + 0x54) = fmaxf(960.0f, 720.0f / fminf(1.0f, g) + 240.0f);
+            uint8_t tgt_a = !strcmp(pnm, "P_BG_03") ? 125u : !strcmp(pnm, "P_Abstract_05") ? 80u : 255u;
+            *fl |= 1u;
+            *al = tgt_a;
+            *ga = tgt_a;
         }
     }
     uint64_t sent = pane + 0x20;
     uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
     for (int i = 0; i < 64 && link && link != sent; i++) {
         if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
-        blur3b_apply_sid29_walk(link - 0x08, root, depth + 1);
-        link = *(const uint64_t *)(uintptr_t)(link + 0x08);
-    }
-}
-
-static void blur3b_hide_slate_bg_borders_walk(uint32_t sid, uint64_t pane, uint64_t root, int depth) {
-    if (depth > 8 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
-    if (pane == root) {
-        if (sid == 30) g_sid30_root_cache = root;
-    } else {
-        char pnm[32];
-        eui_find_pane_name(pane, pnm);
-        if (blur3b_is_bg_or_border_name(sid, pnm)) {
-            uint8_t *fl = (uint8_t *)(uintptr_t)(pane + 0x58);
-            uint8_t *al = (uint8_t *)(uintptr_t)(pane + 0x59);
-            uint8_t *ga = (uint8_t *)(uintptr_t)(pane + 0x5a);
-            blur3b_backup_once(pane, *fl, *al, *ga);
-            *fl &= (uint8_t)~1u;
-            *al = 0;
-            *ga = 0;
-            return;
-        }
-    }
-    uint64_t sent = pane + 0x20;
-    uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
-    for (int i = 0; i < 64 && link && link != sent; i++) {
-        if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
-        blur3b_hide_slate_bg_borders_walk(sid, link - 0x08, root, depth + 1);
+        sid30_apply_sheikah_bg_walk(link - 0x08, root, depth + 1, in_scan);
         link = *(const uint64_t *)(uintptr_t)(link + 0x08);
     }
 }
 
 static int fix_sc_draw_190(Cpu *c) {
     // Hooked at 0x70013ed3ac (eui::Screen::draw entry) AFTER calc()/.bflan animations
-    extern bool custom_hud_rune_fan_open(void);
-    extern bool framepace_paused(void);
+    extern bool custom_hud_rune_fan_open(void), framepace_paused(void), framepace_screen_active_190(int);
     if (g_game_version != 190 || !MAIN_BASE) return 0;
     uint64_t scr = c->x[0];
     if (scr < GUEST_LO || scr + 0x100 >= GUEST_HI) return 0;
     uint32_t sid = *(const uint32_t *)(uintptr_t)(scr + 0xc0);
-    bool want3b = native_on_runes_or_compendium_190();
-    if (want3b && (sid == 29 || sid == 30 || sid == 31 || sid == 33 || sid == 44)) {
+    bool want_s30 = native_want_sid30_sheikah_bg_190();
+    if (sid == 29) {
+        // Never let PauseMenuBG_00 (blurred gameplay) flash over Sheikah background on Runes -> System / Adventure Log
+        uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
+        if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
+            uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
+            if (root >= GUEST_LO && root + 0x60 < GUEST_HI) {
+                uint8_t *rfl = (uint8_t *)(uintptr_t)(root + 0x58);
+                uint8_t *ral = (uint8_t *)(uintptr_t)(root + 0x59);
+                uint8_t *rga = (uint8_t *)(uintptr_t)(root + 0x5a);
+                if (want_s30) {
+                    *rfl &= (uint8_t)~1u;
+                    *ral = 0;
+                    *rga = 0;
+                } else {
+                    *rfl |= 1u;
+                    if (*ral == 0) *ral = 255;
+                    if (*rga == 0) *rga = 255;
+                }
+            }
+        }
+    }
+    if (sid == 30) {
         uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
         if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
             uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
             if (root >= GUEST_LO && root + 0x98 < GUEST_HI) {
-                if (sid == 29) blur3b_apply_sid29_walk(root, root, 0);
-                else blur3b_hide_slate_bg_borders_walk(sid, root, root, 0);
+                g_sid30_root_cache = root;
+                if (want_s30) sid30_apply_sheikah_bg_walk(root, root, 0, false);
+                else sid30_force_hide_walk(root, root, 0);
             }
         }
-    } else if (!want3b) {
-        if (g_blur3b_bak_n > 0) blur3b_restore_all();
-        if (!framepace_paused() && sid == 30) {
+    } else if (!want_s30) {
+        sid30_force_hide_cached();
+    }
+    if (sid == 47 && framepace_paused()) {
+        // Hide PauseMenuInfo_00 (Hearts, Rupee icon, Rupee count & duplicate title) on Adventure Log & System; show ONLY on Inventory
+        extern int dt_native_get_pause_tab(void), dt_native_peek_pause_target(void), dt_native_peek_slate_target(void);
+        int ptgt47 = dt_native_peek_pause_target();
+        int stgt47 = dt_native_peek_slate_target();
+        int live47 = native_live_pause_eng_190();  // 0=Inv, 1=Sys, 2=Log
+        bool is_inv47 = (ptgt47 == 0) || (ptgt47 < 0 && (live47 == 0 || (live47 < 0 && g_sid30_latch_pause_eng == 0)));
+        bool show47 = (stgt47 < 0 && !framepace_screen_active_190(44)) && is_inv47;
+        uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
+        if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
+            uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
+            if (root >= GUEST_LO && root + 0x60 < GUEST_HI) {
+                uint8_t *rfl = (uint8_t *)(uintptr_t)(root + 0x58);
+                uint8_t *ral = (uint8_t *)(uintptr_t)(root + 0x59);
+                uint8_t *rga = (uint8_t *)(uintptr_t)(root + 0x5a);
+                if (!show47) {
+                    *rfl &= (uint8_t)~1u;
+                    *ral = 0;
+                    *rga = 0;
+                } else {
+                    *rfl |= 1u;
+                    if (*ral == 0) *ral = 255;
+                    if (*rga == 0) *rga = 255;
+                }
+            }
+        }
+    }
+    if (sid == 1) {
+        // Hide misplaced 16:9 Title P_Light_00..06 & P_Blur_00..07 glow overlays on tall (7:5/IMAX) & wide screens
+        extern float widescreen_factor(void);
+        float wg = widescreen_factor();
+        if (isfinite(wg) && fabsf(wg - 1.0f) > 0.005f) {
             uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
             if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
                 uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
-                if (root >= GUEST_LO && root + 0x98 < GUEST_HI) {
-                    sid30_force_hide_walk(root, root, 0);
+                uint64_t stk[128];
+                int sp = 0;
+                if (root >= GUEST_LO && root + 0x98 < GUEST_HI) stk[sp++] = root;
+                int vis = 0;
+                while (sp > 0 && vis < 300) {
+                    uint64_t p = stk[--sp];
+                    vis++;
+                    char pnm[32];
+                    eui_find_pane_name(p, pnm);
+                    if (!strncmp(pnm, "P_Light_", 8) || (!strncmp(pnm, "P_Blur_", 7) && strcmp(pnm, "P_Blur_08"))) {
+                        *(uint8_t *)(uintptr_t)(p + 0x58) &= (uint8_t)~1u;
+                        *(uint8_t *)(uintptr_t)(p + 0x59) = 0;
+                        *(uint8_t *)(uintptr_t)(p + 0x5a) = 0;
+                        continue;
+                    }
+                    uint64_t sent = p + 0x20;
+                    uint64_t lnk = *(const uint64_t *)(uintptr_t)(p + 0x28);
+                    for (int k = 0; k < 64 && lnk && lnk != sent && sp < 128; k++) {
+                        if (lnk < GUEST_LO + 8 || lnk + 0x10 >= GUEST_HI) break;
+                        stk[sp++] = lnk - 0x08;
+                        lnk = *(const uint64_t *)(uintptr_t)(lnk + 0x08);
+                    }
                 }
             }
-        } else if (!framepace_paused() && g_sid30_root_cache >= GUEST_LO && g_sid30_root_cache + 0x98 < GUEST_HI) {
-            sid30_force_hide_walk(g_sid30_root_cache, g_sid30_root_cache, 0);
-            g_sid30_root_cache = 0;
         }
     }
     if (scr + 0x3740 >= GUEST_HI) return 0;
@@ -1725,6 +1961,25 @@ static int fix_sc_draw_190(Cpu *c) {
         if (g_sc_bak_n > 0) sc_restore_all();
         g_sc_latch_hide = false;
         g_sc_unhide_delay = 0;
+        uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
+        if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
+            uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
+            if (root >= GUEST_LO && root + 0x60 < GUEST_HI) {
+                uint64_t sent = root + 0x20;
+                uint64_t lnk = *(const uint64_t *)(uintptr_t)(root + 0x28);
+                for (int i = 0; i < 32 && lnk && lnk != sent; i++) {
+                    if (lnk < GUEST_LO + 8 || lnk + 0x10 >= GUEST_HI) break;
+                    uint64_t ch = lnk - 0x08;
+                    char cnm[32];
+                    eui_find_pane_name(ch, cnm);
+                    if (!strcmp(cnm, "P_Grad_00") || !strcmp(cnm, "N_All_00") ||
+                        !strcmp(cnm, "N_CaptureText_00") || !strcmp(cnm, "N_CaptureTextBlur_00")) {
+                        *(uint8_t *)(uintptr_t)(ch + 0x58) |= 1u;
+                    }
+                    lnk = *(const uint64_t *)(uintptr_t)(lnk + 0x08);
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&g_sc_mtx);
     return 0;

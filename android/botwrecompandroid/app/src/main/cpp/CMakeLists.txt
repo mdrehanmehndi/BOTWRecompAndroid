@@ -25,7 +25,7 @@ add_library(shaderc_shared SHARED IMPORTED)
 set_target_properties(shaderc_shared PROPERTIES IMPORTED_LOCATION ${DEPS}/lib/libshaderc_shared.so)
 
 file(GLOB RT_SRC CONFIGURE_DEPENDS ${R}/runtime/*.c ${R}/runtime/hle/*.c ${R}/runtime/services/*.c ${R}/runtime/nvn/*.c
-     ${R}/runtime/nvn/maxwell/*.c)
+     ${R}/runtime/nvn/maxwell/*.c ${R}/runtime/cloud/*.c)
 # FFmpeg (android/deps/build_ffmpeg.sh): the game's movies and the start screen's background; without it, neither
 set(HAVE_FFMPEG FALSE)
 if(EXISTS ${DEPS}/lib/libavformat.a)
@@ -78,7 +78,7 @@ add_custom_target(benchmark_commit BYPRODUCTS ${CMAKE_BINARY_DIR}/benchmark/benc
 add_dependencies(main benchmark_commit)
 target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
-target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${IMGUI} ${IMGUI}/backends ${DEPS}/include
+target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${R}/runtime/cloud ${R}/third_party/stb ${IMGUI} ${IMGUI}/backends ${DEPS}/include
                            ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common)
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)
@@ -96,7 +96,7 @@ endif()
 # game thread's time
 target_compile_options(main PRIVATE -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format  # (as on Linux: %llx for uint64_t)
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m z)
 # (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
 target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc)
 target_link_options(main PRIVATE -Wl,-Bsymbolic -Wl,--exclude-libs,libavformat.a -Wl,--exclude-libs,libavcodec.a -Wl,--exclude-libs,libswscale.a -Wl,--exclude-libs,libavutil.a)

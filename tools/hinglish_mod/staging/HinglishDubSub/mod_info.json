@@ -1,0 +1,8 @@
+{
+  "id": "HinglishDubSub",
+  "name": "BOTW Hinglish Dub + Sub (POC)",
+  "version": "0.1.0",
+  "author": "BOTWRecompAndroid Community",
+  "target_scenes": ["Demo169_0", "Demo102_0"],
+  "description": "Standalone optional Hinglish voice dub + subtitle proof-of-concept for the opening 5 voiced lines. Drop into mods/HinglishDubSub/ to enable, or delete the folder to restore 100% vanilla."
+}

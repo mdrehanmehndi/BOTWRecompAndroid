@@ -15,6 +15,9 @@ extern "C" {
 #include "config_hot.h"
 #include "settings.h"
 #include "touch_cam.h"
+#include "../platform.h"
+#include "../cloud/cloud_auth.h"
+#include "../cloud/cloud_sync.h"
 
 extern uint64_t g_guest_lo;
 extern int g_game_version;
@@ -2543,10 +2546,20 @@ static void draw_rune_fan(ImDrawList *dl, ImFont *font, float disp_w, float disp
         float bsz = (outer_r - inner_r) * 0.365f * lerpf(1.0f, 1.08f, ht);
         int ast = AST_RUNE_0 + r_id;
         if (ht > 0.02f) {
-            dl->AddCircleFilled(ImVec2(ix, iy), bsz * 0.76f, col32(124.0f, 238.0f, 255.0f, 28.0f * ht * wheel_a), 24);
+            static constexpr float kRuneGlowRgb[8][3] = {
+                { 30.0f, 212.0f, 255.0f},  // 0: Round Bomb (cyan)
+                { 30.0f, 212.0f, 255.0f},  // 1: Square Bomb (cyan)
+                {255.0f,  86.0f,  36.0f},  // 2: Magnesis (orange-red)
+                {255.0f, 212.0f,  42.0f},  // 3: Stasis (gold)
+                { 42.0f, 240.0f, 206.0f},  // 4: Cryonis (mint ice)
+                {168.0f, 248.0f,  48.0f},  // 5: Camera (lime)
+                {155.0f, 118.0f, 240.0f},  // 6: Master Cycle
+                {248.0f, 240.0f, 205.0f},  // 7: Amiibo (cream-gold)
+            };
+            const float *grgb = kRuneGlowRgb[r_id & 7];
             if (g_atlas_glow && g_uv_glow[ast].valid) {
-                draw_atlas_quad(dl, g_atlas_glow, g_uv_glow[ast], ix, iy, bsz * 1.20f,
-                                col32(124.0f, 238.0f, 255.0f, 118.0f * ht * wheel_a));
+                draw_atlas_quad(dl, g_atlas_glow, g_uv_glow[ast], ix, iy, bsz * 1.03f,
+                                col32(grgb[0], grgb[1], grgb[2], 125.0f * ht * wheel_a));
             }
         }
         if (g_atlas_sprite && g_uv_sprite[ast].valid) {
@@ -4646,6 +4659,78 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
 
     // 9. Textured ~5px painterly brush-stroke real-GDT XP bar flush along bottom screen edge
     draw_xp_bottom_brush_bar(dl, display.x, display.y, vis_op, g_accent_rgb);
+
+    // 10. Whisper-subtle Cloud Sync indicator (active only while syncing, 2.5s checkmark, or offline-queued)
+    custom_hud_draw_cloud_indicator(dl, display);
+}
+
+static int g_cloud_hud_last_frame = -1;
+
+bool custom_hud_cloud_indicator_visible(void) {
+    if (!cloud_auth_is_signed_in()) return false;
+    CloudSyncStatus sst;
+    cloud_sync_get_status(&sst);
+    if (sst.busy || sst.state == CLOUD_SYNC_OFFLINE_QUEUED) return true;
+    if (sst.last_sync_ok_ns > 0) {
+        uint64_t age = plat_now_ns() - sst.last_sync_ok_ns;
+        if (age <= 2500000000ull) return true;
+    }
+    return false;
+}
+
+void custom_hud_draw_cloud_indicator(ImDrawList *dl, ImVec2 display) {
+    if (!dl || !cloud_auth_is_signed_in()) return;
+    int cur_frame = ImGui::GetFrameCount();
+    if (cur_frame == g_cloud_hud_last_frame) return;
+    g_cloud_hud_last_frame = cur_frame;
+
+    CloudSyncStatus sst;
+    cloud_sync_get_status(&sst);
+    uint64_t now_ns = plat_now_ns();
+
+    bool active = sst.busy;
+    bool queued = (!active && sst.state == CLOUD_SYNC_OFFLINE_QUEUED);
+    uint64_t ok_age = (sst.last_sync_ok_ns > 0 && now_ns >= sst.last_sync_ok_ns) ? (now_ns - sst.last_sync_ok_ns) : UINT64_MAX;
+    bool done_flash = (!active && !queued && ok_age <= 2500000000ull);
+    if (!active && !queued && !done_flash) return;
+
+    float fade = 1.0f;
+    if (done_flash && ok_age > 1700000000ull) {
+        fade = 1.0f - (float)(ok_age - 1700000000ull) / 800000000.0f;
+        if (fade < 0.0f) fade = 0.0f;
+    }
+
+    float u = display.y / 100.0f;
+    float cx = 2.5f * u;
+    float cy = 2.4f * u;
+    float r = 1.15f * u;
+    float t = (float)ImGui::GetTime();
+
+    if (active) {
+        float pulse = 0.55f + 0.45f * sinf(t * 5.2f);
+        dl->AddCircleFilled(ImVec2(cx, cy), r * 1.45f, IM_COL32(88, 255, 184, (int)(36.0f * pulse)), 20);
+        ImU32 cc = IM_COL32(130, 255, 206, (int)(180.0f + 70.0f * pulse));
+        dl->AddCircleFilled(ImVec2(cx - r * 0.42f, cy + r * 0.12f), r * 0.40f, cc, 14);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.02f, cy - r * 0.16f), r * 0.52f, cc, 16);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.48f, cy + r * 0.14f), r * 0.36f, cc, 14);
+        dl->AddRectFilled(ImVec2(cx - r * 0.42f, cy + r * 0.10f), ImVec2(cx + r * 0.48f, cy + r * 0.50f), cc);
+    } else if (done_flash) {
+        int a_bg = (int)(135.0f * fade);
+        int a_fg = (int)(245.0f * fade);
+        dl->AddCircleFilled(ImVec2(cx, cy), r * 1.15f, IM_COL32(12, 34, 26, a_bg), 20);
+        dl->AddCircle(ImVec2(cx, cy), r * 1.15f, IM_COL32(88, 255, 184, (int)(160.0f * fade)), 20, fmaxf(1.0f, 0.14f * u));
+        dl->AddLine(ImVec2(cx - r * 0.46f, cy + r * 0.04f), ImVec2(cx - r * 0.10f, cy + r * 0.38f),
+                    IM_COL32(88, 255, 184, a_fg), fmaxf(1.5f, 0.20f * u));
+        dl->AddLine(ImVec2(cx - r * 0.10f, cy + r * 0.38f), ImVec2(cx + r * 0.50f, cy - r * 0.32f),
+                    IM_COL32(88, 255, 184, a_fg), fmaxf(1.5f, 0.20f * u));
+    } else if (queued) {
+        ImU32 mc = IM_COL32(180, 192, 188, 125);
+        dl->AddCircleFilled(ImVec2(cx - r * 0.40f, cy + r * 0.12f), r * 0.36f, mc, 12);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.02f, cy - r * 0.14f), r * 0.46f, mc, 14);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.44f, cy + r * 0.14f), r * 0.32f, mc, 12);
+        dl->AddRectFilled(ImVec2(cx - r * 0.40f, cy + r * 0.10f), ImVec2(cx + r * 0.44f, cy + r * 0.46f), mc);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.72f, cy - r * 0.42f), r * 0.30f, IM_COL32(245, 185, 78, 225), 12);
+    }
 }
 // ---------------- Interactive Custom Action Layout Editor ----------------
 static const char *const kEditLabels[EDIT_COUNT] = {
@@ -5182,4 +5267,130 @@ void custom_hud_draw_tab_underline_and_upglow(ImDrawList *dl, float cx, float ha
     dl->AddRectFilled(ImVec2(cx - inner_w * 0.65f, uy - 0.5f),
                       ImVec2(cx + inner_w * 0.65f, uy + 0.5f),
                       IM_COL32(184, 246, 255, (int)(225.0f * a)));
+}
+
+// ---- Universal authentic Sheikah brown frame & Map Sensor/Sensor+ button icons (extracted from stock Bootup.pack)
+static ImTextureID load_raw_rgba_asset(const char *filename, int *out_w, int *out_h) {
+    char path[512];
+    snprintf(path, sizeof path, "/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/%s", filename);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    uint32_t wh[2] = {0, 0};
+    if (fread(wh, 4, 2, fp) != 2 || wh[0] == 0 || wh[1] == 0 || wh[0] > 4096 || wh[1] > 4096) {
+        fclose(fp);
+        return 0;
+    }
+    size_t nb = (size_t)wh[0] * (size_t)wh[1] * 4u;
+    uint8_t *buf = (uint8_t *)malloc(nb);
+    if (!buf) { fclose(fp); return 0; }
+    size_t got = fread(buf, 1, nb, fp);
+    fclose(fp);
+    ImTextureID tid = 0;
+    if (got == nb) {
+        tid = (ImTextureID)vk_imgui_texture_rgba(buf, (int)wh[0], (int)wh[1]);
+        if (out_w) *out_w = (int)wh[0];
+        if (out_h) *out_h = (int)wh[1];
+    }
+    free(buf);
+    return tid;
+}
+
+void custom_hud_draw_sheikah_frame(void *dl_ptr, float rx, float ry, float rw, float rh) {
+    if (!dl_ptr || rw < 64.0f || rh < 64.0f) return;
+    static bool s_tried = false;
+    static ImTextureID s_tl = 0, s_tr = 0, s_bl = 0, s_br = 0, s_top = 0, s_bot = 0;
+    static ImTextureID g_tl = 0, g_tr = 0, g_bl = 0, g_br = 0, g_top = 0, g_bot = 0;
+    if (!s_tried) {
+        s_tried = true;
+        s_tl  = load_raw_rgba_asset("sheikah_border_tl.rgba", NULL, NULL);
+        s_tr  = load_raw_rgba_asset("sheikah_border_tr.rgba", NULL, NULL);
+        s_bl  = load_raw_rgba_asset("sheikah_border_bl.rgba", NULL, NULL);
+        s_br  = load_raw_rgba_asset("sheikah_border_br.rgba", NULL, NULL);
+        s_top = load_raw_rgba_asset("sheikah_border_top.rgba", NULL, NULL);
+        s_bot = load_raw_rgba_asset("sheikah_border_bot.rgba", NULL, NULL);
+        g_tl  = load_raw_rgba_asset("sheikah_glow_tl.rgba", NULL, NULL);
+        g_tr  = load_raw_rgba_asset("sheikah_glow_tr.rgba", NULL, NULL);
+        g_bl  = load_raw_rgba_asset("sheikah_glow_bl.rgba", NULL, NULL);
+        g_br  = load_raw_rgba_asset("sheikah_glow_br.rgba", NULL, NULL);
+        g_top = load_raw_rgba_asset("sheikah_glow_top.rgba", NULL, NULL);
+        g_bot = load_raw_rgba_asset("sheikah_glow_bot.rgba", NULL, NULL);
+    }
+    if (!s_tl || !s_tr || !s_bl || !s_br || !s_top || !s_bot) return;
+    ImDrawList *dl = (ImDrawList *)dl_ptr;
+    float s = fminf(rw / 1280.0f, rh / 720.0f);
+    if (430.0f * s > rw * 0.72f) s = (rw * 0.72f) / 430.0f;
+    if (340.0f * s > rh * 0.72f) s = (rh * 0.72f) / 340.0f;
+
+    // Exact unified 1280x720 slice dimensions (matching sheikah_border_* & sheikah_glow_* pixel-for-pixel)
+    if (650.0f * s > rw * 0.85f) s = (rw * 0.85f) / 650.0f;
+    float tl_w = 186.0f * s, tl_h = 206.0f * s;
+    float tr_w = 451.0f * s, tr_h = 326.0f * s;
+    float bl_w = 284.0f * s, bl_h = 86.0f * s;
+    float br_w = 130.0f * s, br_h = 172.0f * s;
+    float top_h = 52.0f * s, bot_h = 48.0f * s;
+
+    float top_x0 = rx + tl_w - 1.0f, top_x1 = rx + rw - tr_w + 1.0f;
+    float bot_x0 = rx + bl_w - 1.0f, bot_x1 = rx + rw - br_w + 1.0f;
+
+    // 1. Soft electric Sheikah cyan outer halo hugging the stonework & glowing blue runes (zero straight y=58 bars)
+    float pulse = 0.82f + 0.18f * sinf((float)SDL_GetTicks() * 0.0024f);
+    if (g_tl && g_tr && g_bl && g_br && g_top && g_bot) {
+        ImU32 gcol = IM_COL32(255, 255, 255, (int)(245.0f * pulse));
+        if (top_x1 > top_x0)
+            dl->AddImage(g_top, ImVec2(top_x0, ry), ImVec2(top_x1, ry + top_h), ImVec2(0, 0), ImVec2(1, 1), gcol);
+        if (bot_x1 > bot_x0)
+            dl->AddImage(g_bot, ImVec2(bot_x0, ry + rh - bot_h), ImVec2(bot_x1, ry + rh), ImVec2(0, 0), ImVec2(1, 1), gcol);
+
+        dl->AddImage(g_tl, ImVec2(rx, ry), ImVec2(rx + tl_w, ry + tl_h), ImVec2(0, 0), ImVec2(1, 1), gcol);
+        dl->AddImage(g_tr, ImVec2(rx + rw - tr_w, ry), ImVec2(rx + rw, ry + tr_h), ImVec2(0, 0), ImVec2(1, 1), gcol);
+        dl->AddImage(g_bl, ImVec2(rx, ry + rh - bl_h), ImVec2(rx + bl_w, ry + rh), ImVec2(0, 0), ImVec2(1, 1), gcol);
+        dl->AddImage(g_br, ImVec2(rx + rw - br_w, ry + rh - br_h), ImVec2(rx + rw, ry + rh), ImVec2(0, 0), ImVec2(1, 1), gcol);
+    }
+
+    // 2. Authentic Sheikah brown scrollwork with vivid electric blue-cyan carved runes
+    ImU32 col = IM_COL32(255, 255, 255, 250);
+    if (top_x1 > top_x0)
+        dl->AddImage(s_top, ImVec2(top_x0, ry), ImVec2(top_x1, ry + top_h), ImVec2(0, 0), ImVec2(1, 1), col);
+    if (bot_x1 > bot_x0)
+        dl->AddImage(s_bot, ImVec2(bot_x0, ry + rh - bot_h), ImVec2(bot_x1, ry + rh), ImVec2(0, 0), ImVec2(1, 1), col);
+
+    dl->AddImage(s_tl, ImVec2(rx, ry), ImVec2(rx + tl_w, ry + tl_h), ImVec2(0, 0), ImVec2(1, 1), col);
+    dl->AddImage(s_tr, ImVec2(rx + rw - tr_w, ry), ImVec2(rx + rw, ry + tr_h), ImVec2(0, 0), ImVec2(1, 1), col);
+    dl->AddImage(s_bl, ImVec2(rx, ry + rh - bl_h), ImVec2(rx + bl_w, ry + rh), ImVec2(0, 0), ImVec2(1, 1), col);
+    dl->AddImage(s_br, ImVec2(rx + rw - br_w, ry + rh - br_h), ImVec2(rx + rw, ry + rh), ImVec2(0, 0), ImVec2(1, 1), col);
+}
+
+bool custom_hud_draw_map_sensor_icon(void *dl_ptr, float cx, float cy, float r,
+                                                int sen_st, bool pressed, float alpha, float op) {
+    if (!dl_ptr || r < 4.0f) return false;
+    static bool s_tried = false;
+    static ImTextureID s_lv1 = 0, s_lv2 = 0, s_off = 0;
+    if (!s_tried) {
+        s_tried = true;
+        s_lv1 = load_raw_rgba_asset("map_sensor_lv1.rgba", NULL, NULL);
+        s_lv2 = load_raw_rgba_asset("map_sensor_lv2.rgba", NULL, NULL);
+        s_off = load_raw_rgba_asset("map_sensor_off.rgba", NULL, NULL);
+    }
+    bool is_lv2 = (sen_st == 3 || sen_st == 4);
+    bool is_on  = (sen_st == 2 || sen_st == 4);
+    ImTextureID tex = !is_on ? s_off : (is_lv2 ? s_lv2 : s_lv1);
+    if (!tex) return false;
+
+    ImDrawList *dl = (ImDrawList *)dl_ptr;
+    ImVec2 ctr(cx, cy);
+    float st = fmaxf(1.5f, r * 0.065f);
+    ImU32 ring_col = pressed ? IM_COL32(110, 240, 255, (int)(250 * op)) :
+                     (is_on && is_lv2) ? IM_COL32(82, 244, 146, (int)(225 * op)) :
+                     is_on ? IM_COL32(72, 224, 255, (int)(225 * op)) :
+                     IM_COL32(185, 192, 190, (int)(145 * alpha));
+    ImU32 bg_fill = pressed ? IM_COL32(30, 120, 145, (int)(165 * op)) :
+                    (is_on && is_lv2) ? IM_COL32(14, 52, 32, (int)(155 * op)) :
+                    is_on ? IM_COL32(12, 42, 58, (int)(155 * op)) :
+                    IM_COL32(16, 22, 26, (int)(135 * alpha));
+    dl->AddCircleFilled(ctr, r, bg_fill, 32);
+    dl->AddCircle(ctr, r, ring_col, 32, st * 1.1f);
+    float half = r * 0.78f;
+    ImU32 tint = is_on ? IM_COL32(255, 255, 255, (int)(248 * op)) : IM_COL32(220, 225, 225, (int)(195 * alpha));
+    dl->AddImage(tex, ImVec2(cx - half, cy - half), ImVec2(cx + half, cy + half), ImVec2(0, 0), ImVec2(1, 1), tint);
+    return true;
 }

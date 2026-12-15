@@ -22,6 +22,8 @@ void custom_hud_reset(void);
 
 // True while a quick-select picker, bow draw, or rune wheel is actively held.
 bool custom_hud_picker_held(void);
+void custom_hud_draw_sheikah_frame(void *dl_ptr, float rx, float ry, float rw, float rh);
+bool custom_hud_draw_map_sensor_icon(void *dl_ptr, float cx, float cy, float r, int sen_st, bool pressed, float alpha, float op);
 
 // True while any finger is currently owned by the custom gameplay HUD.
 bool custom_hud_has_active_touches(void);
@@ -102,4 +104,7 @@ float custom_hud_get_header_frac(void);
 #ifdef __cplusplus
 }
 #endif
+// Whisper-subtle top-corner Cloud Sync indicator (draws only during active upload, brief completion, or offline queue).
+bool custom_hud_cloud_indicator_visible(void);
+void custom_hud_draw_cloud_indicator(ImDrawList *dl, ImVec2 display);
 #endif

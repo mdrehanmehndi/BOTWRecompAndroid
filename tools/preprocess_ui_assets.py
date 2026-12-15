@@ -73,6 +73,16 @@ RUNE_SPECS = [
     (7, "rune_7_amiibo"),
 ]
 
+CUSTOM_RUNE_FILES = {
+    0: "/storage/emulated/0/Download/rune/round bomb.png",
+    1: "/storage/emulated/0/Download/rune/square bomb.png",
+    2: "/storage/emulated/0/Download/rune/magnesis.png",
+    3: "/storage/emulated/0/Download/rune/magnet.png",
+    4: "/storage/emulated/0/Download/rune/cryonis.png",
+    5: "/storage/emulated/0/Download/rune/camera.png",
+    7: "/storage/emulated/0/Download/rune/amibbo.png",
+}
+
 CONTEXTUAL_SPECS = [
     ("action_throw",     "ring_cut_throw",     0.86, 8),
     ("action_soothe",    "ring_cut_soothe",    0.86, 8),
@@ -910,6 +920,44 @@ def generate_botw_rune_icon(rune_idx: int) -> Image.Image:
     return fit_centered_square(a_arr, RUNE_TILE, 0.82)
 
 
+def load_custom_rune_tile(rune_idx: int, out_size: int, fill_ratio: float = 0.82):
+    """Load custom colored rune PNG from Download/rune, strip corner speck artifacts, and return (color_rgba, white_rgba)."""
+    path = CUSTOM_RUNE_FILES.get(rune_idx)
+    if not path or not os.path.isfile(path):
+        return None
+    src = Image.open(path).convert("RGBA")
+    arr = np.asarray(src, dtype=np.uint8).copy()
+    # Strip faint isolated dust specks outside main opaque content (e.g. alpha<=90 in bottom-right corner)
+    ys_hi, xs_hi = np.where(arr[:, :, 3] > 90)
+    if len(xs_hi) == 0 or len(ys_hi) == 0:
+        return None
+    pad = 16
+    x0 = max(0, int(xs_hi.min()) - pad)
+    x1 = min(arr.shape[1], int(xs_hi.max()) + 1 + pad)
+    y0 = max(0, int(ys_hi.min()) - pad)
+    y1 = min(arr.shape[0], int(ys_hi.max()) + 1 + pad)
+    crop = arr[y0:y1, x0:x1, :]
+    ys, xs = np.where(crop[:, :, 3] > 8)
+    if len(xs) == 0 or len(ys) == 0:
+        return None
+    cx0, cx1 = int(xs.min()), int(xs.max()) + 1
+    cy0, cy1 = int(ys.min()), int(ys.max()) + 1
+    tight_im = Image.fromarray(crop[cy0:cy1, cx0:cx1, :], mode="RGBA")
+    cw, ch = tight_im.size
+    target_dim = max(1, int(round(out_size * fill_ratio)))
+    scale = min(target_dim / float(cw), target_dim / float(ch))
+    nw = max(1, int(round(cw * scale)))
+    nh = max(1, int(round(ch * scale)))
+    resized = tight_im.resize((nw, nh), Image.Resampling.LANCZOS)
+    ox = (out_size - nw) // 2
+    oy = (out_size - nh) // 2
+    color_out = Image.new("RGBA", (out_size, out_size), (0, 0, 0, 0))
+    color_out.paste(resized, (ox, oy))
+    white = Image.new("L", (out_size, out_size), 255)
+    white_out = Image.merge("RGBA", (white, white, white, color_out.getchannel("A")))
+    return color_out, white_out
+
+
 def generate_contextual_icon(stem: str) -> Image.Image:
     """
     Procedurally paints 5 expressive Japanese sumi-e contextual HUD icons at 4x supersampling
@@ -1452,16 +1500,50 @@ def main() -> int:
     exported_sprites["switch_arrow"] = sw_arr
     save_pair("switch_arrow", sw_arr, make_thin_rim_glow(sw_arr), manifest, "organic:switch_arrow")
 
-    # 5. All 8 BOTW Rune pure-white icons at 768x768 -> 192x192 + glows + 192x192 enso cutout rings
+    # 5. All 8 BOTW Rune icons (Download/rune custom color + pure-white masks + matching glows + 192x192 enso cutout rings)
     enso_rune = generate_enso_brush_ring(RUNE_TILE)
+    color_tile_sz = 384
+    color_sheet = Image.new("RGBA", (color_tile_sz * 4, color_tile_sz * 2), (0, 0, 0, 0))
+    old_color_path = os.path.join(DST_DIR, "wheel_runes_color.rgba")
+    old_sheet = None
+    if os.path.isfile(old_color_path):
+        try:
+            with open(old_color_path, "rb") as ocf:
+                ow, oh = np.frombuffer(ocf.read(8), dtype="<u4")
+                if ow == color_tile_sz * 4 and oh == color_tile_sz * 2:
+                    old_sheet = Image.frombytes("RGBA", (int(ow), int(oh)), ocf.read(int(ow) * int(oh) * 4))
+        except Exception:
+            old_sheet = None
+
     for r_idx, r_stem in RUNE_SPECS:
-        r_im = generate_botw_rune_icon(r_idx)
+        custom_mask = load_custom_rune_tile(r_idx, RUNE_TILE, 0.82)
+        custom_col = load_custom_rune_tile(r_idx, color_tile_sz, 0.82)
+        if custom_mask is not None and custom_col is not None:
+            r_im = custom_mask[1]
+            c_tile = custom_col[0]
+            src_label = f"custom:{os.path.basename(CUSTOM_RUNE_FILES[r_idx])}"
+        else:
+            r_im = generate_botw_rune_icon(r_idx)
+            src_label = f"procedural:{r_stem}"
+            if old_sheet is not None:
+                tx, ty = (r_idx % 4) * color_tile_sz, (r_idx // 4) * color_tile_sz
+                c_tile = old_sheet.crop((tx, ty, tx + color_tile_sz, ty + color_tile_sz))
+            else:
+                c_tile = r_im.resize((color_tile_sz, color_tile_sz), Image.Resampling.LANCZOS)
+
+        color_sheet.paste(c_tile, ((r_idx % 4) * color_tile_sz, (r_idx // 4) * color_tile_sz))
         exported_sprites[r_stem] = r_im
-        save_pair(r_stem, r_im, make_thin_rim_glow(r_im), manifest, f"procedural:{r_stem}")
+        save_pair(r_stem, r_im, make_thin_rim_glow(r_im, radius_rim=5.0, radius_core=2.2), manifest, src_label)
         rcut = make_cutout_ring(enso_rune, r_im, 0.86, 10)
         rcut_stem = f"ring_cut_{r_stem}"
         rcut.save(os.path.join(DST_DIR, f"{rcut_stem}.png"), format="PNG", optimize=True)
         manifest["cutouts"].append({"stem": rcut_stem, "icon": r_stem})
+
+    import struct
+    with open(old_color_path, "wb") as wcf:
+        wcf.write(struct.pack("<II", color_sheet.width, color_sheet.height))
+        wcf.write(color_sheet.tobytes("raw", "RGBA"))
+    print(f"[ui_assets] wheel_runes_color.rgba         -> {color_sheet.size}")
 
     # 6. 10 combat enso cutout rings (160x160)
     enso_base = exported_sprites["ring_small"]

@@ -33,6 +33,7 @@
 #include "option_rows.h"
 #include "ui_theme.h"
 #include "botw_font.h"
+#include "cloud_ui.h"
 #include "osk.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
@@ -58,6 +59,8 @@ void mods_clear_synced(void);
 #include "romfs_build.h"
 #include "settings.h"
 #include "input_bind.h"
+#include "cloud/cloud_auth.h"
+#include "cloud/cloud_sync.h"
 int game_version_of_build(const uint8_t id[8]);  // runtime/loader.c: 100, 160, 182; 0 another one
 void controls_bindings_draw(float scale);  // ui/controls_ui.mm
 void ui_window_init(void);
@@ -1636,7 +1639,7 @@ static void load_background(GpuDevice dev) {
 
 // ------------------------------------------------------------------ screen
 static ImFont *g_font_title, *g_font_menu, *g_font_small;
-enum Page { MAIN, SETTINGS, SETUP };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
+enum Page { CLOUD_LOGIN, MAIN, SETTINGS, SETUP };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
 static int g_refocus = MAIN;  // back on the main page: select the item of the page we came from (controllers)
 
 // A big menu line: gold + a marker when focused / hovered (keyboard, gamepad or mouse), grey when disabled
@@ -2576,6 +2579,8 @@ static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_
     ImGui::Dummy(ImVec2(0, 0));
 }
 
+static float g_pill_anchor_k = 1.0f, g_pill_anchor_y = 0.0f, g_pill_anchor_x = 0.0f;
+
 static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *page, bool *play, float s) {
     using namespace ui;
     frame_begin(ds.y);
@@ -2834,6 +2839,9 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     ImGui::Dummy(ImVec2(0, 1));
     ImGui::EndChild();
     ImGui::PopStyleVar();
+    g_pill_anchor_k = k;
+    g_pill_anchor_y = A.y + hy + mark + 6 * k;
+    g_pill_anchor_x = B.x - hx;
     toast_draw();
 }
 #endif
@@ -2934,8 +2942,11 @@ extern "C" void launcher_run(const char *root) {
     if (status.empty()) android_prune_loose();
 #endif
     load_background(dev);
-    Page page = status.empty() ? MAIN : SETUP;
+    bool need_cloud_gate = !cloud_auth_is_signed_in() && !cloud_auth_is_offline_mode() &&
+                           !getenv("LARECOMP_LAUNCHER_SHOT") && !getenv("LARECOMP_LAUNCHER_AUTOPLAY");
+    Page page = need_cloud_gate ? CLOUD_LOGIN : (status.empty() ? MAIN : SETUP);
     bool play = false;
+    bool wants_play = false;
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: settings[:<tab>] / askdelete / setup
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     if (shot_at) {
@@ -2999,8 +3010,24 @@ extern "C" void launcher_run(const char *root) {
         }
 #endif
         SDL_Event e;
+        int lwin_w = 1280, lwin_h = 720;
+        SDL_GetWindowSize(win, &lwin_w, &lwin_h);
+        ImVec2 lds((float)(lwin_w > 0 ? lwin_w : 1280), (float)(lwin_h > 0 ? lwin_h : 720));
         while (SDL_PollEvent(&e)) {
             if (page == SETTINGS && bind_capture_event(&e)) continue;  // (waiting for a new binding: controls_ui.mm)
+            if (page == MAIN || page == CLOUD_LOGIN) {
+                bool open_cloud_login = false;
+#ifdef __ANDROID__
+                bool pill_vis = (page == MAIN);
+#else
+                bool pill_vis = false;
+#endif
+                if (cloud_ui_handle_event(&e, lds, pill_vis, page == CLOUD_LOGIN, &open_cloud_login)) {
+                    if (open_cloud_login) page = CLOUD_LOGIN;
+                    continue;
+                }
+                if (open_cloud_login) page = CLOUD_LOGIN;
+            }
             if (!launcher_pad_event(e)) ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) exit(0);
 #ifdef __ANDROID__
@@ -3077,9 +3104,9 @@ extern "C" void launcher_run(const char *root) {
             ImGui::GetIO().FontGlobalScale = s * 0.5f;
             ImDrawList *bg = ImGui::GetBackgroundDrawList();
 #ifdef __ANDROID__
-            const bool v2_home = page == MAIN;  // (the v2 start screen draws its own art and gradients: home_draw)
+            const bool v2_home = (page == MAIN || page == CLOUD_LOGIN);  // (the v2 start screen / cloud login draws its own art)
 #else
-            const bool v2_home = false;
+            const bool v2_home = (page == CLOUD_LOGIN);
 #endif
             if (v2_home) {
             } else if (g_bg) {  // cover the window, keep the aspect
@@ -3160,10 +3187,17 @@ extern "C" void launcher_run(const char *root) {
             static bool typed_before;
             bool typing = typed_before || ui_text_busy();
 
+            if (page == CLOUD_LOGIN) {
+                if (cloud_ui_draw_login_screen(ds, s)) {
+                    page = status.empty() ? MAIN : SETUP;
+                }
+            } else
 #ifdef __ANDROID__
             if (v2_home) {
                 Page pg = page;
-                home_draw(ds, status, busy, &pg, &play, s);
+                bool req_play = false;
+                home_draw(ds, status, busy, &pg, &req_play, s);
+                if (req_play) wants_play = true;
                 page = pg;
             } else
 #endif
@@ -3588,6 +3622,20 @@ extern "C" void launcher_run(const char *root) {
             }
             ImGui::End();
             ImGui::PopStyleColor();
+#ifdef __ANDROID__
+            if (page == MAIN && v2_home) {
+                bool open_login = false;
+                cloud_ui_draw_account_pill(ds, g_pill_anchor_k, g_pill_anchor_y, g_pill_anchor_x, &open_login);
+                if (open_login) page = CLOUD_LOGIN;
+            }
+#endif
+            if (page == MAIN) {
+                bool proceed_play = false, cancel_play = false;
+                ui::frame_begin(ds.y);
+                cloud_ui_draw_modals(ds, ui::k, wants_play, &proceed_play, &cancel_play);
+                if (proceed_play) { wants_play = false; play = true; }
+                else if (cancel_play) { wants_play = false; }
+            }
             osk_draw(g_font_menu, s * 0.7f);  // (a text field activated with the controller)
             typed_before = ui_text_busy();
 
@@ -3631,6 +3679,7 @@ extern "C" void launcher_run(const char *root) {
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext(ctx);
     ImGui::SetCurrentContext(prev_ctx);
+    cloud_ui_shutdown();
     g_bg = 0;
     g_banner = 0;  // (its pixels stay: uploaded again by a later start screen)
     g_start_screen = 0;

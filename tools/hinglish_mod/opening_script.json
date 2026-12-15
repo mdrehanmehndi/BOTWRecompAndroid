@@ -1,0 +1,101 @@
+{
+  "pack_source": "/storage/emulated/0/The Legend of Zelda Breath of the Wild/Game/romfs/Pack/Bootup_USen.pack",
+  "target_msbts": [
+    "DemoMsg/Demo169_0.msbt",
+    "DemoMsg/Demo102_0.msbt"
+  ],
+  "entries": [
+    {
+      "msbt_file": "DemoMsg/Demo169_0.msbt",
+      "label": "Demo169_0_Text002",
+      "en_text": "...",
+      "tags": [],
+      "hinglish_sub": "...",
+      "devanagari_tts": "आह... सुनो...",
+      "tts_gain_db": -8.0,
+      "voice_rel_path": "Voice/USen/Stream_Demo169_0/Demo169_0_Text002.bfstm",
+      "wav_rel_path": "Stream_Demo169_0/Demo169_0_Text002.wav",
+      "duration_s": 4.792,
+      "sample_rate": 32000,
+      "channels": 2,
+      "samples": 153344
+    },
+    {
+      "msbt_file": "DemoMsg/Demo169_0.msbt",
+      "label": "Demo169_0_Text003",
+      "en_text": "{{TAG:0000_0002_5000}}...Open your eyes...{{TAG:0000_0002_6400}}",
+      "tags": [
+        {
+          "placeholder": "{{TAG:0000_0002_5000}}",
+          "group": 0,
+          "type": 2,
+          "param_bytes": 2,
+          "param_hex": "5000",
+          "raw_hex": "0e000000020002005000"
+        },
+        {
+          "placeholder": "{{TAG:0000_0002_6400}}",
+          "group": 0,
+          "type": 2,
+          "param_bytes": 2,
+          "param_hex": "6400",
+          "raw_hex": "0e000000020002006400"
+        }
+      ],
+      "hinglish_sub": "{{TAG:0000_0002_5000}}...Apni aankhein kholo...{{TAG:0000_0002_6400}}",
+      "devanagari_tts": "अपनी आँखें खोलो...",
+      "tts_gain_db": 0.0,
+      "voice_rel_path": "Voice/USen/Stream_Demo169_0/Demo169_0_Text003.bfstm",
+      "wav_rel_path": "Stream_Demo169_0/Demo169_0_Text003.wav",
+      "duration_s": 4.873687,
+      "sample_rate": 32000,
+      "channels": 2,
+      "samples": 155958
+    },
+    {
+      "msbt_file": "DemoMsg/Demo102_0.msbt",
+      "label": "Demo102_0_Text004",
+      "en_text": "Open your eyes...",
+      "tags": [],
+      "hinglish_sub": "Apni aankhein kholo...",
+      "devanagari_tts": "अपनी आँखें खोलो...",
+      "tts_gain_db": 0.0,
+      "voice_rel_path": "Voice/USen/Stream_Demo102_0/Demo102_0_Text004.bfstm",
+      "wav_rel_path": "Stream_Demo102_0/Demo102_0_Text004.wav",
+      "duration_s": 4.776531,
+      "sample_rate": 32000,
+      "channels": 2,
+      "samples": 152849
+    },
+    {
+      "msbt_file": "DemoMsg/Demo102_0.msbt",
+      "label": "Demo102_0_Text005",
+      "en_text": "Open your eyes.",
+      "tags": [],
+      "hinglish_sub": "Apni aankhein kholo.",
+      "devanagari_tts": "अपनी आँखें खोलो.",
+      "tts_gain_db": 0.0,
+      "voice_rel_path": "Voice/USen/Stream_Demo102_0/Demo102_0_Text005.bfstm",
+      "wav_rel_path": "Stream_Demo102_0/Demo102_0_Text005.wav",
+      "duration_s": 4.274406,
+      "sample_rate": 32000,
+      "channels": 2,
+      "samples": 136781
+    },
+    {
+      "msbt_file": "DemoMsg/Demo102_0.msbt",
+      "label": "Demo102_0_Text006",
+      "en_text": "Wake up, Link.",
+      "tags": [],
+      "hinglish_sub": "Jaago, Link.",
+      "devanagari_tts": "जागो, Link.",
+      "tts_gain_db": 0.0,
+      "voice_rel_path": "Voice/USen/Stream_Demo102_0/Demo102_0_Text006.bfstm",
+      "wav_rel_path": "Stream_Demo102_0/Demo102_0_Text006.wav",
+      "duration_s": 4.315688,
+      "sample_rate": 32000,
+      "channels": 2,
+      "samples": 138102
+    }
+  ]
+}

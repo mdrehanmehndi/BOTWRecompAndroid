@@ -12,6 +12,8 @@
 #include "gamelib.h"
 #include "paths.h"
 #include "settings.h"
+#include "cloud/cloud_auth.h"
+#include "cloud/cloud_sync.h"
 #include "hle.h"
 #include "kernel.h"
 #include "benchmark_perf.h"
@@ -264,6 +266,9 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+    { extern void config_hot_init(void); config_hot_init(); }
+    cloud_auth_init();
+    cloud_sync_init();
     { extern void benchmark_init(void); benchmark_init(); }  // (LARECOMP_BENCHMARK, hle/benchmark.c)
     for (bool title = !skip_launcher;;) {
         if (title) {  // start screen (runtime/ui/launcher.mm): game files setup, settings

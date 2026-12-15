@@ -349,12 +349,27 @@ static void prune_stale_dir(const char *src_dir, const char *dst_dir, int depth)
     closedir(d);
 }
 
+static bool is_valid_mod_entry(const char *mods_root, const char *name) {
+    if (!strcmp(name, "romfs") || !strcmp(name, ".bnp-game") || !strcmp(name, ".bnp-dlc")) return true;
+    size_t l = strlen(name);
+    if (l > 5 && !strcmp(name + l - 5, ".link")) return true;
+    char sub[1200];
+    struct stat st;
+    const char *kinds[] = {"romfs", "exefs", "bnp"};
+    for (int i = 0; i < 3; i++) {
+        snprintf(sub, sizeof sub, "%s/%s/%s", mods_root, name, kinds[i]);
+        if (stat(sub, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    }
+    return false;
+}
+
 static void clean_stale_mods_root(const char *mods_root) {
     DIR *d = opendir(mods_root);
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, "romfs")) continue;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || is_valid_mod_entry(mods_root, e->d_name)) continue;
+        if (strncmp(e->d_name, "romfs", 5) != 0) continue;
         char p[1100];
         snprintf(p, sizeof p, "%s/%s", mods_root, e->d_name);
         rm_rf(p);
@@ -367,6 +382,22 @@ void mods_clear_synced(void) {
     clean_stale_mods_root("mods");
     rm_rf("../mods/romfs");
     clean_stale_mods_root("../mods");
+}
+
+static void write_cloud_defaults_if_missing(const char *path) {
+    FILE *chk = fopen(path, "rb");
+    if (chk) { fclose(chk); return; }
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f,
+            "{\n"
+            "  \"github_client_id\": \"Ov23li0J5hKHEVWbt9CR\",\n"
+            "  \"repo_name\": \"botw-recomp-saves\",\n"
+            "  \"sync_album_photos\": true,\n"
+            "  \"auto_sync_enabled\": true,\n"
+            "  \"debounce_ms\": 1200\n"
+            "}\n");
+    fclose(f);
 }
 
 void config_hot_sync_hub(void) {
@@ -386,15 +417,18 @@ void config_hot_sync_hub(void) {
     set_ui_defaults(&udef);
     set_ws_defaults(&wdef);
 
-    char h_ui[1100], h_ws[1100], h_ini[1100];
+    char h_ui[1100], h_ws[1100], h_ini[1100], h_cloud[1100];
     snprintf(h_ui, sizeof h_ui, "%s/config/ui_hud.json", hub);
     snprintf(h_ws, sizeof h_ws, "%s/config/widescreen.json", hub);
     snprintf(h_ini, sizeof h_ini, "%s/config/botwrecompandroid.ini", hub);
+    snprintf(h_cloud, sizeof h_cloud, "%s/config/cloud_sync.json", hub);
 
     write_ui_defaults_if_missing(h_ui, &udef);
     write_ws_defaults_if_missing(h_ws, &wdef);
+    write_cloud_defaults_if_missing(h_cloud);
     copy_file_if_diff(h_ui, "config/ui_hud.json");
     copy_file_if_diff(h_ws, "config/widescreen.json");
+    copy_file_if_diff(h_cloud, "config/cloud_sync.json");
     if (access(h_ini, R_OK) == 0) copy_file_if_diff(h_ini, "botwrecompandroid.ini");
     else if (access("botwrecompandroid.ini", R_OK) == 0) copy_file_if_diff("botwrecompandroid.ini", h_ini);
 
@@ -442,6 +476,7 @@ void config_hot_reload(void) {
 
     write_ui_defaults_if_missing("config/ui_hud.json", &ui);
     write_ws_defaults_if_missing("config/widescreen.json", &ws);
+    write_cloud_defaults_if_missing("config/cloud_sync.json");
 
     char *ujson = read_all_text("config/ui_hud.json");
     if (ujson) {

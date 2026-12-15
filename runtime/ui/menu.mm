@@ -17,6 +17,9 @@
 #include "option_rows.h"
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
+#ifdef __ANDROID__
+#include "custom_hud.h"
+#endif
 #include "osk.h"
 #include "coop_menu.h"
 extern "C" bool coop_draw_pending(void);  // (ui/coop_draw.mm: co-op names over heads, map arrows)
@@ -1601,7 +1604,11 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #else
     bool touch = false;
 #endif
+#ifdef __ANDROID__
+    if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending() && !custom_hud_cloud_indicator_visible()) {
+#else
     if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending()) {
+#endif
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         return;
     }
@@ -1669,6 +1676,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #ifdef __ANDROID__
     {   // (on top of the game, under the menu: hidden while it is open)
         touch_controls_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
+        if (!open) custom_hud_draw_cloud_indicator(ImGui::GetForegroundDrawList(), io.DisplaySize);
     }
 #endif
     if (!open && !kbd) coop_draw_overlay();  // (the other players' names and map arrows, under the menu)

@@ -465,8 +465,9 @@ static void hub_compute_header_layout(ImFont *font, HubHeaderLayout *out) {
     float fs = fmaxf(16.0f * b.fit_s, fminf(b.header_h * (use_botw ? 0.34f : 0.28f), 26.0f * b.ui_s));
     float trk = use_botw ? fmaxf(0.5f, 0.7f * b.fit_s) : 0.0f;
 
-    float band_l = out->emblem_cx + out->emblem_r + 20.0f * b.fit_s;
-    float band_r = out->close_cx - out->close_r - 18.0f * b.fit_s;
+    float side_pad = (b.vp_x + b.vp_w) - (out->close_cx - out->close_r - 18.0f * b.fit_s);
+    float band_l = b.vp_x + side_pad;
+    float band_r = b.vp_x + b.vp_w - side_pad;
     float band_w = band_r - band_l;
     float min_pad_total = HUB_TAB_COUNT * 14.0f * b.fit_s;
     float max_band = 1080.0f * b.ui_s;
@@ -612,7 +613,7 @@ static int ui_layout(Ctl *c) {
     float py = ry + rh - (hc->pill_bottom_offset_u > 1.0f ? hc->pill_bottom_offset_u : 19.5f) * u;
     int n = 0;
     if (ui_touch_mode == 1) {
-        if (hc->show_title_back_pill && widescreen_is_title_subscreen_active()) {
+        if (hc->show_title_back_pill && widescreen_is_title_subscreen_active() && !framepace_screen_active_190(84)) {
             c[n++] = (Ctl){rx + rw - 5.5f * u, ry + 5.2f * u, cr, TB_B, "BACK", false, 0, 0, -1};
         }
         return n;
@@ -3088,23 +3089,13 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
             custom_hud_draw(dl, font, display, alpha, op_eff);
         }
     }
-    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && (map_touch_on || ui_touch_mode == 2) &&
-        g_hub_mode == HUB_MODE_UNIFIED && !framepace_screen_active_190(57) && !framepace_screen_active_190(4) &&
-        !framepace_screen_active_190(31) && !framepace_screen_active_190(33)) {
-        float frx, fry, frw, frh, fu;
-        ui_vp_metrics(&frx, &fry, &frw, &frh, &fu);
-        float f_core, f_mid, f_fade;
-        ui_footer_metrics(frx, fry, frw, frh, fu, &f_core, &f_mid, &f_fade, NULL, NULL);
-        // Smooth 3-stop upward fade on Map & PauseMenu (never on Runes/Compendium over blur)
-        dl->AddRectFilledMultiColor(ImVec2(frx, f_fade), ImVec2(frx + frw, f_mid),
-                                    IM_COL32(0, 0, 0, 0),   IM_COL32(0, 0, 0, 0),
-                                    IM_COL32(0, 0, 0, 105), IM_COL32(0, 0, 0, 105));
-        dl->AddRectFilledMultiColor(ImVec2(frx, f_mid), ImVec2(frx + frw, f_core),
-                                    IM_COL32(0, 0, 0, 105), IM_COL32(0, 0, 0, 105),
-                                    IM_COL32(0, 0, 0, 232), IM_COL32(0, 0, 0, 232));
-        dl->AddRectFilledMultiColor(ImVec2(frx, f_core), ImVec2(frx + frw, fry + frh),
-                                    IM_COL32(0, 0, 0, 232), IM_COL32(0, 0, 0, 232),
-                                    IM_COL32(0, 0, 0, 250), IM_COL32(0, 0, 0, 250));
+    // Universal authentic Sheikah brown frame anchored cleanly to viewport across Map, Album, Compendium, Runes, Adventure Log & System
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && framepace_paused() &&
+        !widescreen_is_title_active() && !framepace_screen_active_190(4) &&
+        (map_touch_on || (ui_touch_mode == 2 && !widescreen_is_inventory_tab()))) {
+        float srx, sry, srw, srh, sfu;
+        ui_vp_metrics(&srx, &sry, &srw, &srh, &sfu);
+        custom_hud_draw_sheikah_frame(dl, srx, sry, srw, srh);
     }
     if (hub_header_visible()) {
         HubHeaderLayout hl;
@@ -3127,7 +3118,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         dl->AddRectFilledMultiColor(ImVec2(vx0, hdr_solid_end), ImVec2(vx1, hdr_bot),
                                     IM_COL32(6, 16, 24, top_a), IM_COL32(6, 16, 24, top_a),
                                     IM_COL32(6, 16, 24, 0),     IM_COL32(6, 16, 24, 0));
-        custom_hud_draw_sheikah_emblem(dl, hl.emblem_cx, hl.emblem_cy, hl.emblem_r, tab_alpha);
+        // Top-left decorative Sheikah Eye emblem removed
 
         for (int ti = 0; ti < HUB_TAB_COUNT; ti++) {
             float x0 = hl.tab_x0[ti], x1 = hl.tab_x1[ti];
@@ -3176,30 +3167,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         custom_hud_draw_system_controls(dl, rx, ry, rw, rh);
     }
     if (g_hub_fade_start_ms) {
-        if (!framepace_paused()) {
-            g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
-        } else {
-            uint64_t fnow = SDL_GetTicks();
-            float veil_a = 0.0f;
-            if (!g_hub_fade_release_ms && g_hub_tr_state != HUB_TR_IDLE && fnow - g_hub_fade_start_ms < 450) {
-                float tin = fminf(1.0f, (float)(fnow - g_hub_fade_start_ms) / 45.0f);
-                veil_a = 150.0f * tin;
-            } else {
-                if (!g_hub_fade_release_ms) g_hub_fade_release_ms = fnow;
-                float tout = (float)(fnow - g_hub_fade_release_ms) / 135.0f;
-                if (tout >= 1.0f) {
-                    g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
-                } else {
-                    float rem = 1.0f - tout;
-                    veil_a = 150.0f * rem * rem;
-                }
-            }
-            if (veil_a > 2.0f) {
-                float vrx, vry, vrw, vrh, vhu;
-                ui_vp_metrics(&vrx, &vry, &vrw, &vrh, &vhu);
-                dl->AddRectFilled(ImVec2(0.0f, vry + 9.8f * vhu), ImVec2(disp_w, disp_h), IM_COL32(8, 12, 16, (int)veil_a));
-            }
-        }
+        g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
     }
     if (ui_touch_mode == 2 && getenv("LARECOMP_DEBUG_HITBOX")) {
         DirectUiBox dbg[DIRECT_UI_MAX_BOXES];
@@ -3251,6 +3219,9 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
                             dl->AddLine(ImVec2(ctr.x, ctr.y - arm), ImVec2(ctr.x, ctr.y + arm), col, lw);
                     } else if (!strcmp(c[i].label, "SENSOR")) {
                         int sen_st = widescreen_get_map_sensor_state();
+                        if (custom_hud_draw_map_sensor_icon(dl, ctr.x, ctr.y, r, sen_st, on, alpha, op)) {
+                            continue;
+                        }
                         bool is_lv2 = (sen_st == 3 || sen_st == 4);
                         bool is_on  = (sen_st == 2 || sen_st == 4);
                         ImU32 scol = on ? m_cyan :

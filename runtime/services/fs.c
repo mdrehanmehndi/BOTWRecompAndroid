@@ -20,6 +20,7 @@
 #include "../platform.h"
 #include "../save_journal.h"
 #include "../settings.h"
+#include "../cloud/cloud_sync.h"
 
 #define COOP_OVERLAY_DIR "coop/overlay"  // (relative to the version folder, the data root)
 bool rt_coop_wanted(void);          // (coop.c: co-op asked for in this run)
@@ -47,9 +48,11 @@ static uint64_t img_size(int fd) {
     return fstat(fd, &sb) ? 0 : (uint64_t)sb.st_size;
 }
 
+#include "voice_override.inc"
+
 // ------------------------------------------------------------------ RomFS file index (offset -> path)
 // raw: a mod's uncompressed file served as the Yaz0 the game asks for (its size before wrapping; 0: as it is) - yaz0_at
-typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; uint64_t raw; } Overlay;
+typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; uint64_t raw; bool mem_owned; VoiceOverrideMeta voice; } Overlay;
 
 // A mod with the uncompressed form of a Yaz0 file the game reads (X.bfres for X.sbfres, #353: the tools extract them so,
 // and the game never asked for that name): served as Yaz0 without compression - the 16-byte header, then groups of a
@@ -123,6 +126,7 @@ static void image_reset(RomImage *img) {
     R->audio_groups = (Patch){0};
     for (int i = 0; i < ov_n; i++) {
         if (ov[i].fd >= 0) close(ov[i].fd);
+        if (ov[i].mem_owned) free((void *)ov[i].mem);
         free(ov[i].path);
     }
     for (int i = 0; i < npatches; i++) free(patches[i].data);  // (ov_meta and the extended table are among these)
@@ -265,6 +269,10 @@ static void walk_new(const char *root, const char *rel, char **known, int nknown
             snprintf(sv, sizeof sv, "%.*s.s%s", (int)(dot - r2), r2, dot + 1);
             const char *skey = sv;
             if (bsearch(&skey, known, nknown, sizeof *known, path_cmp)) continue;
+            if (!strcasecmp(dot, ".wav")) {
+                snprintf(sv, sizeof sv, "%.*s.bfstm", (int)(dot - r2), r2);
+                if (bsearch(&skey, known, nknown, sizeof *known, path_cmp)) continue;
+            }
         }
         if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *out = realloc(*out, sizeof **out * *cap); }
         strlcpy((*out)[*n].rel, r2, sizeof (*out)[*n].rel);
@@ -334,6 +342,15 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         const char *rel, *host;
         struct stat sb;
         if (!mods_file(i, &rel, &host) || !rel || bsearch(&rel, known, rom_nfiles, sizeof *known, path_cmp)) continue;
+        {
+            const char *dot = strrchr(rel, '.');
+            if (dot && !strcasecmp(dot, ".wav") && !strchr(dot, '/')) {
+                char bf[1100];
+                snprintf(bf, sizeof bf, "%.*s.bfstm", (int)(dot - rel), rel);
+                const char *bkey = bf;
+                if (bsearch(&bkey, known, rom_nfiles, sizeof *known, path_cmp)) continue;
+            }
+        }
         bool dup = false;
         for (int k = 0; k < from_dir && !dup; k++) dup = !strcmp(nf[k].rel, rel);
         if (dup || stat(host, &sb) || !S_ISREG(sb.st_mode)) continue;
@@ -484,19 +501,33 @@ static void rom_index(int fd) {
     mods_select_dlc(R->dlc);  // (the DLC's image: the mods of its title)
     for (int i = 0; i < rom_nfiles; i++) {
         char host[1200];
-        uint64_t raw = 0;
+        uint64_t raw = 0, vsize = 0;
+        VoiceOverrideMeta vmeta = {0};
         if (!(!R->dlc && mods_override(rom_files[i].path, host, sizeof host)) && !mods_romfs_override(rom_files[i].path, host, sizeof host)) {
-            // X.s<ext> (Yaz0) asked for, the mod has X.<ext>: wrapped (yaz0_read)
             const char *dot = strrchr(rom_files[i].path, '.');
-            if (!dot || dot[1] != 's' || !dot[2] || strchr(dot, '/')) continue;
-            char plain[1024];
-            snprintf(plain, sizeof plain, "%.*s.%s", (int)(dot - rom_files[i].path), rom_files[i].path, dot + 2);
-            if (!(!R->dlc && mods_override(plain, host, sizeof host)) && !mods_romfs_override(plain, host, sizeof host)) continue;
-            struct stat ps;
-            if (stat(host, &ps) || !ps.st_size || ps.st_size > 0xFFFFFFFFLL) continue;
-            raw = (uint64_t)ps.st_size;
-            static int nlog;
-            if (nlog++ < 20) LOG("[fs] mods: %s served from its uncompressed %s\n", rom_files[i].path, plain);
+            bool matched_voice = false;
+            if (!R->dlc && dot && !strcasecmp(dot, ".bfstm") && !strchr(dot, '/')) {
+                char wav_rel[1024];
+                snprintf(wav_rel, sizeof wav_rel, "%.*s.wav", (int)(dot - rom_files[i].path), rom_files[i].path);
+                if (mods_romfs_override(wav_rel, host, sizeof host) &&
+                    vo_probe_bfstm_wav(fd, rom_files[i].off, rom_files[i].size, host, &vsize, &vmeta)) {
+                    matched_voice = true;
+                    LOG("[mods] voice sidecar active: %s <- %s (%llu bytes, %uch %uHz)\n",
+                        rom_files[i].path, wav_rel, (unsigned long long)vsize, vmeta.out_ch, vmeta.out_sr);
+                }
+            }
+            if (!matched_voice) {
+                // X.s<ext> (Yaz0) asked for, the mod has X.<ext>: wrapped (yaz0_read)
+                if (!dot || dot[1] != 's' || !dot[2] || strchr(dot, '/')) continue;
+                char plain[1024];
+                snprintf(plain, sizeof plain, "%.*s.%s", (int)(dot - rom_files[i].path), rom_files[i].path, dot + 2);
+                if (!(!R->dlc && mods_override(plain, host, sizeof host)) && !mods_romfs_override(plain, host, sizeof host)) continue;
+                struct stat ps;
+                if (stat(host, &ps) || !ps.st_size || ps.st_size > 0xFFFFFFFFLL) continue;
+                raw = (uint64_t)ps.st_size;
+                static int nlog;
+                if (nlog++ < 20) LOG("[fs] mods: %s served from its uncompressed %s\n", rom_files[i].path, plain);
+            }
         }
         struct stat sb;
         if (stat(host, &sb)) continue;
@@ -507,7 +538,8 @@ static void rom_index(int fd) {
             ov_meta_size = fsz;
             ov_end = (img_size(fd) + 0xF) & ~0xFull;
         }
-        uint64_t rel = ov_end - rom_data_off, size = raw ? yaz0_size(raw) : (uint64_t)sb.st_size;
+        uint64_t rel = ov_end - rom_data_off;
+        uint64_t size = vmeta.active ? vsize : (raw ? yaz0_size(raw) : (uint64_t)sb.st_size);
         memcpy(ov_meta + rom_files[i].meta + 8, &rel, 8);
         memcpy(ov_meta + rom_files[i].meta + 0x10, &size, 8);
         if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }
@@ -517,6 +549,8 @@ static void rom_index(int fd) {
         ov[ov_n].fd = -1;
         ov[ov_n].mem = NULL;
         ov[ov_n].raw = raw;
+        ov[ov_n].mem_owned = vmeta.active;
+        ov[ov_n].voice = vmeta;
         ov_n++;
         LOG("[mods] romfs override active: %s (%llu bytes)\n", rom_files[i].path, (unsigned long long)size);
         ov_end = (ov_end + size + 0xF) & ~0xFull;
@@ -545,9 +579,24 @@ static ssize_t romfs_read_base(int fd, uint8_t *dst, uint64_t size, uint64_t off
             uint64_t in = o - ov[i].start, avail = ((ov[i].size + 0xF) & ~0xFull) - in;
             if (n > avail) n = avail;
             ssize_t r;
-            if (ov[i].mem) {  // in-memory blob (the extended file table)
+            if (ov[i].voice.active && !ov[i].mem) {
+                pthread_mutex_lock(&g_vo_lock);
+                if (!ov[i].mem) {
+                    size_t built_sz = 0;
+                    uint8_t *built = vo_build_fstm_from_wav(ov[i].path, &ov[i].voice, &built_sz);
+                    if (built && built_sz == ov[i].size) ov[i].mem = built;
+                    else {
+                        LOG("[mods] voice sidecar build failed for %s\n", ov[i].path);
+                        free(built);
+                    }
+                }
+                pthread_mutex_unlock(&g_vo_lock);
+            }
+            if (ov[i].mem) {  // in-memory blob (the extended file table or synthesized voice FSTM)
                 r = in < ov[i].size ? (ssize_t)(n < ov[i].size - in ? n : ov[i].size - in) : 0;
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
+            } else if (ov[i].voice.active) {
+                r = 0;
             } else {
                 if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
                 if (ov[i].raw) r = in < ov[i].size ? yaz0_read(ov[i].fd, ov[i].raw, dst + done, n, in) : 0;
@@ -802,8 +851,8 @@ static Service *open_aoc_storage(void) {
 // ------------------------------------------------------------------ host-directory filesystem
 // sj: a save's recovery journal (save_journal.h): before the game changes something for the first time since the last
 // Commit, what is needed to put it back is kept; Commit syncs the files and drops it; a mount finishes an unfinished one.
-typedef struct { char root[1024]; bool save; SaveJournal *sj; } HostFs;  // save: a save data's (not the SD card's)
-typedef struct { int fd; char path[1100]; bool save; SaveJournal *sj; uint32_t jepoch; } HostFile;
+typedef struct { char root[1024]; bool save; bool is_save0; SaveJournal *sj; } HostFs;  // save: a save data's (not the SD card's)
+typedef struct { int fd; char path[1100]; bool save; bool is_save0; bool written; SaveJournal *sj; uint32_t jepoch; } HostFile;
 // (under save_mutex) a file's first change in a commit window: its content goes into the journal
 static void save_journal_file(HostFile *f) {
     if (!f->sj || f->jepoch == sj_epoch(f->sj)) return;
@@ -911,6 +960,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         save_dirty(f->save);
         save_journal_file(f);
         if (f->save && save_game_path(f->path)) save_game_written = true;
+        if (f->is_save0) { f->written = true; cloud_sync_note_write(); }
         if (pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off) < 0) resp->result = errno_result();
         if (f->save) pthread_mutex_unlock(&save_mutex);
         break;
@@ -920,6 +970,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (f->save) pthread_mutex_lock(&save_mutex);
         save_dirty(f->save);
         save_journal_file(f);
+        if (f->is_save0) { f->written = true; cloud_sync_note_write(); }
         if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result();
         if (f->save) pthread_mutex_unlock(&save_mutex);
         break;
@@ -998,6 +1049,16 @@ static int rm_rf(const char *p, bool keep_root) {
     return keep_root ? 0 : rmdir(p);
 }
 
+static void file_on_close(Service *s) {
+    HostFile *f = s->state;
+    if (!f) return;
+    bool notify = f->is_save0 && f->written;
+    if (f->fd >= 0) close(f->fd);
+    free(f);
+    s->state = NULL;
+    if (notify) cloud_sync_notify_save_activity(false);
+}
+
 static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     HostFs *fs = s->state;
     char p[2048], p2[2048];
@@ -1044,9 +1105,12 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;
         f->save = fs->save;
+        f->is_save0 = fs->is_save0;
         f->sj = fs->sj;
         strlcpy(f->path, p, sizeof f->path);
-        ipc_return_object(resp, service_new("IFile", file, f));
+        Service *fsvc = service_new("IFile", file, f);
+        fsvc->on_close = file_on_close;
+        ipc_return_object(resp, fsvc);
         break;
     }
     case 9: {  // OpenDirectory(mode)
@@ -1064,6 +1128,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         if (fs->sj && !sj_commit(fs->sj)) LOG("[save] Commit: the journal couldn't be dropped (the save itself is written)\n");
         __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED);
         if (save_game_written) save_game_written = false, save_commits++, save_commit_ns = plat_now_ns();
+        if (fs->is_save0) cloud_sync_notify_save_activity(true);
         break;
     case 11: case 12: OUT(int64_t, 0) = 0x40000000; resp_size(resp, 8); break;
     case 13: rm_rf(p, true); break;
@@ -1152,6 +1217,7 @@ static Service *open_host_fs(const char *sub) {
     fs->save = strcmp(sub, "sdcard") != 0;
     // Co-op: in another player's world the game plays the session's save, not the player's own (coop_session.c)
     const char *session = !strcmp(sub, "save_0") ? coop_session_save_dir() : NULL;
+    fs->is_save0 = fs->save && strcmp(sub, "save_0") == 0 && !session;
     if (session) {
         snprintf(fs->root, sizeof fs->root, "%s/%s", session, sub);
         LOG("[fs] co-op session: the game's save is %s\n", fs->root);
