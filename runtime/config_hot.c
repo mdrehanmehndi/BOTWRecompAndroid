@@ -474,6 +474,22 @@ void config_hot_reload(void) {
     set_ui_defaults(&ui);
     set_ws_defaults(&ws);
 
+    const char *res_dir = getenv("LARECOMP_RES_DIR");
+    if (res_dir && *res_dir) {
+        char bsrc[1100];
+        if (access("config/ui_hud.json", R_OK) != 0) {
+            snprintf(bsrc, sizeof bsrc, "%s/config/ui_hud.json", res_dir);
+            copy_file_if_diff(bsrc, "config/ui_hud.json");
+        }
+        if (access("config/widescreen.json", R_OK) != 0) {
+            snprintf(bsrc, sizeof bsrc, "%s/config/widescreen.json", res_dir);
+            copy_file_if_diff(bsrc, "config/widescreen.json");
+        }
+        if (access("config/cloud_sync.json", R_OK) != 0) {
+            snprintf(bsrc, sizeof bsrc, "%s/config/cloud_sync.json", res_dir);
+            copy_file_if_diff(bsrc, "config/cloud_sync.json");
+        }
+    }
     write_ui_defaults_if_missing("config/ui_hud.json", &ui);
     write_ws_defaults_if_missing("config/widescreen.json", &ws);
     write_cloud_defaults_if_missing("config/cloud_sync.json");

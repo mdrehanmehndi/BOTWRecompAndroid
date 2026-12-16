@@ -21,8 +21,9 @@ android {
         applicationId = "com.botwrecomp.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 63
-        versionName = "0.6.5-beta"
+        val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+        versionCode = 85 + ciRun
+        versionName = if (ciRun > 0) "0.6.5-hud.$ciRun" else "0.6.5-hud"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -87,12 +88,18 @@ android {
     }
 
     signingConfigs {
+        val envStore = System.getenv("ANDROID_KEYSTORE_FILE")
         if (releaseKey.exists()) create("release") {
             val p = Properties().apply { releaseKey.inputStream().use { load(it) } }
             storeFile = file(p.getProperty("storeFile"))
             storePassword = p.getProperty("storePassword")
             keyAlias = p.getProperty("keyAlias")
             keyPassword = p.getProperty("keyPassword")
+        } else if (!envStore.isNullOrBlank() && file(envStore).exists()) create("release") {
+            storeFile = file(envStore)
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
         }
     }
 
@@ -149,6 +156,10 @@ val prepareBotwRecompAndroid by tasks.registering {
     inputs.files(karla)
     inputs.files(libs.map { deps.resolve("lib/$it") }.filter { it.exists() })
     if (deps.resolve("gen").exists()) inputs.dir(deps.resolve("gen"))  // (the game code's builder, below)
+    val bundledUi = repo.resolve("ui_assets")
+    val bundledCfg = repo.resolve("config")
+    if (bundledUi.exists()) inputs.dir(bundledUi)
+    if (bundledCfg.exists()) inputs.dir(bundledCfg)
     inputs.files(listOf("tools/gen.py", "tools/lifter.py", "tools/analyze.py", "tools/nso.py", "tools/passes.py", "tools/patches.py",
                         "tools/simd_c.py", "tools/gamelib_entry.c", "runtime/cpu.h",
                         "runtime/simd.h", "runtime/simd_fp.h", "runtime/gamelib.h", "runtime/hle/hle_symbols.txt").map { repo.resolve(it) })
@@ -175,6 +186,20 @@ val prepareBotwRecompAndroid by tasks.registering {
         uiIcons.copyTo(out.resolve("assets/res/ui-icons@3x.png"), overwrite = true)
         sheikahIcons.copyTo(out.resolve("assets/res/ui-icons-sheikah@3x.png"), overwrite = true)
         icon.copyTo(out.resolve("res/mipmap-xxxhdpi/ic_launcher.png"), overwrite = true)
+        if (bundledUi.exists()) {
+            val uiOut = out.resolve("assets/ui_assets")
+            uiOut.deleteRecursively()
+            bundledUi.copyRecursively(uiOut, overwrite = true)
+        }
+        if (bundledCfg.exists()) {
+            val cfgOut = out.resolve("assets/config")
+            cfgOut.deleteRecursively()
+            cfgOut.mkdirs()
+            for (n in listOf("ui_hud.json", "widescreen.json", "cloud_sync.json")) {
+                val cf = bundledCfg.resolve(n)
+                if (cf.exists()) cf.copyTo(cfgOut.resolve(n), overwrite = true)
+            }
+        }
         // the game code's builder (docs/las/ANDROID-PORT.md, Fase 6; android/deps/build_gen_deps.sh): its programs and
         // libraries as native libraries (Android runs binaries only from nativeLibraryDir), the rest as assets/gen
         // (runtime/gamebuild.c; unpacked by BOTWRecompAndroidActivity)

@@ -236,6 +236,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         try {
             File res = new File(getFilesDir(), "res");
             copyAssets("res", res);
+            setenv("LARECOMP_RES_DIR", res.getAbsolutePath());
+            unpackBundledDir("ui_assets", new File(res, "ui_assets"));
+            unpackBundledDir("config", new File(res, "config"));
             File games = new File(getExternalFilesDir(null), "extracted");
             copyIfChanged(new File(games, "botwgame.so"), new File(res, "botwgame.so"));
             copyIfChanged(new File(games, "botwgame.so.id"), new File(res, "botwgame.so.id"));
@@ -402,6 +405,26 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             o.write(stamp.getBytes());
         }
         Log.i(TAG, "unpacked the game code builder to " + dir);
+    }
+
+    private void unpackBundledDir(String assetDir, File dst) throws IOException {
+        String[] entries = getAssets().list(assetDir);
+        if (entries == null || entries.length == 0) return;
+        String stamp;
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            stamp = pi.getLongVersionCode() + ":" + pi.lastUpdateTime;
+        } catch (Exception e) {
+            stamp = "v1";
+        }
+        File st = new File(dst, ".stamp");
+        if (st.exists() && stamp.equals(readSmall(st))) return;
+        deleteTree(dst);
+        copyAssetTree(assetDir, dst);
+        try (OutputStream o = new FileOutputStream(st)) {
+            o.write(stamp.getBytes());
+        }
+        Log.i(TAG, "unpacked bundled " + assetDir + " to " + dst);
     }
 
     private void copyAssetTree(String from, File to) throws IOException {

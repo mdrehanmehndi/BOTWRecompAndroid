@@ -371,7 +371,9 @@ static void ensure_login_textures(void) {
             }
         }
 
-        const char *try_paths[] = {hot_bg, "/sdcard/Download/l1.jpg", "/storage/emulated/0/Download/l1.jpg"};
+        char res_bg[1100] = "";
+        if (const char *rdir = getenv("LARECOMP_RES_DIR")) snprintf(res_bg, sizeof res_bg, "%s/ui_assets/login_bg.jpg", rdir);
+        const char *try_paths[] = {hot_bg, res_bg, "/sdcard/Download/l1.jpg", "/storage/emulated/0/Download/l1.jpg"};
         for (const char *p : try_paths) {
             size_t flen = 0;
             uint8_t *fbytes = cloud_read_file(p, 32u << 20, &flen);

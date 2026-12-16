@@ -467,7 +467,9 @@ static void init(void) {
         if (FILE *f = fopen(p, "rb")) fclose(f);
         else continue;
         g_overlay_font = io.Fonts->AddFontFromFileTTF(p, 48, &cfg);
-        for (const char *hp : {"/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/DK_Sensory_Overload.ttf", "/storage/emulated/0/Download/DK Sensory Overload.ttf"}) { FILE *hf = fopen(hp, "rb"); if (hf) { fclose(hf); g_hub_font = io.Fonts->AddFontFromFileTTF(hp, 46, &cfg); break; } }
+        char res_hub_font[1100] = "";
+        if (const char *rdir = getenv("LARECOMP_RES_DIR")) snprintf(res_hub_font, sizeof res_hub_font, "%s/ui_assets/DK_Sensory_Overload.ttf", rdir);
+        for (const char *hp : {"/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/DK_Sensory_Overload.ttf", (const char *)res_hub_font, "/storage/emulated/0/Download/DK Sensory Overload.ttf"}) { if (!hp || !hp[0]) continue; FILE *hf = fopen(hp, "rb"); if (hf) { fclose(hf); g_hub_font = io.Fonts->AddFontFromFileTTF(hp, 46, &cfg); break; } }
         break;
     }
 #endif

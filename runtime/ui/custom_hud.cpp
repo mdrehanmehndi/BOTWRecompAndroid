@@ -672,12 +672,27 @@ static void load_atlases_once(void) {
     std::vector<uint8_t> cutout_buf((size_t)atlas_w * atlas_h * 4, 0);
     std::vector<uint8_t> hires_buf((size_t)hires_w * hires_h * 4, 0);
 
-    const char *base_dir = config_hotfix_dir();
-    char dir_buf[1024];
-    snprintf(dir_buf, sizeof dir_buf, "%s/ui_assets", base_dir);
+    char dir_buf[1024] = "";
+    char probe_buf[1100];
     struct stat st;
-    if (stat(dir_buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        snprintf(dir_buf, sizeof dir_buf, "/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets");
+    const char *cand_bases[4] = {
+        config_hotfix_dir(),
+        getenv("LARECOMP_RES_DIR"),
+        "/storage/emulated/0/Download/BOTWRecompHotfix",
+        "."
+    };
+    for (int ci = 0; ci < 4; ci++) {
+        if (!cand_bases[ci] || !cand_bases[ci][0]) continue;
+        snprintf(probe_buf, sizeof probe_buf, "%s/ui_assets/manifest.json", cand_bases[ci]);
+        if (stat(probe_buf, &st) == 0 && S_ISREG(st.st_mode)) {
+            snprintf(dir_buf, sizeof dir_buf, "%s/ui_assets", cand_bases[ci]);
+            break;
+        }
+    }
+    if (!dir_buf[0]) {
+        const char *res_fb = getenv("LARECOMP_RES_DIR");
+        snprintf(dir_buf, sizeof dir_buf, "%s/ui_assets",
+                 (res_fb && *res_fb) ? res_fb : "/storage/emulated/0/Download/BOTWRecompHotfix");
     }
 
     auto blit_tile_ex = [](const char *path, std::vector<uint8_t> &dst, int dst_w, int dst_h,
@@ -1941,10 +1956,28 @@ static int slot_to_default_bit(int slot) {
 static ImTextureID g_tex_switch_shield = 0;
 static bool g_tex_switch_shield_tried = false;
 static bool g_swap_arrow_to_shield_icon = false;
+static FILE *open_ui_asset_file(const char *filename) {
+    char path[1100];
+    const char *hub = config_hotfix_dir();
+    if (hub && *hub) {
+        snprintf(path, sizeof path, "%s/ui_assets/%s", hub, filename);
+        if (FILE *fp = fopen(path, "rb")) return fp;
+    }
+    const char *res = getenv("LARECOMP_RES_DIR");
+    if (res && *res) {
+        snprintf(path, sizeof path, "%s/ui_assets/%s", res, filename);
+        if (FILE *fp = fopen(path, "rb")) return fp;
+    }
+    snprintf(path, sizeof path, "/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/%s", filename);
+    if (FILE *fp = fopen(path, "rb")) return fp;
+    snprintf(path, sizeof path, "ui_assets/%s", filename);
+    return fopen(path, "rb");
+}
+
 static void load_switch_shield_tex_once(void) {
     if (g_tex_switch_shield_tried) return;
     g_tex_switch_shield_tried = true;
-    FILE *fp = fopen("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/switch_shield.rgba", "rb");
+    FILE *fp = open_ui_asset_file("switch_shield.rgba");
     if (!fp) return;
     uint32_t wh[2] = {0, 0};
     if (fread(wh, 4, 2, fp) == 2 && wh[0] > 0 && wh[0] <= 1024 && wh[1] > 0 && wh[1] <= 1024) {
@@ -1978,7 +2011,7 @@ static bool g_atlas_rune_color_tried = false;
 static void load_colored_rune_atlas_once(void) {
     if (g_atlas_rune_color_tried) return;
     g_atlas_rune_color_tried = true;
-    FILE *fp = fopen("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/wheel_runes_color.rgba", "rb");
+    FILE *fp = open_ui_asset_file("wheel_runes_color.rgba");
     if (!fp) return;
     uint32_t wh[2] = {0, 0};
     if (fread(wh, 4, 2, fp) == 2 && wh[0] > 0 && wh[0] <= 2048 && wh[1] > 0 && wh[1] <= 2048) {
@@ -5115,7 +5148,7 @@ extern "C" void custom_hud_draw_system_controls(void *dl_ptr, float rx, float ry
     static bool s_tried = false;
     if (!s_tried) {
         s_tried = true;
-        FILE *fp = fopen("/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/system_basic_controls.rgba", "rb");
+        FILE *fp = open_ui_asset_file("system_basic_controls.rgba");
         if (fp) {
             uint32_t wh[2] = {0, 0};
             if (fread(wh, 4, 2, fp) == 2 && wh[0] > 0 && wh[0] <= 2048 && wh[1] > 0 && wh[1] <= 2048) {
@@ -5354,9 +5387,7 @@ void custom_hud_draw_tab_underline_and_upglow(ImDrawList *dl, float cx, float ha
 
 // ---- Universal authentic Sheikah brown frame & Map Sensor/Sensor+ button icons (extracted from stock Bootup.pack)
 static ImTextureID load_raw_rgba_asset(const char *filename, int *out_w, int *out_h) {
-    char path[512];
-    snprintf(path, sizeof path, "/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets/%s", filename);
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = open_ui_asset_file(filename);
     if (!fp) return 0;
     uint32_t wh[2] = {0, 0};
     if (fread(wh, 4, 2, fp) != 2 || wh[0] == 0 || wh[1] == 0 || wh[0] > 4096 || wh[1] > 4096) {

@@ -1,0 +1,113 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ["clean-gta-minimal", "main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK components (API 36, NDK 30.0.16248370, CMake 3.30.4)
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$(command -v sdkmanager || ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -n1)"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370" "cmake;3.30.4"
+
+      - name: Cache android/deps/out
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: android/deps/out
+          key: android-deps-v2-${{ hashFiles('android/deps/build_deps.sh', 'android/deps/build_ffmpeg.sh') }}
+
+      - name: Build Android dependencies
+        run: |
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/30.0.16248370"
+          bash android/deps/build_deps.sh
+          if [ -f android/deps/build_ffmpeg.sh ] && [ ! -f android/deps/out/lib/libavformat.a ] && [ ! -f android/deps/out/lib/libavformat.so ]; then
+            bash android/deps/build_ffmpeg.sh || echo "::warning::FFmpeg build skipped"
+          fi
+
+      - name: Decode persistent release keystore
+        run: |
+          if [ -z "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing"
+            exit 1
+          fi
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.jks"
+          keytool -list -v -keystore "${{ runner.temp }}/release.jks" -alias "${{ secrets.ANDROID_KEY_ALIAS }}" -storepass "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" | grep -E "Alias name:|SHA256:"
+
+      - name: Build Standalone Android APKs (standard + antutu, arm64-v8a)
+        working-directory: android/botwrecompandroid
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Verify APK signing certificate (must match persistent release key)
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          APKSIGNER="$SDK/build-tools/36.0.0/apksigner"
+          APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
+          test -n "$APK"
+          echo "Verifying APK: $APK"
+          "$APKSIGNER" verify --print-certs "$APK"
+          CERT=$(keytool -printcert -jarfile "$APK" || true)
+          echo "$CERT" | grep -E "Owner:|SHA256:" || true
+          if echo "$CERT" | grep -q "CN=Android Debug"; then
+            echo "::error::APK was signed with the debug key instead of your release keystore!"
+            exit 1
+          fi
+
+      - name: Stage APKs and standalone arm64-v8a libmain.so
+        run: |
+          mkdir -p dist
+          STD_APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
+          ANT_APK=$(find android/botwrecompandroid/app/build/outputs/apk/antutu/release -name "*.apk" | head -n 1)
+          cp "$STD_APK" dist/BOTWRecompAndroid-standard-release.apk
+          [ -n "$ANT_APK" ] && cp "$ANT_APK" dist/BOTWRecompAndroid-antutu-release.apk || true
+          SO=$(find android/botwrecompandroid/app/build -path "*/standardRelease/*/arm64-v8a/libmain.so" -o -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
+          echo "Found standalone libmain.so: $SO"
+          cp "$SO" dist/libmain.so
+          ls -lh dist/
+
+      - name: Upload APK and libmain.so artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecompAndroid-standalone-arm64-v8a
+          path: |
+            dist/*.apk
+            dist/libmain.so
+
+      - name: Create GitHub Release with Standalone APKs and libmain.so
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hud-standalone-${{ github.run_number }}
+          name: BOTWRecompAndroid Standalone HUD Build #${{ github.run_number }}
+          body: |
+            Standalone Android arm64-v8a build with bundled custom touch HUD, UI assets, configs, Map/Compendium direct touch, Flurry Rush prompts, and GitHub Cloud Save Sync (no external BOTWRecompHotfix folder required).
+          files: |
+            dist/*.apk
+            dist/libmain.so
