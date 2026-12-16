@@ -274,6 +274,7 @@ struct FingerState {
     int slot;
     int bit;
     bool is_melee_main;
+    bool is_flurry_slash;
     bool is_bow_draw;
     bool is_throw_main;
     bool is_throw_hold;
@@ -393,6 +394,7 @@ extern "C" const char *fs_aoc_image(void);
 extern "C" bool native_is_riding_motorcycle(void);
 extern "C" bool native_minimap_visible(void);
 extern "C" bool native_is_scope_active(void);
+extern "C" bool native_flurry_rush_prompt(float *out_lx, float *out_ly, float *out_lsz);
 extern "C" bool widescreen_in_cutscene(void);
 extern "C" bool widescreen_is_scope_active(void);
 extern "C" bool widescreen_talk(void);
@@ -436,6 +438,7 @@ static uint64_t g_bow_cancel_zr_until = 0;
 static uint64_t g_picker_cancel_zr_until = 0;
 static uint64_t g_cancel_flash_until = 0;
 static uint64_t g_sword_hold_start_ms = 0;
+static uint64_t g_flurry_press_until = 0;
 static bool g_rune_active_mode = false;
 static int g_rune_active_idx = -1;
 static bool g_bomb_in_hand = false;
@@ -1628,6 +1631,41 @@ static void hud_vp_rect(float disp_w, float disp_h, float *rx, float *ry, float 
     float ref_h = fminf(*rh, (*rw) * (9.0f / 16.0f));
     if (ref_h < 1.0f) ref_h = disp_h > 1.0f ? disp_h : 720.0f;
     *u = ref_h / 100.0f;
+}
+
+static bool flurry_prompt_screen_rect(float disp_w, float disp_h,
+                                      float *out_lx, float *out_ly, float *out_lsz,
+                                      float *out_ix, float *out_iy, float *out_ir,
+                                      float *out_px0, float *out_py0, float *out_px1, float *out_py1) {
+    float lx = 54.0f, ly = -220.0f, lsz = 32.64f;
+    if (!native_flurry_rush_prompt(&lx, &ly, &lsz)) return false;
+    float rx, ry, rw, rh, u;
+    hud_vp_rect(disp_w, disp_h, &rx, &ry, &rw, &rh, &u);
+    float k = (u * 100.0f) / 720.0f;
+    float ix = rx + rw * 0.5f + lx * k;
+    float iy = ry + rh * 0.5f - ly * k;
+    float ir = fmaxf(14.0f, 0.58f * lsz * k);
+    if (out_lx) *out_lx = lx;
+    if (out_ly) *out_ly = ly;
+    if (out_lsz) *out_lsz = lsz;
+    if (out_ix) *out_ix = ix;
+    if (out_iy) *out_iy = iy;
+    if (out_ir) *out_ir = ir;
+    if (out_px0) *out_px0 = ix - ir * 1.9f;
+    if (out_py0) *out_py0 = iy - ir * 1.9f;
+    if (out_px1) *out_px1 = ix + ir * 5.6f;
+    if (out_py1) *out_py1 = iy + ir * 1.9f;
+    return true;
+}
+
+static void trigger_flurry_y_locked(uint64_t now) {
+    // Guarantee >= 36ms released gap between back-to-back TB_Y pulses so rapid taps never jam into held Y.
+    uint64_t gap = 36;
+    uint64_t t0 = (g_pulse_until[TB_Y] != 0 && now < g_pulse_until[TB_Y] + gap)
+                      ? (g_pulse_until[TB_Y] + gap) : now;
+    if (t0 - now > 180) t0 = now;
+    pulse_button_locked(TB_Y, t0, 45);
+    g_flurry_press_until = now + 135;
 }
 
 static void compute_joystick_rest(float w, float h, float *cx, float *cy, float *r) {
@@ -3100,6 +3138,13 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
 
         int ctl_slot = best_slot;
         bool minimap_cand = false;
+        float fl_px0 = 0.0f, fl_py0 = 0.0f, fl_px1 = 0.0f, fl_py1 = 0.0f;
+        bool flurry_on = !talk && flurry_prompt_screen_rect(disp_w, disp_h, nullptr, nullptr, nullptr,
+                                                            nullptr, nullptr, nullptr,
+                                                            &fl_px0, &fl_py0, &fl_px1, &fl_py1);
+        if (ctl_slot < 0 && flurry_on && x >= fl_px0 && x <= fl_px1 && y >= fl_py0 && y <= fl_py1) {
+            ctl_slot = -4;  // Native Flurry Rush DoCommand_00 prompt pill/icon tap -> rapid TB_Y
+        }
         if (ctl_slot < 0) {
             bool half = g_settings.touch_half_areas;
             if (!g_stick_on && (half ? x < disp_w * 0.5f : (x < disp_w * 0.45f && y > disp_h * 0.30f))) {
@@ -3143,13 +3188,19 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
         fs.bit = -1;
 
         if (ctl_slot >= 0) g_rcast_phase = 0;
-        if (ctl_slot == SLOT_MAIN) {
+        if (ctl_slot == -4) {
+            fs.is_flurry_slash = true;
+            trigger_flurry_y_locked(now);
+        } else if (ctl_slot == SLOT_MAIN) {
             // Strictly Sword (Melee Mode) & Bow (Bow Mode) — never hijacked by Runes, Bombs, or Carry
             if (g_bow_mode) {
                 fs.is_bow_draw = true;
                 fs.bit = TB_ZR;
                 fs.cam = true;
                 g_bow_drag_dx = g_bow_drag_dy = 0.0f;
+            } else if (flurry_on) {
+                fs.is_flurry_slash = true;
+                trigger_flurry_y_locked(now);
             } else {
                 fs.is_melee_main = true;
                 fs.bit = TB_Y;
@@ -3337,7 +3388,7 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
             float dx = x - g_fingers[f].sx, dy = y - g_fingers[f].sy;
             float r = btns[SLOT_SHIELD].r * 0.65f;
             if (dx * dx + dy * dy > r * r) {
-                if (now - g_parry_ms > PARRY_MS) {
+                if (!g_surf_a_at && now - g_parry_ms > PARRY_MS) {
                     pulse_button_locked(TB_A, now, PULSE_MS);
                     g_parry_ms = now;
                 }
@@ -3385,7 +3436,9 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
                 }
             }
         } else if (slot >= 0 && slot < SLOT_COUNT) {
-            if (fs_up.is_melee_main) {
+            if (fs_up.is_flurry_slash) {
+                // Keep rapid TB_Y pulse crisp and separated; never stretch into Spin Attack
+            } else if (fs_up.is_melee_main) {
                 g_sword_hold_start_ms = 0;
                 if (!cancelled && now - fs_up.t0 < PULSE_MS) {
                     pulse_button_locked(TB_Y, fs_up.t0, PULSE_MS);
@@ -3566,7 +3619,13 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
                 }
             } else if (slot != SLOT_CANCEL && slot != SLOT_DROP) {
                 int bit = fs_up.bit;
-                if (bit >= 0 && bit < 16 && !cancelled && now - fs_up.t0 < PULSE_MS) {
+                if (slot == SLOT_SHIELD && !cancelled && g_surf_a_at != 0 &&
+                    (now - fs_up.t0 >= 75 || fs_up.max_dist >= 6.0f)) {
+                    // Tighten tap + 2nd-tap-hold/drag Shield Surf so TB_ZL stays held through g_surf_a_at + TB_A
+                    uint64_t need_dur = (g_surf_a_at > fs_up.t0 ? (g_surf_a_at - fs_up.t0) : 0) + PULSE_MS;
+                    if (need_dur < PULSE_MS) need_dur = PULSE_MS;
+                    pulse_button_locked(TB_ZL, fs_up.t0, need_dur);
+                } else if (bit >= 0 && bit < 16 && !cancelled && now - fs_up.t0 < PULSE_MS) {
                     pulse_button_locked(bit, fs_up.t0, PULSE_MS);
                 }
             }
@@ -4638,6 +4697,30 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
                             mp, base_vis_op, map_white, g_accent_rgb,
                             false, 0.0f, false, 0.96f, 0.0f,
                             mp > 0.02f, mp * 0.55f);
+    }
+
+    // 6b. Native Flurry Rush DoCommand_00 Prompt Icon (action_sword.png + pulsing action_sword_glow.png)
+    {
+        float flx, fly, flsz, ix, iy, ir;
+        if (!talk && flurry_prompt_screen_rect(display.x, display.y, &flx, &fly, &flsz,
+                                               &ix, &iy, &ir, nullptr, nullptr, nullptr, nullptr)) {
+            bool fp_hit = (now_ms < g_flurry_press_until);
+            float f_op = fmaxf(base_vis_op, 0.92f);
+            float pulse = 0.5f + 0.5f * sinf((float)now_ms * (2.0f * PI_F / 420.0f));
+            float sz_draw = ir * (fp_hit ? 1.12f : 1.0f);
+            if (g_uv_glow[AST_ACTION_SWORD].valid) {
+                float g_r = sz_draw * (1.28f + 0.14f * pulse);
+                float gr = fp_hit ? 255.0f : lerpf(g_accent_rgb[0], 255.0f, 0.35f * pulse);
+                float gg = fp_hit ? 235.0f : lerpf(g_accent_rgb[1], 245.0f, 0.35f * pulse);
+                float gb = fp_hit ? 140.0f : lerpf(g_accent_rgb[2], 255.0f, 0.35f * pulse);
+                draw_atlas_quad(dl, g_atlas_glow, g_uv_glow[AST_ACTION_SWORD], ix, iy, g_r,
+                                col32(gr, gg, gb, (150.0f + 95.0f * pulse) * f_op));
+            }
+            if (g_uv_sprite[AST_ACTION_SWORD].valid) {
+                draw_atlas_quad(dl, g_atlas_sprite, g_uv_sprite[AST_ACTION_SWORD], ix, iy, sz_draw,
+                                col32(255.0f, 255.0f, 255.0f, 255.0f * f_op));
+            }
+        }
     }
 
     // 7. Expanding Cyan Touch-Ring Ripple for Anti-Misfire Tap-to-Interact

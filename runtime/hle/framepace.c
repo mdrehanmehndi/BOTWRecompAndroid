@@ -104,6 +104,13 @@ bool framepace_paused(void) {
     return ps != 0;
 }
 
+uint32_t framepace_pause_mask(void) {
+    if (g_game_version < 182 || !GUEST_LO) return 0;
+    uint32_t ps = *(uint32_t *)(uintptr_t)PAUSE_STATE;
+    if ((ps & 32u) != 0 || __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return 0;
+    return ps;
+}
+
 bool framepace_menu_screens_only(void) { return g_game_version >= 182 && GUEST_LO && !*(uint32_t *)(uintptr_t)PAUSE_STATE && in_menu(); }
 
 bool framepace_on_title(void) {

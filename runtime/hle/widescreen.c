@@ -564,7 +564,7 @@ float widescreen_hud_top(float x, float y) {
                         framepace_screen_active_190(47) || framepace_screen_active_190(51) ||
                         framepace_screen_active_190(52) || framepace_screen_active_190(56) ||
                         framepace_screen_active_190(57) || framepace_screen_active_190(62) ||
-                        framepace_screen_active_190(68) || framepace_screen_active_190(69) ||
+                        (framepace_paused() && framepace_screen_active_190(68)) || framepace_screen_active_190(69) ||
                         framepace_screen_active_190(74) || framepace_screen_active_190(75) ||
                         framepace_screen_active_190(76) || framepace_screen_active_190(86) ||
                         framepace_screen_active_190(89) ||
@@ -694,7 +694,7 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
             framepace_screen_active_190(56) || framepace_screen_active_190(57) ||
             framepace_screen_active_190(62) ||
             framepace_screen_active_190(17) || framepace_screen_active_190(74) ||
-            framepace_screen_active_190(76) || framepace_screen_active_190(68) ||
+            framepace_screen_active_190(76) || (framepace_paused() && framepace_screen_active_190(68)) ||
             framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
             framepace_screen_active_190(21) || framepace_screen_active_190(23) ||
             framepace_screen_active_190(69) || framepace_screen_active_190(75) ||
@@ -790,27 +790,47 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
             float d = 640.0f * (wide - 1.0f);
             return x < 0 ? -d : d;
         }
+        extern uint32_t framepace_pause_mask(void);
+        static _Atomic uint64_t g_last_full_pause_fr = 0;
+        static _Atomic uint64_t g_last_shortcut_fr = 0;
+        static _Atomic uint64_t g_last_talk_fr = 0;
+        uint32_t pmask = framepace_pause_mask();
+        bool shortcut_p4 = (pmask == 4u);
+        bool full_menu_now = (pmask != 0u && !shortcut_p4) ||
+                             framepace_screen_active_190(44) || framepace_screen_active_190(46) ||
+                             framepace_screen_active_190(47) || framepace_screen_active_190(52) ||
+                             framepace_screen_active_190(55) || framepace_screen_active_190(56);
+        bool talk_now = widescreen_talk() || framepace_screen_active_190(17) ||
+                        framepace_screen_active_190(74) || framepace_screen_active_190(76);
+        if (full_menu_now) atomic_store_explicit(&g_last_full_pause_fr, now, memory_order_release);
+        if (shortcut_p4)   atomic_store_explicit(&g_last_shortcut_fr, now, memory_order_release);
+        if (talk_now)      atomic_store_explicit(&g_last_talk_fr, now, memory_order_release);
+
+        // Async render-thread grace windows: prevent Inventory closing split, Talk-end name jump, and Quick-Switch close tear
+        bool full_pause_or_grace = full_menu_now || frame_recent(now, atomic_load_explicit(&g_last_full_pause_fr, memory_order_acquire), 8);
+        bool talk_or_grace       = talk_now      || frame_recent(now, atomic_load_explicit(&g_last_talk_fr, memory_order_acquire), 8);
+        bool shortcut_or_grace   = shortcut_p4   || frame_recent(now, atomic_load_explicit(&g_last_shortcut_fr, memory_order_acquire), 10);
+        if (full_pause_or_grace || talk_or_grace) return 0;
+
+        // During Weapon/Bow/Arrow/Shield Quick-Switch (pause=4 + close animation), lock the entire middle carousel
+        // (y in -135..+245, any x) to dx=0 while keeping top-left Hearts (y>=245) & Minimap (y<=-135) pinned to edges.
+        if (shortcut_or_grace && y > -135.0f && y < 245.0f) return 0;
+
         bool band_block = frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3);
-        bool loc_banner = !framepace_is_movie_state() && !framepace_paused() && !widescreen_talk() &&
+        bool loc_banner = !framepace_is_movie_state() && !framepace_paused() && !shortcut_or_grace &&
                           !widescreen_is_title_active() && !widescreen_is_modal_eui_active() &&
                           !framepace_screen_active_190(19) && !framepace_screen_active_190(20) &&
                           !framepace_screen_active_190(21) && !framepace_screen_active_190(23) &&
-                          !framepace_screen_active_190(44) && !framepace_screen_active_190(46) &&
-                          !framepace_screen_active_190(47) && !framepace_screen_active_190(74) &&
                           (x <= -230.0f && y <= -180.0f && y >= -315.0f);
         if (loc_banner) return -640.0f * (wide - 1.0f);
         if (framepace_is_movie_state() || framepace_fade_active_190() ||
             widescreen_is_title_active() || widescreen_is_modal_eui_active() ||
-            framepace_screen_active_190(11) || framepace_screen_active_190(17) ||
-            framepace_screen_active_190(18) || framepace_screen_active_190(19) ||
-            framepace_screen_active_190(20) || framepace_screen_active_190(21) ||
-            framepace_screen_active_190(23) || framepace_screen_active_190(44) ||
-            framepace_screen_active_190(46) || framepace_screen_active_190(47) ||
-            framepace_screen_active_190(51) || framepace_screen_active_190(52) ||
-            framepace_screen_active_190(56) || framepace_screen_active_190(57) ||
-            framepace_screen_active_190(62) || framepace_screen_active_190(68) ||
-            framepace_screen_active_190(69) || framepace_screen_active_190(74) ||
-            framepace_screen_active_190(75) || framepace_screen_active_190(76) ||
+            framepace_screen_active_190(11) || framepace_screen_active_190(18) ||
+            framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
+            framepace_screen_active_190(21) || framepace_screen_active_190(23) ||
+            framepace_screen_active_190(51) || framepace_screen_active_190(57) ||
+            framepace_screen_active_190(62) || (framepace_paused() && framepace_screen_active_190(68)) ||
+            framepace_screen_active_190(69) || framepace_screen_active_190(75) ||
             framepace_screen_active_190(85) || framepace_screen_active_190(86) ||
             framepace_screen_active_190(89) ||
             (band_block && !framepace_hud_active_190() && !framepace_screen_active_190(34)))
@@ -819,16 +839,11 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
         if (widescreen_in_menu()) return 0;
         if (frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3)) return 0;
     }
-    // A talk's box on screen: nothing moves out. Its ends (+-284) and the name, and its answers (boxes at 450, texts from
-    // 352) split from it (#200); and the windows a talk opens - the stable's horse list and its card, the mane and saddle
-    // lists - are pieces whose centres sit at different x, moved by different amounts: the card's background left its
-    // frame, the list's names were cut at their start (#231). The game hides the HUD (hearts, minimap) during a talk.
     if (widescreen_talk()) return 0;
-    // The button prompts' row along the bottom (y about -320; on a horse "Reset Camera ZL ... Yah! A", from x -250 to
-    // 365) is centred by the game: its texts (moved by their origin) and their dark shadows (by their centre) fell either
-    // side of the blend below and parted - "Yah!" off its shadow (2026-11-03). Its icons' panes sit at -318; the weather
-    // forecast's, in the minimap's group, at -302 to -315 (x 326-428) - under one line for both, the forecast stayed
-    // behind as the rest of the group went out to the edge (#243). So panes below -316.5, texts' origins below -290.
+    // Never shift mid-screen floating world callouts/speech bubbles (e.g. sid=12 "Oh no! Please!!"), whose box center
+    // and left-aligned text origin straddle the 180..260 ramp and separate. Perimeter HUD (Hearts y>=240, Minimap y<=-135,
+    // Champion icons x<=-510) remains edge-anchored.
+    if (y > -135.0f && y < 240.0f && x > -510.0f && x < 510.0f) return 0;
     if (y < row && x > -440.0f && x < 440.0f) return 0;
     float ax = x < 0 ? -x : x, t = (ax - 180.0f) / (260.0f - 180.0f);
     if (t <= 0) return 0;
@@ -1327,7 +1342,9 @@ void dt_native_eui_input(float ux, float uy, bool down, bool move, bool up) {
 }
 
 void dt_native_eui_cancel(void) {
+    extern void dt_native_set_down_hit(bool hit);
     pthread_mutex_lock(&g_eui_mu);
+    dt_native_set_down_hit(false);
     g_eui_hold_live = false;
     g_eui_trig_pend = false;
     g_eui_rel_pend = false;

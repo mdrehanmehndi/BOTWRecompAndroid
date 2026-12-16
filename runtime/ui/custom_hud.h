@@ -101,6 +101,8 @@ bool custom_hud_rune_fan_open(void);
 bool custom_hud_take_bow_equip_req(void);
 // Active header height as fraction of active viewport height.
 float custom_hud_get_header_frac(void);
+// Active in-game DoCommand Flurry Rush prompt state and 1280x720 centered layout coords.
+bool native_flurry_rush_prompt(float *out_lx, float *out_ly, float *out_lsz);
 #ifdef __cplusplus
 }
 #endif

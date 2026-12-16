@@ -522,6 +522,18 @@ static void hub_compute_header_layout(ImFont *font, HubHeaderLayout *out) {
     g_hub_hdr_valid = true;
 }
 
+extern "C" {
+bool dt_native_comp_sensor_mode(void);
+bool dt_native_comp_detail_open(void);
+bool dt_native_slate_tabs_locked(void);
+bool dt_native_has_sensor_plus(void);
+bool dt_native_comp_can_target(void);
+void dt_native_comp_page_step(int dir);
+void dt_native_map_request_tap(float ux, float uy);
+bool dt_native_map_take_tap_a_ready(void);
+void dt_native_map_set_magnet_active(bool on);
+bool dt_native_map_cursor_free(void);
+}
 static bool hub_is_modal_locked(void);
 static bool hub_header_visible(void);
 
@@ -642,6 +654,16 @@ static int ui_layout(Ctl *c) {
         ui_footer_metrics(rx, ry, rw, rh, u, NULL, NULL, NULL, &f_cy, &f_h);
         float sph = fminf(4.6f * u, f_h * 0.72f);
         c[n++] = (Ctl){bx + bw - 8.8f * u, f_cy, 0, TB_Y, "SORT", true, pw, sph, -1};
+    } else if (framepace_screen_active_190(33) && !framepace_screen_active_190(62) &&
+               !framepace_screen_active_190(74) && dt_native_comp_can_target()) {
+        float f_cy, f_h;
+        ui_footer_metrics(rx, ry, rw, rh, u, NULL, NULL, NULL, &f_cy, &f_h);
+        float sph = fminf(4.6f * u, f_h * 0.72f);
+        bool sens_mode = dt_native_comp_sensor_mode();
+        bool det_open = dt_native_comp_detail_open();
+        int tgt_bit = det_open ? TB_A : TB_Y;
+        float tpw = sens_mode ? 15.8f * u : 13.0f * u;
+        c[n++] = (Ctl){bx + bw - (tpw * 0.5f + 3.0f * u), f_cy, 0, tgt_bit, sens_mode ? "SET TARGET" : "TARGET", true, tpw, sph, -1};
     }
     return n;
 }
@@ -652,7 +674,7 @@ static int ui_wanted(void) {
     if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return 0;
     if (editing || g_settings.touch_scheme != 1 || pad_fallback_on) return 0;
     if (widescreen_is_title_active()) return 1;
-    if (widescreen_is_pause_menu_active()) return 2;
+    if (widescreen_is_pause_menu_active() || (framepace_paused() && framepace_screen_active_190(46))) return 2;
     uint64_t now = SDL_GetTicks();
     bool modal_now = widescreen_talk() || widescreen_is_modal_eui_active() || widescreen_is_closable_menu_active() ||
                      framepace_screen_active_190(11) || framepace_screen_active_190(17) ||
@@ -721,6 +743,7 @@ static bool hub_is_modal_locked(void) {
     // Only treat sid=68 as modal when on Map (42 / 34).
     bool on_map = framepace_screen_visible_190(42) || framepace_screen_visible_190(34);
     if (on_map && framepace_screen_active_190(68)) return true;
+    if (dt_native_comp_detail_open()) return true;
     return framepace_screen_active_190(62) || framepace_screen_active_190(63) ||
            framepace_screen_active_190(48) || framepace_screen_active_190(49) ||
            framepace_screen_active_190(20) ||
@@ -826,9 +849,9 @@ static void hub_start_transition(int mode, int group, int idx, int hub_tab_id) {
         g_hub_fade_start_ms = now;
         g_hub_fade_release_ms = 0;
         g_hub_tr_pulse_bit = (group == 1) ? TB_PLUS : TB_MINUS;
-        g_hub_tr_pulse_until = now + 90;
+        g_hub_tr_pulse_until = now + 45;
         g_hub_tr_state = HUB_TR_OPEN_WAIT;
-        g_hub_tr_wait_until = now + 260;
+        g_hub_tr_wait_until = now + 45;
     }
 }
 
@@ -881,6 +904,10 @@ static void hub_trans_apply(uint64_t *buttons_out) {
             if (g_hub_fade_start_ms && !g_hub_fade_release_ms) g_hub_fade_release_ms = now;
         }
         return;
+    }
+    if (g_hub_tr_state == HUB_TR_OPEN_WAIT && hub_live_group_190() == g_hub_tr_target_group) {
+        g_hub_tr_pulse_bit = -1;
+        g_hub_tr_wait_until = now;
     }
     if (g_hub_tr_state == HUB_TR_IDLE || now < g_hub_tr_wait_until || g_hub_tr_pulse_bit >= 0) return;
 
@@ -1212,6 +1239,8 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
         if (ui_touch_mode == 2) {
             int ht = hub_hit_top_bar(x, y);
             if (ht != C_NONE) return ht;
+            if (hub_header_visible() && hub_is_modal_locked() && g_hub_hdr_valid && y <= g_hub_hdr_cache.tab_y1)
+                return C_NONE;
         }
         return C_UI_AREA;
     }
@@ -1223,6 +1252,8 @@ static int hit(float x, float y, int *k) {  // the control under (x, y) (*k: its
 
         int ht = hub_hit_top_bar(x, y);
         if (ht != C_NONE) return ht;
+        if (hub_header_visible() && hub_is_modal_locked() && g_hub_hdr_valid && y <= g_hub_hdr_cache.tab_y1)
+            return C_NONE;
         return C_MAP_PAN;
     }
     if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) {
@@ -1301,6 +1332,9 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
     drag_last_ns = now;
     if (map_touch_on) {
         if (dt <= 0 || dt > 0.25) dt = 1.0 / 30;
+        if (dt_native_map_take_tap_a_ready()) {
+            pulse_until[TB_A] = SDL_GetTicks() + PULSE_MS;
+        }
         if (map_popup_open) {
             g_touch_lx = g_touch_ly = 0;
             g_touch_rx = g_touch_ry = 0;
@@ -1367,10 +1401,11 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
                 map_pan_vy *= decay;
                 float m = hypotf(map_pan_vx, map_pan_vy);
                 // Kill slow coasting inertia when entering an icon's magnetic capture zone so we don't overshoot
-                if (m < 0.02f || (has_icon && mag_d < 50.0f && m < 0.42f)) {
+                if (m < 0.02f || (has_icon && mag_d < 64.0f && m < 0.55f)) {
                     map_pan_vx = map_pan_vy = 0;
                     map_inertia_until = 0;
                     g_touch_lx = g_touch_ly = 0;
+                    if (has_icon && mag_d < 84.0f) map_snap_until = now_ms + 500;
                 } else {
                     float out = fminf(1.0f, dz + (1.0f - dz) * m);
                     float k = out / m;
@@ -1378,32 +1413,34 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
                     g_touch_ly = (int32_t)(map_pan_vy * k * 32767);
                 }
             } else {
+                if (map_inertia_until != 0) {
+                    map_inertia_until = 0;
+                    if (has_icon && mag_d < 84.0f) map_snap_until = now_ms + 500;
+                }
                 map_pan_vx = map_pan_vy = 0;
                 g_touch_lx = g_touch_ly = 0;
             }
-            // Magnetic pull onto nearby Shrine/Tower/Tech Lab after releasing pan
-            if (map_inertia_until == 0 && now_ms < map_snap_until && has_icon) {
-                if (mag_d <= 3.5f) {
-                    map_snap_until = 0;
-                    g_touch_lx = g_touch_ly = 0;
-                } else if (mag_d < 58.0f) {
-                    float pull = fminf(0.42f, 0.20f + (mag_d / 58.0f) * 0.22f);
-                    g_touch_lx = (int32_t)((mag_x / mag_d) * pull * 32767);
-                    g_touch_ly = (int32_t)((mag_y / mag_d) * pull * 32767);
-                }
+            // Smooth deadzone-free native magnetic glide onto any selectable Shrine/Tower/Lab/Stamp/Pin
+            if (map_inertia_until == 0 && now_ms < map_snap_until && has_icon && mag_d > 1.2f && mag_d < 84.0f) {
+                dt_native_map_set_magnet_active(true);
+                g_touch_lx = g_touch_ly = 0;
+            } else if (!has_icon || mag_d <= 1.2f || now_ms >= map_snap_until) {
+                dt_native_map_set_magnet_active(false);
+                if (mag_d <= 1.2f) map_snap_until = 0;
             }
         } else {
+            dt_native_map_set_magnet_active(false);
             // Inverted Google-Maps-style panning: drag right -> map moves right -> cursor moves left
             float full = (disp_h * 0.13f) / sens;
             float vx = (float)(-map_pan_dx / dt) / full;
             float vy = (float)(map_pan_dy / dt) / full;
             map_pan_dx = map_pan_dy = 0;
             float m = hypotf(vx, vy);
-            // Gentle detent damping when slow-panning toward/across an icon (zero resistance pulling away or fast flicks)
-            if (has_icon && mag_d < 54.0f && m > 0.005f && m < 0.78f) {
+            // Tactile detent damping when slow-panning toward/across any selectable icon (zero fight pulling away or fast flicks)
+            if (has_icon && mag_d < 68.0f && m > 0.005f && m < 0.90f) {
                 bool moving_away = (vx * mag_x + vy * mag_y) < -0.15f * mag_d * m;
                 if (!moving_away) {
-                    float damp = 0.42f + 0.58f * (mag_d / 54.0f);
+                    float damp = 0.28f + 0.72f * (mag_d / 68.0f);
                     vx *= damp;
                     vy *= damp;
                     m *= damp;
@@ -1792,6 +1829,7 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
     else if (IC[k].bit >= 0 && IC[k].bit < 16 && now - fingers[f].t0 < PULSE_MS) pulse_until[IC[k].bit] = fingers[f].t0 + PULSE_MS;
     // (mode_check: the icon layout stays until the game is back in the world - at most 5 s - unless a real menu follows)
     if (k == I_WEAPON || k == I_SHIELD || k == I_ARROWS || (k == I_POWER && fingers[f].wheel)) keep_icons_until = now + 1500;
+    if (k == I_MAP) dt_native_set_slate_target(1);
     if (k == I_INVENTORY || k == I_MAP) keep_icons_until = 0;
     if (k == I_BLOCK) block_up_ms = now;  // (a second touch soon: shield surfing)
     return false;
@@ -1836,6 +1874,7 @@ static void mode_check(void) {
             int ic = fingers[i].ctl - C_ICON;
             if (ic >= 0 && ic < I_N) {
                 held = true;
+                if (ic == I_MAP) dt_native_set_slate_target(1);
                 if (ic == I_WEAPON || ic == I_SHIELD || ic == I_BOW || ic == I_ARROWS || ic == I_POWER)
                     picker_or_wheel = true;
             }
@@ -2181,7 +2220,12 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 }
             }
         } else if (ctl >= C_HUB_TAB0 && ctl < C_HUB_TAB0 + HUB_TAB_COUNT) {
-            hub_switch_to_tab(ctl - C_HUB_TAB0);
+            int htab = ctl - C_HUB_TAB0;
+            if (htab == HUB_TAB_MAP && framepace_screen_active_190(33) && dt_native_comp_sensor_mode()) {
+                pulse_until[TB_B] = SDL_GetTicks() + PULSE_MS;
+            } else {
+                hub_switch_to_tab(htab);
+            }
             fingers[nfingers - 1].ctl = C_NONE;
         } else if (ctl == TB_B && (ui_touch_mode == 2 || map_touch_on)) {
             // Only abort any pending tab transition; mode_check() resets g_hub_mode once we actually return to world play
@@ -2194,10 +2238,15 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             else if (n_ui == 2) ui_two_tap = true;
         }
         if (map_touch_on) {
+            dt_native_map_set_magnet_active(false);
             if (ctl == C_MAP_PAN) {
-                float mux, muy;
-                dt_screen_to_ui(x, y, &mux, &muy);
-                dt_native_eui_input(mux, muy, true, false, false);
+                if (dt_native_map_cursor_free()) {
+                    dt_native_eui_cancel();
+                } else {
+                    float mux, muy;
+                    dt_screen_to_ui(x, y, &mux, &muy);
+                    dt_native_eui_input(mux, muy, true, false, false);
+                }
             }
             map_inertia_until = 0, map_snap_until = 0;
             map_pan_vx = map_pan_vy = 0;
@@ -2272,6 +2321,12 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 } else if (fabsf(tdx) > 70.0f && fabsf(tdx) > fabsf(tdy) * 1.4f) {
                     ui_dragged = true;
                 }
+            } else if (ui_touch_mode == 2 && framepace_screen_active_190(33) && !dt_native_comp_detail_open() &&
+                       fabsf(tdx) > 75.0f && fabsf(tdx) > fabsf(tdy) * 1.35f) {
+                ui_dragged = true;
+                dt_native_comp_page_step(tdx < 0.0f ? 1 : -1);
+                fingers[f].sx = x;
+                fingers[f].sy = y;
             } else if ((ui_touch_mode == 2 || ui_touch_mode == 3) && fabsf(tdx) > 70.0f && fabsf(tdx) > fabsf(tdy) * 1.4f) {
                 ui_dragged = true;
             } else {
@@ -2440,9 +2495,13 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                                 g_dt_rstick_next = now;
                             }
                         } else if (grp == 2 && framepace_screen_active_190(33)) {
-                            if (uy >= -160.0f && uy <= 160.0f && (ux <= -430.0f || ux >= 430.0f)) {
-                                // Compendium left/right < > entry arrows
-                                ui_queue_step(ux < 0.0f ? TB_LEFT : TB_RIGHT, 0);
+                            if (dt_native_comp_detail_open()) {
+                                if (uy >= -190.0f && uy <= 160.0f && (ux <= -430.0f || ux >= 430.0f)) {
+                                    ui_queue_step(ux < 0.0f ? TB_LEFT : TB_RIGHT, 0);
+                                }
+                            } else if (uy >= -190.0f && uy <= 155.0f && (ux <= -540.0f || ux >= 540.0f)) {
+                                // Compendium grid < > arrows: native full-page scroll
+                                dt_native_comp_page_step(ux < 0.0f ? -1 : 1);
                             }
                         } else if (grp == 2 && framepace_screen_active_190(32)) {
                             if (uy >= -160.0f && uy <= 160.0f && (ux <= -430.0f || ux >= 430.0f)) {
@@ -2465,8 +2524,12 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                         float sux, suy;
                         dt_screen_to_ui(fingers[f].sx, fingers[f].sy, &sux, &suy);
                         bool inv_ok = widescreen_is_inventory_tab() && sux <= 60.0f;
-                        bool other_ok = !widescreen_is_inventory_tab() &&
-                                        (hub_live_tab_190(1) == 0 || framepace_screen_active_190(33));
+                        if (framepace_screen_active_190(33)) {
+                            if (dt_native_comp_detail_open()) {
+                                ui_queue_step(dx < 0.0f ? TB_RIGHT : TB_LEFT, 0);
+                            }
+                        } else {
+                        bool other_ok = !widescreen_is_inventory_tab() && (hub_live_tab_190(1) == 0);
                         if (inv_ok || other_ok) {
                             g_dt_rstick_dir = (dx < 0.0f) ? 1 : -1;
                             g_dt_rstick_rem = 1;
@@ -2476,6 +2539,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                                 if (g_dt_cat_idx < 0) g_dt_cat_idx = 0;
                                 if (g_dt_cat_idx > 6) g_dt_cat_idx = 6;
                             }
+                        }
                         }
                     }
                 }
@@ -2515,6 +2579,9 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                         if (cur68 && mux >= -170.0f && mux <= 170.0f && muy >= -295.0f && muy <= -215.0f) {
                             // Sheikah Sensor "X OFF" row
                             pulse_until[TB_X] = now + PULSE_MS;
+                        } else if (!cur68 && !framepace_screen_active_190(34) && dt_native_map_cursor_free()) {
+                            // Direct-touch map tap: jump straight to tapped icon (select) or tapped terrain (stamp/pin)
+                            dt_native_map_request_tap(mux, muy);
                         } else if (!cur68 || muy > -75.0f) {
                             pulse_until[TB_A] = now + PULSE_MS;
                         }
@@ -2525,9 +2592,12 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 } else if (!map_popup_open && hypotf(map_pan_vx, map_pan_vy) > 0.25f) {
                     const UiHudConfig *hc = config_ui_hud();
                     map_inertia_until = now + (uint64_t)(hc->map_inertia_ms > 0 ? hc->map_inertia_ms : 0);
+                    map_snap_until = now + 620;
                 } else {
                     map_pan_vx = map_pan_vy = 0;
                     g_touch_lx = g_touch_ly = 0;
+                    if (!map_popup_open && !framepace_screen_active_190(34) && dt_native_map_cursor_free())
+                        map_snap_until = now + 450;
                 }
                 map_pan_dx = map_pan_dy = 0;
             } else {
@@ -2540,7 +2610,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
             uint64_t now = SDL_GetTicks();
             float dx = x - fingers[f].sx, dy = y - fingers[f].sy;
             if (now - fingers[f].t0 < 220 && dx * dx + dy * dy < 15.0f * 15.0f) {
-                pulse_until[TB_MINUS] = now + PULSE_MS;
+                dt_native_set_slate_target(1); pulse_until[TB_MINUS] = now + PULSE_MS;
             }
         }
         if (!editing && !scope_touch_on && !ui_touch_mode && !map_touch_on && icons_on &&
@@ -3027,9 +3097,19 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         hud_fade_alpha = 0.0f;
         return;
     }
+    static int hud_settle_frames = 0;
     float fade_s = hc->fade_in_ms > 10 ? (float)hc->fade_in_ms / 1000.0f : 0.35f;
-    if (icons_on && !editing) hud_fade_alpha = fminf(1.0f, hud_fade_alpha + dt_fade / fade_s);
-    else hud_fade_alpha = editing ? 1.0f : 0.0f;
+    if (icons_on && !editing) {
+        if (hud_settle_frames < 2) {
+            hud_settle_frames++;
+            hud_fade_alpha = 0.0f;
+        } else {
+            hud_fade_alpha = fminf(1.0f, hud_fade_alpha + dt_fade / fade_s);
+        }
+    } else {
+        hud_settle_frames = 0;
+        hud_fade_alpha = editing ? 1.0f : 0.0f;
+    }
     load_touch_skin();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     Ctl c[32];
@@ -3089,10 +3169,41 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
             custom_hud_draw(dl, font, display, alpha, op_eff);
         }
     }
+    // Smooth Sheikah-navy cross-fade veil during Slate <-> System/Adventure Log switches (drawn UNDER border & header)
+    if (g_hub_fade_start_ms) {
+        uint64_t fnow = SDL_GetTicks();
+        uint64_t elapsed = (fnow >= g_hub_fade_start_ms) ? (fnow - g_hub_fade_start_ms) : 0;
+        if (!framepace_paused() || elapsed > 500) {
+            g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
+        } else {
+            if (!g_hub_fade_release_ms && (g_hub_tr_state == HUB_TR_IDLE || elapsed >= 220)) {
+                g_hub_fade_release_ms = fnow;
+            }
+            float fa = 1.0f;
+            if (!g_hub_fade_release_ms) {
+                fa = fminf(1.0f, (float)elapsed / 42.0f);
+            } else {
+                uint64_t rel = (fnow >= g_hub_fade_release_ms) ? (fnow - g_hub_fade_release_ms) : 0;
+                if (rel >= 135) {
+                    fa = 0.0f;
+                    g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
+                } else {
+                    float t = (float)rel / 135.0f;
+                    fa = (1.0f - t) * (1.0f - t);  // smooth ease-out
+                }
+            }
+            if (fa > 0.01f) {
+                float frx, fry, frw, frh, ffu;
+                ui_vp_metrics(&frx, &fry, &frw, &frh, &ffu);
+                dl->AddRectFilled(ImVec2(frx, fry), ImVec2(frx + frw, fry + frh),
+                                  IM_COL32(7, 20, 32, (int)(238.0f * fa)));
+            }
+        }
+    }
     // Universal authentic Sheikah brown frame anchored cleanly to viewport across Map, Album, Compendium, Runes, Adventure Log & System
     if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) == 0 && framepace_paused() &&
         !widescreen_is_title_active() && !framepace_screen_active_190(4) &&
-        (map_touch_on || (ui_touch_mode == 2 && !widescreen_is_inventory_tab()))) {
+        (map_touch_on || (ui_touch_mode == 2 && g_hub_mode != HUB_MODE_BAG && !widescreen_is_inventory_tab()))) {
         float srx, sry, srw, srh, sfu;
         ui_vp_metrics(&srx, &sry, &srw, &srh, &sfu);
         custom_hud_draw_sheikah_frame(dl, srx, sry, srw, srh);
@@ -3166,9 +3277,7 @@ extern "C" void touch_controls_draw(ImVec2 display, ImFont *font) {
         widescreen_ui_rect(disp_w, disp_h, &rx, &ry, &rw, &rh);
         custom_hud_draw_system_controls(dl, rx, ry, rw, rh);
     }
-    if (g_hub_fade_start_ms) {
-        g_hub_fade_start_ms = g_hub_fade_release_ms = 0;
-    }
+    // Hub fade lifecycle handled directly above under Sheikah border & header
     if (ui_touch_mode == 2 && getenv("LARECOMP_DEBUG_HITBOX")) {
         DirectUiBox dbg[DIRECT_UI_MAX_BOXES];
         int nd = direct_touch_snapshot(dbg, DIRECT_UI_MAX_BOXES);

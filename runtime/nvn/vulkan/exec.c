@@ -3157,20 +3157,34 @@ static VkRect2D scissor_rect(void) {
         float g = widescreen_factor();
         extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void), widescreen_is_inventory_tab(void);
         extern bool framepace_paused(void), framepace_screen_visible_190(int), framepace_screen_active_190(int), native_pause_tab_settled(void);
+        extern int dt_native_get_pause_tab(void);
+        // sid=42 (minimap) & sid=34 (3D dungeon minimap) remain s2 during gameplay/quick-switch; only exclude full Pause(46)/Slate(44)
         bool shortcut_open = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(45) &&
-                             !framepace_screen_active_190(46) && !framepace_screen_active_190(44) &&
-                             !framepace_screen_active_190(42) && !framepace_screen_active_190(34);
+                             !framepace_screen_active_190(46) && !framepace_screen_active_190(44);
         bool comp_arrow_unclip = false;
-        if (g_game_version >= 190 && framepace_screen_active_190(33) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x230) {
+        bool comp_clip_554 = false;
+        if (g_game_version >= 190 && framepace_screen_active_190(33) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x80) {
             const float *uf = (const float *)(uintptr_t)st.ubuf[0][0].addr;
-            if (uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0 &&
-                uf[132] <= 95.0f && uf[133] <= 115.0f && fabsf(uf[19]) >= 585.0f && fabsf(uf[23] + 16.0f) < 48.0f)
-                comp_arrow_unclip = true;
+            if (st.ubuf[0][0].size >= 0x230 && uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0) {
+                bool is_arrow_quad =
+                    ((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
+                     (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
+                    fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] + 16.0f) < 6.0f;
+                if (is_arrow_quad)
+                    comp_arrow_unclip = true;
+                else if (uf[132] < 750.0f && uf[23] >= -265.0f && uf[23] <= 232.0f)
+                    comp_clip_554 = true;
+            } else if (uf[15] > 1.0f && uf[0] > 0.0f) {
+                float ly_t = uf[7] / uf[15] * 360.0f;
+                if (isfinite(ly_t) && ly_t >= -265.0f && ly_t <= 232.0f)
+                    comp_clip_554 = true;
+            }
         }
         bool unclip_sheikah_ui = (g_game_version >= 190) &&
                                  !framepace_screen_active_190(32) && !framepace_screen_active_190(33) &&
                                  (framepace_screen_active_190(31) ||
-                                  (framepace_screen_active_190(46) && !widescreen_is_inventory_tab() && native_pause_tab_settled()) ||
+                                  (framepace_paused() && framepace_screen_active_190(46) && !widescreen_is_inventory_tab() &&
+                                   dt_native_get_pause_tab() != 1 && native_pause_tab_settled()) ||
                                   framepace_screen_active_190(52) || framepace_screen_active_190(53) ||
                                   framepace_screen_active_190(55) || framepace_screen_active_190(56) ||
                                   framepace_screen_active_190(23));
@@ -3182,11 +3196,19 @@ static VkRect2D scissor_rect(void) {
             int b0 = (int)floorf(w * (1 - 1 / g) * 0.5f), b1 = w - b0;
             if (x < b0) { sw -= b0 - x; x = b0; }
             if (x + sw > b1) sw = b1 - x;
-                } else if (t0 && sw > 0 && sh > 0 && g < 0.999f && widescreen_ui_centred() && widescreen_in_menu() &&
+        } else if (t0 && sw > 0 && sh > 0 && g < 0.999f && widescreen_ui_centred() && widescreen_in_menu() &&
                    vk_texture_scale_group(t0) == RS_OUT) {
             int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
             if (y <= b0 + 28) { sh += y; y = 0; }
             if (y + sh >= b1 - 28) { sh = h - y; }
+        }
+        if (t0 && comp_clip_554 && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
+            vk_texture_scale_group(t0) == RS_OUT) {
+            float ui_w_px = (g > 1.001f) ? ((float)w / g) : (float)w;
+            int half_px = (int)ceilf((554.0f / 640.0f) * ui_w_px * 0.5f);
+            int c0 = w / 2 - half_px, c1 = w / 2 + half_px;
+            if (x < c0) { sw -= c0 - x; x = c0; }
+            if (x + sw > c1) sw = c1 - x;
         }
     }
     if (x >= w || y >= h) { x = y = 0; sw = sh = 0; }
