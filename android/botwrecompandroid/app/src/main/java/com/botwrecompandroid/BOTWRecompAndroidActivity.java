@@ -578,6 +578,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             }
         }
 
+        if (!stageFromExt && hotfixSo.exists() && meta.exists()) {
+            unlinkSo(hotfixSo);
+            meta.delete();
+            javaBootLog(this, "[hotfix] cleared stale cached hotfix; using bundled APK libmain.so");
+        }
+
         if (hotfixSo.exists()) {
             String curSha = sha256Hex(hotfixSo);
             if (!badSha.isEmpty() && curSha.equals(badSha)) {
@@ -651,6 +657,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             setenv("LARECOMP_RES_DIR", res.getAbsolutePath());
             unpackBundledDir("ui_assets", new File(res, "ui_assets"));
             unpackBundledDir("config", new File(res, "config"));
+            unpackBundledDir("patches", new File(res, "patches"));
             File games = new File(getExternalFilesDir(null), "extracted");
             copyIfChanged(new File(games, "botwgame.so"), new File(res, "botwgame.so"));
             copyIfChanged(new File(games, "botwgame.so.id"), new File(res, "botwgame.so.id"));
