@@ -44,6 +44,12 @@ Settings g_settings = {
     .pad_gyro_axes_rev = PAD_GYRO_AXES_REV,
     .shadows = true,
     .coop_port = 47000,
+    .gfx_mods_enabled = false,
+    .gfx_mods_bypass = false,
+    .gfx_mods_preset = "Clarity_Serfrost.ini",
+    .gfx_depth_reversed = true,
+    .gfx_depth_upside_down = false,
+    .gfx_depth_far = 1000.0f,
 #ifdef __ANDROID__
     .show_fps = true,  // (the performance overlay, ui/perf_overlay.mm: on until turned off in the menu)
     .touch_controls = true,
@@ -446,6 +452,12 @@ void settings_load(void) {
         else if (!strcmp(key, "mods_order")) snprintf(g_settings.mods_order, sizeof g_settings.mods_order, "%s", val);
         else if (!strcmp(key, "mods_romfs_enabled")) g_settings.mods_romfs_enabled = atoi(val) != 0;
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
+        else if (!strcmp(key, "gfx_mods_enabled")) g_settings.gfx_mods_enabled = atoi(val) != 0;
+        else if (!strcmp(key, "gfx_mods_bypass")) g_settings.gfx_mods_bypass = atoi(val) != 0;
+        else if (!strcmp(key, "gfx_mods_preset")) snprintf(g_settings.gfx_mods_preset, sizeof g_settings.gfx_mods_preset, "%s", val);
+        else if (!strcmp(key, "gfx_depth_reversed")) g_settings.gfx_depth_reversed = atoi(val) != 0;
+        else if (!strcmp(key, "gfx_depth_upside_down")) g_settings.gfx_depth_upside_down = atoi(val) != 0;
+        else if (!strcmp(key, "gfx_depth_far")) { float v = (float)atof(val); if (v > 0.0f) g_settings.gfx_depth_far = v; }
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
     }
@@ -569,6 +581,10 @@ static void settings_save_locked(void) {
     fprintf(f, "map_pan_sens = %.2f\n", g_settings.map_pan_sens);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
     fprintf(f, "mods_order = %s\n", g_settings.mods_order);
+    fprintf(f, "gfx_mods_enabled = %d\ngfx_mods_bypass = %d\ngfx_mods_preset = %s\n",
+            g_settings.gfx_mods_enabled ? 1 : 0, g_settings.gfx_mods_bypass ? 1 : 0, g_settings.gfx_mods_preset);
+    fprintf(f, "gfx_depth_reversed = %d\ngfx_depth_upside_down = %d\ngfx_depth_far = %.1f\n",
+            g_settings.gfx_depth_reversed ? 1 : 0, g_settings.gfx_depth_upside_down ? 1 : 0, g_settings.gfx_depth_far);
     bind_settings_save(f);
     fclose(f);
 }

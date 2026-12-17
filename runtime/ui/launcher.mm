@@ -659,8 +659,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
 }
 
 // Video > Graphics Mods > Import Graphics Mod (.zip / .fx / .ini)
-static void vk_reshade_reload(void) {}
-static void vk_reshade_select_preset_by_name(const char *filename) { (void)filename; }
+extern "C" void vk_reshade_reload(void);
+extern "C" void vk_reshade_select_preset_by_name(const char *filename);
 static std::string g_gfx_mod_msg;
 void launcher_pick_graphics_mod(void) { android_call("pickGraphicsMod"); }
 std::string launcher_gfx_mod_import_msg(void) {
