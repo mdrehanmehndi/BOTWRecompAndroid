@@ -57,10 +57,10 @@ static const char *k_btn_names[25] = {
 static void set_ws_defaults(WidescreenConfig *c) {
     c->map_bottom_bar_y_offset = 0.0f;
     c->map_top_bar_y_offset = 0.0f;
-    c->map_backdrop_min_w = 1490.0f;
+    c->map_backdrop_min_w = 9999.0f;
     c->map_backdrop_min_h = 600.0f;
     c->dimmer_min_w = 1200.0f;
-    c->dimmer_min_h = 680.0f;
+    c->dimmer_min_h = 700.0f;
     c->dimmer_max_center_x = 40.0f;
     c->title_cover_min_w = 600.0f;
     c->title_cover_min_h = 480.0f;
@@ -305,6 +305,14 @@ static bool copy_file_if_diff(const char *src, const char *dst) {
     return true;
 }
 
+static bool is_backup_filename(const char *name) {
+    if (!name || !*name) return false;
+    size_t len = strlen(name);
+    if (len >= 4 && !strcmp(name + len - 4, ".bak")) return true;
+    if (len >= 7 && !strcmp(name + len - 7, ".broken")) return true;
+    return strstr(name, ".pre_") != NULL && len >= 4 && !strcmp(name + len - 4, "_bak");
+}
+
 static void sync_dir_override(const char *src_dir, const char *dst_dir, int depth) {
     if (depth > 8) return;
     DIR *d = opendir(src_dir);
@@ -315,6 +323,7 @@ static void sync_dir_override(const char *src_dir, const char *dst_dir, int dept
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (!strcmp(e->d_name, "libmain.so")) continue;
+        if (is_backup_filename(e->d_name)) continue;
         char sp[1100], dp[1100];
         snprintf(sp, sizeof sp, "%s/%s", src_dir, e->d_name);
         snprintf(dp, sizeof dp, "%s/%s", dst_dir, e->d_name);
@@ -338,7 +347,7 @@ static void prune_stale_dir(const char *src_dir, const char *dst_dir, int depth)
         snprintf(dp, sizeof dp, "%s/%s", dst_dir, e->d_name);
         struct stat ss, ds;
         if (lstat(dp, &ds) != 0) continue;
-        if (stat(sp, &ss) != 0) {
+        if (is_backup_filename(e->d_name) || stat(sp, &ss) != 0) {
             rm_rf(dp);
         } else if (S_ISDIR(ds.st_mode) && S_ISDIR(ss.st_mode)) {
             prune_stale_dir(sp, dp, depth + 1);
@@ -423,14 +432,34 @@ void config_hot_sync_hub(void) {
     snprintf(h_ini, sizeof h_ini, "%s/config/botwrecompandroid.ini", hub);
     snprintf(h_cloud, sizeof h_cloud, "%s/config/cloud_sync.json", hub);
 
+    const char *res_dir = getenv("LARECOMP_RES_DIR");
+    if (res_dir && *res_dir) {
+        char bsrc[1100];
+        if (access(h_ui, F_OK) != 0) {
+            snprintf(bsrc, sizeof bsrc, "%s/config/ui_hud.json", res_dir);
+            copy_file_if_diff(bsrc, h_ui);
+        }
+        if (access(h_ws, F_OK) != 0) {
+            snprintf(bsrc, sizeof bsrc, "%s/config/widescreen.json", res_dir);
+            copy_file_if_diff(bsrc, h_ws);
+        }
+        if (access(h_cloud, F_OK) != 0) {
+            snprintf(bsrc, sizeof bsrc, "%s/config/cloud_sync.json", res_dir);
+            copy_file_if_diff(bsrc, h_cloud);
+        }
+    }
     write_ui_defaults_if_missing(h_ui, &udef);
     write_ws_defaults_if_missing(h_ws, &wdef);
     write_cloud_defaults_if_missing(h_cloud);
     copy_file_if_diff(h_ui, "config/ui_hud.json");
     copy_file_if_diff(h_ws, "config/widescreen.json");
     copy_file_if_diff(h_cloud, "config/cloud_sync.json");
-    if (access(h_ini, R_OK) == 0) copy_file_if_diff(h_ini, "botwrecompandroid.ini");
-    else if (access("botwrecompandroid.ini", R_OK) == 0) copy_file_if_diff("botwrecompandroid.ini", h_ini);
+    // App-storage botwrecompandroid.ini is authoritative so setup/mode flags are never clobbered by stale hub copies
+    if (access("botwrecompandroid.ini", F_OK) != 0) {
+        if (access(h_ini, R_OK) == 0) copy_file_if_diff(h_ini, "botwrecompandroid.ini");
+    } else if (access("botwrecompandroid.ini", R_OK) == 0) {
+        copy_file_if_diff("botwrecompandroid.ini", h_ini);
+    }
 
     snprintf(sub, sizeof sub, "%s/reshade", hub);
     sync_dir_override(sub, "reshade", 0);
@@ -528,7 +557,7 @@ void config_hot_reload(void) {
     if (wjson) {
         json_float(wjson, "map_bottom_bar_y_offset", &ws.map_bottom_bar_y_offset, -120.0f, 120.0f);
         json_float(wjson, "map_top_bar_y_offset", &ws.map_top_bar_y_offset, -100.0f, 100.0f);
-        json_float(wjson, "map_backdrop_min_w", &ws.map_backdrop_min_w, 600.0f, 3000.0f);
+        json_float(wjson, "map_backdrop_min_w", &ws.map_backdrop_min_w, 600.0f, 20000.0f);
         json_float(wjson, "map_backdrop_min_h", &ws.map_backdrop_min_h, 300.0f, 2000.0f);
         json_float(wjson, "dimmer_min_w", &ws.dimmer_min_w, 600.0f, 3000.0f);
         json_float(wjson, "dimmer_min_h", &ws.dimmer_min_h, 300.0f, 2000.0f);

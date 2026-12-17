@@ -83,6 +83,7 @@ void native_thread_end(void) {
     pthread_mutex_unlock(&tab_lock);
 }
 
+void guest_call(Cpu *c, uint64_t addr);
 void native_call(Cpu *c, uint64_t addr) {
     native_bind(c);
     uint64_t lr = c->x[30];
@@ -254,6 +255,15 @@ static int fix_vfr(Cpu *c) {
     eui_sync_rune_shortcut_hide();
     native_bow_equip_tick(c);
     return 0;
+}
+
+__attribute__((visibility("default"))) void rt_vfr_frame_tick_190(Cpu *c) {
+    if (g_game_version != 190 || !MAIN_BASE || !c) return;
+    eui_sync_rune_shortcut_hide();
+    native_hud_truth_tick(c);
+    native_rune_shortcut_sync_tick(c);
+    eui_sync_rune_shortcut_hide();
+    native_bow_equip_tick(c);
 }
 // 1.6.0 (tools/patches.py, the same sites): vsync wait & VFR update
 static int fix_frame_wait_160(Cpu *c) { (void)c; return rt_frame_wait() ? 1 : 0; }
@@ -1047,9 +1057,9 @@ static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t ro
                 *ph = fmaxf(960.0f, 720.0f / fminf(1.0f, g) + 240.0f);
             }
         }
-        // Compendium (sid 33): hide unused bottom-right sensor-off icon & position < > arrows outside outer columns universally
-        if (sid == 33) {
-            if (!strcmp(pnm, "N_MapPos_00") || !strcmp(pnm, "Pa_SensorIcon_00")) {
+        // Album (sid 32) & Compendium (sid 33): hide unused sensor icon (33) & position < > arrows outside outer columns universally
+        if (sid == 33 || sid == 32) {
+            if (sid == 33 && (!strcmp(pnm, "N_MapPos_00") || !strcmp(pnm, "Pa_SensorIcon_00"))) {
                 *fl &= (uint8_t)~1u;
                 *al = 0;
                 *ga = 0;
@@ -1423,8 +1433,8 @@ static void eui_sync_pause_and_link_yaw(void) {
             }
         }
         dt_native_set_comp_cat(ccat_val);
-        // Sync Compendium Sensor+ mode, Detail Card state, entry-registered targetability, and clear 0x1e2bc50 on tab jump
-        int c_sensor = 0, c_detail = 0, s_lock = 0, has_sp = 0, c_can_tgt = 0;
+        // Sync Compendium Sensor+ mode, Detail Card state (33 & Album 32), entry-registered targetability, and clear 0x1e2bc50 on tab jump
+        int c_sensor = 0, c_detail = 0, a_detail = 0, s_lock = 0, has_sp = 0, c_can_tgt = 0;
         if (g_game_version == 190 && MAIN_BASE) {
             extern int dt_native_peek_slate_target(void), dt_native_peek_pause_target(void);
             uint64_t pb_mode_addr = MAIN_BASE + 0x1e2bc50ull;
@@ -1497,8 +1507,8 @@ static void eui_sync_pause_and_link_yaw(void) {
                 }
             }
         }
-        extern void dt_native_sync_slate_flags_internal(int cs, int cd, int sl, int sp, int ct);
-        dt_native_sync_slate_flags_internal(c_sensor, c_detail, s_lock, has_sp, has_sp && c_can_tgt ? 1 : 0);
+        extern void dt_native_sync_slate_flags_internal(int cs, int cd, int ad, int sl, int sp, int ct);
+        dt_native_sync_slate_flags_internal(c_sensor, c_detail, a_detail, s_lock, has_sp, has_sp && c_can_tgt ? 1 : 0);
     }
     bool pause_up = framepace_screen_active_190(46) || framepace_screen_active_190(47);
     // Native blurred gameplay snapshot preserved (do not hide N_Capture_00)
@@ -2207,7 +2217,7 @@ static int fix_sc_draw_190(Cpu *c) {
                                         char n2[32];
                                         eui_find_pane_name(p2, n2);
                                         if (!strcmp(n2, "N_Capture_00") || !strcmp(n2, "N_Capture_01") || !strcmp(n2, "N_Cut_01")) {
-                                            if (non_16_9) {
+                                            if (false) {
                                                 *(uint8_t *)(uintptr_t)(p2 + 0x58) &= (uint8_t)~1u;
                                                 *(uint8_t *)(uintptr_t)(p2 + 0x59) = 0;
                                                 *(uint8_t *)(uintptr_t)(p2 + 0x5a) = 0;
@@ -2353,7 +2363,7 @@ static void native_hud_truth_tick(Cpu *c) {
                         Cpu saved = *c;
                         c->x[0] = mc_mgr;
                         c->x[1] = pa;
-                        native_call(c, a_is_mcz);
+                        guest_call(c, a_is_mcz);
                         riding_bike = (int)(c->x[0] & 1u);
                         *c = saved;
                     }
@@ -2574,7 +2584,7 @@ static void native_rune_shortcut_sync_tick(Cpu *c) {
             Cpu saved = *c;
             c->x[0] = scr;
             c->x[1] = (uint64_t)target_li;
-            native_call(c, a_on_select);
+            guest_call(c, a_on_select);
             *c = saved;
         }
         custom_hud_wheel_mark_synced(want);
@@ -2603,15 +2613,15 @@ static void native_bow_equip_tick(Cpu *c) {
 
     Cpu saved = *c;
     c->x[0] = pinfo;
-    native_call(c, a_get_p);
+    guest_call(c, a_get_p);
     uint64_t pa = c->x[0];
     if (pa >= GUEST_LO && pa + 0x2600 < GUEST_HI) {
         c->x[0] = pa;
-        native_call(c, a_can_bow);
+        guest_call(c, a_can_bow);
         if ((int32_t)c->x[0] != 0) {
             c->x[0] = pa;
             c->x[1] = 3;  // Slot 3 = "Bow": pulls equipped bow into hand without firing/consuming an arrow
-            native_call(c, a_set_slot);
+            guest_call(c, a_set_slot);
             LOG("[hud-native] Bow-in-hand switch applied cleanly (pa=%llx)\n", (unsigned long long)pa);
         }
     }
@@ -2699,25 +2709,35 @@ static _Atomic int      g_map_cursor_free_flag = 0;
 
 static _Atomic int      g_comp_sensor_mode_flag = 0;
 static _Atomic int      g_comp_detail_open_flag = 0;
+static _Atomic int      g_album_detail_open_flag = 0;
 static _Atomic int      g_slate_tabs_locked_flag = 0;
 static _Atomic int      g_has_sensor_plus_flag = 0;
 static _Atomic int      g_comp_can_target_flag = 0;
 static _Atomic int      g_comp_page_step_req = 0;
+static _Atomic int      g_album_page_step_req = 0;
+_Atomic int             g_native_title_pack_mode = 0;
 
-void dt_native_sync_slate_flags_internal(int cs, int cd, int sl, int sp, int ct) {
+int native_title_pack_mode(void) { return atomic_load_explicit(&g_native_title_pack_mode, memory_order_acquire); }
+
+void dt_native_sync_slate_flags_internal(int cs, int cd, int ad, int sl, int sp, int ct) {
     atomic_store_explicit(&g_comp_sensor_mode_flag, cs, memory_order_release);
     atomic_store_explicit(&g_comp_detail_open_flag, cd, memory_order_release);
+    atomic_store_explicit(&g_album_detail_open_flag, ad, memory_order_release);
     atomic_store_explicit(&g_slate_tabs_locked_flag, sl, memory_order_release);
     atomic_store_explicit(&g_has_sensor_plus_flag, sp, memory_order_release);
     atomic_store_explicit(&g_comp_can_target_flag, ct, memory_order_release);
 }
 bool dt_native_comp_sensor_mode(void)  { return atomic_load_explicit(&g_comp_sensor_mode_flag, memory_order_acquire) != 0; }
 bool dt_native_comp_detail_open(void)  { return atomic_load_explicit(&g_comp_detail_open_flag, memory_order_acquire) != 0; }
+bool dt_native_album_detail_open(void) { return atomic_load_explicit(&g_album_detail_open_flag, memory_order_acquire) != 0; }
 bool dt_native_slate_tabs_locked(void) { return atomic_load_explicit(&g_slate_tabs_locked_flag, memory_order_acquire) != 0; }
 bool dt_native_has_sensor_plus(void)   { return atomic_load_explicit(&g_has_sensor_plus_flag, memory_order_acquire) != 0; }
 bool dt_native_comp_can_target(void)   { return atomic_load_explicit(&g_comp_can_target_flag, memory_order_acquire) != 0; }
 void dt_native_comp_page_step(int dir) {
     if (dir != 0) atomic_store_explicit(&g_comp_page_step_req, dir > 0 ? 1 : -1, memory_order_release);
+}
+void dt_native_album_page_step(int dir) {
+    if (dir != 0) atomic_store_explicit(&g_album_page_step_req, dir > 0 ? 1 : -1, memory_order_release);
 }
 
 void dt_native_map_request_tap(float ux, float uy) {
@@ -2762,7 +2782,7 @@ static bool map_jump_to_190(Cpu *c, uint64_t map_mgr, float new_mx, float new_my
     c->sp = sp_pos;
     c->x[0] = map_mgr;
     c->x[1] = sp_pos;
-    native_call(c, a_jump);
+    guest_call(c, a_jump);
     *c = saved;
     return true;
 }
@@ -2778,7 +2798,7 @@ static bool map_icon_selectable_190(Cpu *c, uint64_t icon) {
     Cpu saved = *c;
     c->x[0] = h;
     c->x[1] = MAIN_BASE + 0x1e19248ull;
-    native_call(c, fn);
+    guest_call(c, fn);
     bool sel = (c->x[0] & 1u) != 0;
     *c = saved;
     return sel;
@@ -2840,13 +2860,13 @@ static bool map_scan_nearest_icon_190(Cpu *c, uint64_t map_mgr, float ref_x, flo
     return found;
 }
 
-static void comp_apply_page_step_190(Cpu *c, uint64_t scr) {
-    int step = atomic_exchange_explicit(&g_comp_page_step_req, 0, memory_order_acq_rel);
+static void grid_apply_page_step_190(Cpu *c, uint64_t scr, _Atomic int *req_ptr, bool detail_open, uint64_t gctrl_off) {
+    int step = atomic_exchange_explicit(req_ptr, 0, memory_order_acq_rel);
     if (step == 0 || !c || g_game_version != 190 || !MAIN_BASE) return;
-    if (dt_native_comp_detail_open()) return;
-    if (scr < GUEST_LO || scr + 0x3680 >= GUEST_HI) return;
+    if (detail_open) return;
+    if (scr < GUEST_LO || scr + gctrl_off + 8 >= GUEST_HI) return;
     if (*(const uint8_t *)(uintptr_t)(scr + 0xfe) != 2u) return;
-    uint64_t gctrl = *(const uint64_t *)(uintptr_t)(scr + 0x3670);
+    uint64_t gctrl = *(const uint64_t *)(uintptr_t)(scr + gctrl_off);
     if (gctrl < GUEST_LO || gctrl + 0x320 >= GUEST_HI) return;
     uint64_t fn = MAIN_BASE + (step > 0 ? 0xd6c624ull : 0xd6c730ull);
     uint32_t exp = (step > 0) ? 0xa9be7bfdu : 0xf9414808u;
@@ -2854,7 +2874,7 @@ static void comp_apply_page_step_190(Cpu *c, uint64_t scr) {
     if (*(const uint32_t *)(uintptr_t)fn != exp) return;
     Cpu saved = *c;
     c->x[0] = gctrl;
-    native_call(c, fn);
+    guest_call(c, fn);
     *c = saved;
 }
 
@@ -3309,7 +3329,8 @@ static int fix_eui_hit_190(Cpu *c) {
         }
     }
     if (sid == 42 && map_free_now) return 0;
-    if (sid == 33) comp_apply_page_step_190(c, scr);
+    if (sid == 33) grid_apply_page_step_190(c, scr, &g_comp_page_step_req, dt_native_comp_detail_open(), 0x3670);
+    if (sid == 32) grid_apply_page_step_190(c, scr, &g_album_page_step_req, dt_native_album_detail_open(), 0x3650);
 
     float ux = 0.0f, uy = 0.0f;
     int hold = 0, trig = 0, rel = 0;
@@ -3371,10 +3392,11 @@ static int fix_eui_hit_190(Cpu *c) {
                     mode = 0;
                 if (sid == 33 && !is_b4 && cy >= 225.0f && cy <= 275.0f && (bx1 - bx0) <= 44.0f && (by1 - by0) <= 44.0f)
                     mode = 0;
-                // Compendium(33): ignore peeking off-screen column cards behind < > scroll arrows (x=+-540..+-695)
-                if (sid == 33 && fabsf(cx) > 535.0f && cy >= -230.0f && cy <= 210.0f)
+                // Album(32) & Compendium(33): ignore peeking off-screen column cards behind < > scroll arrows (x=+-540..+-695)
+                bool slate_grid_open = (sid == 33) || (sid == 32 && !dt_native_album_detail_open());
+                if (slate_grid_open && fabsf(cx) > 535.0f && cy >= -255.0f && cy <= 255.0f)
                     mode = 0;
-                if (sid == 33 && fabsf(ux) >= 540.0f && uy >= -190.0f && uy <= 155.0f)
+                if (slate_grid_open && fabsf(ux) >= 540.0f && uy >= -190.0f && uy <= 155.0f)
                     mode = 0;
                 if (sid == 20 && !is_b4 && cy >= 265.0f && cy <= 320.0f && (bx1 - bx0) <= 44.0f && (by1 - by0) <= 44.0f)
                     mode = 0;
@@ -3663,6 +3685,38 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 
+__attribute__((visibility("default"))) int rt_hook_eui_hit(Cpu *c) {
+    uint64_t saved_fn = c->x[8];
+    uint64_t hitmgr = c->x[0];
+    uint64_t real_vt = 0;
+    if (hitmgr >= GUEST_LO && hitmgr + 8 < GUEST_HI) {
+        uint64_t vt = *(const uint64_t *)(uintptr_t)hitmgr;
+        if (vt >= GUEST_LO && vt + 0x18 < GUEST_HI) {
+            real_vt = vt;
+            c->x[8] = vt;
+        }
+    }
+    int r = fix_eui_hit_190(c);
+    if (!r || (real_vt && c->x[8] == real_vt)) c->x[8] = saved_fn;
+    return r;
+}
+#define RT_HOOK_EXP(name, fn_call) \
+    __attribute__((visibility("default"))) int name(Cpu *c) { return fn_call(c); }
+RT_HOOK_EXP(rt_hook_slate_tab, fix_slate_tab_190)
+RT_HOOK_EXP(rt_hook_pause_open_tab, fix_pause_open_tab_190)
+RT_HOOK_EXP(rt_hook_pause_tab_switch, fix_pause_tab_switch_190)
+RT_HOOK_EXP(rt_hook_pause_tab_snap, fix_pause_tab_snap_190)
+RT_HOOK_EXP(rt_hook_eui_force_slate_hit, fix_eui_force_slate_hit_190)
+RT_HOOK_EXP(rt_hook_eui_bypass_hid, fix_eui_bypass_hid_190)
+RT_HOOK_EXP(rt_hook_opt_decide, fix_opt_decide_190)
+RT_HOOK_EXP(rt_hook_catgrid_update, fix_catgrid_update_190)
+RT_HOOK_EXP(rt_hook_base_eui_bypass_hid, fix_base_eui_bypass_hid_190)
+RT_HOOK_EXP(rt_hook_base_eui_hit, fix_base_eui_hit_190)
+RT_HOOK_EXP(rt_hook_pause_null_item, fix_pause_null_item_190)
+RT_HOOK_EXP(rt_hook_sc_draw, fix_sc_draw_190)
+RT_HOOK_EXP(rt_hook_sc_draw_skip_children, fix_sc_draw_skip_children_190)
+#undef RT_HOOK_EXP
+
 static uint64_t stub_fix(uint32_t *s, uint64_t at, uint64_t site, uint32_t id, uint32_t orig, uint64_t alt) {
     const uint32_t pop[3] = {enc_ldp(16, 17, SP, 0), enc_ldr(30, SP, 16), 0x9100C3FFu};  // (the frame back, add sp #48)
     s[0] = 0xD100C3FFu;                         // sub sp, sp, #48
@@ -3846,4 +3900,21 @@ void native_prepare(void) {}
 void native_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 void native_thread_end(void) {}
 uint64_t native_ticks(void) { return 0; }
+void rt_vfr_frame_tick_190(Cpu *c) { (void)c; }
+#define RT_HOOK_STUB(name) int name(Cpu *c) { (void)c; return 0; }
+RT_HOOK_STUB(rt_hook_eui_hit)
+RT_HOOK_STUB(rt_hook_slate_tab)
+RT_HOOK_STUB(rt_hook_pause_open_tab)
+RT_HOOK_STUB(rt_hook_pause_tab_switch)
+RT_HOOK_STUB(rt_hook_pause_tab_snap)
+RT_HOOK_STUB(rt_hook_eui_force_slate_hit)
+RT_HOOK_STUB(rt_hook_eui_bypass_hid)
+RT_HOOK_STUB(rt_hook_opt_decide)
+RT_HOOK_STUB(rt_hook_catgrid_update)
+RT_HOOK_STUB(rt_hook_base_eui_bypass_hid)
+RT_HOOK_STUB(rt_hook_base_eui_hit)
+RT_HOOK_STUB(rt_hook_pause_null_item)
+RT_HOOK_STUB(rt_hook_sc_draw)
+RT_HOOK_STUB(rt_hook_sc_draw_skip_children)
+#undef RT_HOOK_STUB
 #endif

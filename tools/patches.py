@@ -99,6 +99,10 @@ def _frame_wait_182(gen, a):
 def _vfr_ratio_182(gen, a):
     w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
     assert w == 0xb9407a68, hex(w)  # ldr w8, [x19, #0x78]
+    if gen.nso.build_id.startswith(BUILD_1_9_0):
+        return ('{ extern void rt_vfr_update(uint64_t); extern void rt_vfr_frame_tick_190(Cpu *); '
+                'rt_vfr_update(c->x[19]); rt_vfr_frame_tick_190(c); c->x[8] = LD32(c->x[19] + 0x78); }'
+                f'  /* {a:#x}: ldr w8, [x19, #0x78] (VFR + HUD/touch sync; tools/patches.py) */')
     return ('{ extern void rt_vfr_update(uint64_t); rt_vfr_update(c->x[19]); c->x[8] = LD32(c->x[19] + 0x78); }'
             f'  /* {a:#x}: ldr w8, [x19, #0x78] (VFR: interval ratio; tools/patches.py) */')
 
@@ -354,6 +358,138 @@ CAMERA_SITES = {  # name: (1.9.0, 1.8.2) - runtime/native.c has the same table
 for _a190, _a182, _f in CAMERA_SITES.values():
     PATCHES_190[_a190] = _f
     PATCHES_182[_a182] = _f
+
+
+# Unified Recompiled+Native UI, direct-touch, HUD & co-op hooks for BOTW v1.9.0 (matching runtime/native.c fixes[]).
+def _coop_lookat_190(gen, a):
+    assert _w(gen, a) == 0x2d470801, hex(_w(gen, a))  # ldp s1, s2, [x0, #0x38]
+    return ('{ extern void rt_coop_lookat(uint64_t); rt_coop_lookat(c->x[0]); '
+            'c->v[1] = LD32(c->x[0] + 0x38ull); c->v[2] = LD32(c->x[0] + 0x3cull); }'
+            f'  /* {a:#x}: ldp s1, s2, [x0, #0x38] (co-op lookat; tools/patches.py) */')
+
+
+def _eui_force_slate_hit_190(gen, a):
+    assert _w(gen, a) == 0xf9401108, hex(_w(gen, a))  # ldr x8, [x8, #0x20]
+    return ('{ extern int rt_hook_eui_force_slate_hit(Cpu *); '
+            'if (rt_hook_eui_force_slate_hit(c)) goto L_7000e45ee8; '
+            'c->x[8] = LD64(c->x[8] + 0x20ull); }'
+            f'  /* {a:#x}: ldr x8, [x8, #0x20] (slate/shop/talk direct touch; tools/patches.py) */')
+
+
+def _eui_bypass_hid_190(gen, a):
+    assert _w(gen, a) == 0x39441268, hex(_w(gen, a))  # ldrb w8, [x19, #0x104]
+    return ('{ extern int rt_hook_eui_bypass_hid(Cpu *); '
+            'if (rt_hook_eui_bypass_hid(c)) goto L_7000e45ee8; '
+            'c->x[8] = LD8(c->x[19] + 0x104ull); }'
+            f'  /* {a:#x}: ldrb w8, [x19, #0x104] (bypass Switch HID touch; tools/patches.py) */')
+
+
+def _eui_hit_190(gen, a):
+    assert _w(gen, a) == 0x2a1f03e4, hex(_w(gen, a))  # mov w4, wzr (right before 0x7000e45f04: blr x8)
+    return ('{ extern int rt_hook_eui_hit(Cpu *); '
+            'if (!rt_hook_eui_hit(c)) c->x[4] = 0; }'
+            f'  /* {a:#x}: mov w4, wzr (direct touch EUI calcHit; tools/patches.py) */')
+
+
+def _slate_tab_190(gen, a):
+    assert _w(gen, a) == 0x3940d008, hex(_w(gen, a))  # ldrb w8, [x0, #0x34]
+    return ('{ extern int rt_hook_slate_tab(Cpu *); rt_hook_slate_tab(c); '
+            'c->x[8] = LD8(c->x[0] + 0x34ull); }'
+            f'  /* {a:#x}: ldrb w8, [x0, #0x34] (slate direct tab; tools/patches.py) */')
+
+
+def _pause_open_tab_190(gen, a):
+    assert _w(gen, a) == 0xb97a4a68, hex(_w(gen, a))  # ldr w8, [x19, #0x3a48]
+    return ('{ extern int rt_hook_pause_open_tab(Cpu *); rt_hook_pause_open_tab(c); '
+            'c->x[8] = (uint64_t)(uint32_t)LD32(c->x[19] + 0x3a48ull); }'
+            f'  /* {a:#x}: ldr w8, [x19, #0x3a48] (pause open direct tab; tools/patches.py) */')
+
+
+def _pause_tab_switch_190(gen, a):
+    assert _w(gen, a) == 0xb97a4e62, hex(_w(gen, a))  # ldr w2, [x19, #0x3a4c]
+    return ('{ extern int rt_hook_pause_tab_switch(Cpu *); rt_hook_pause_tab_switch(c); '
+            'c->x[2] = (uint64_t)(uint32_t)LD32(c->x[19] + 0x3a4cull); }'
+            f'  /* {a:#x}: ldr w2, [x19, #0x3a4c] (pause in-menu tab switch; tools/patches.py) */')
+
+
+def _pause_tab_snap_190(gen, a):
+    assert _w(gen, a) == 0xa8c37bfd, hex(_w(gen, a))  # ldp x29, x30, [sp], #0x30
+    return ('{ extern int rt_hook_pause_tab_snap(Cpu *); rt_hook_pause_tab_snap(c); '
+            'c->x[29] = LD64(c->sp); c->x[30] = LD64(c->sp + 8ull); c->sp += 0x30ull; }'
+            f'  /* {a:#x}: ldp x29, x30, [sp], #0x30 (pause instant tab snap; tools/patches.py) */')
+
+
+def _opt_decide_190(gen, a):
+    assert _w(gen, a) == 0xb976b008, hex(_w(gen, a))  # ldr w8, [x0, #0x36b0]
+    return ('{ extern int rt_hook_opt_decide(Cpu *); rt_hook_opt_decide(c); '
+            'c->x[8] = (uint64_t)(uint32_t)LD32(c->x[0] + 0x36b0ull); }'
+            f'  /* {a:#x}: ldr w8, [x0, #0x36b0] (options decide; tools/patches.py) */')
+
+
+def _catgrid_update_190(gen, a):
+    assert _w(gen, a) == 0x14000001, hex(_w(gen, a))  # b 0x7000d6d9c0
+    return ('{ extern int rt_hook_catgrid_update(Cpu *); '
+            'c->pc = rt_hook_catgrid_update(c) ? 0x7000d6c244ull : 0x7000d6d9c0ull; '
+            '__attribute__((musttail)) return rt_dispatch(c); }'
+            f'  /* {a:#x}: b 0x7000d6d9c0 (CategoryGrid 1-frame jump; tools/patches.py) */')
+
+
+def _base_eui_bypass_hid_190(gen, a):
+    assert _w(gen, a) == 0x39441268, hex(_w(gen, a))  # ldrb w8, [x19, #0x104]
+    return ('{ extern int rt_hook_base_eui_bypass_hid(Cpu *); '
+            'if (rt_hook_base_eui_bypass_hid(c)) goto L_70013ec234; '
+            'c->x[8] = LD8(c->x[19] + 0x104ull); }'
+            f'  /* {a:#x}: ldrb w8, [x19, #0x104] (dialog choice bypass HID; tools/patches.py) */')
+
+
+def _base_eui_hit_190(gen, a):
+    assert _w(gen, a) == 0xf9400905, hex(_w(gen, a))  # ldr x5, [x8, #0x10]
+    return ('{ extern int rt_hook_base_eui_hit(Cpu *); '
+            'if (rt_hook_base_eui_hit(c)) { '
+            'c->x[19] = LD64(c->sp + 0x20ull); c->x[29] = LD64(c->sp + 0x10ull); '
+            'c->x[30] = LD64(c->sp + 0x18ull); c->sp += 0x30ull; '
+            'c->pc = c->x[8]; __attribute__((musttail)) return rt_dispatch(c); } '
+            'c->x[5] = LD64(c->x[8] + 0x10ull); }'
+            f'  /* {a:#x}: ldr x5, [x8, #0x10] (dialog choice direct touch; tools/patches.py) */')
+
+
+def _pause_null_item_190(gen, a):
+    assert _w(gen, a) == 0xf95b2679, hex(_w(gen, a))  # ldr x25, [x19, #0x3648]
+    return ('{ extern int rt_hook_pause_null_item(Cpu *); '
+            'if (rt_hook_pause_null_item(c)) goto L_7000e3f5c4; '
+            'c->x[25] = LD64(c->x[19] + 0x3648ull); }'
+            f'  /* {a:#x}: ldr x25, [x19, #0x3648] (PauseMenu null PouchItem guard; tools/patches.py) */')
+
+
+def _sc_draw_190(gen, a):
+    assert _w(gen, a) == 0xa9bd7bfd, hex(_w(gen, a))  # stp x29, x30, [sp, #-0x30]!
+    return ('{ extern int rt_hook_sc_draw(Cpu *); rt_hook_sc_draw(c); '
+            'uint64_t ea = c->sp - 0x30ull; ST64(ea, c->x[29]); ST64(ea + 8ull, c->x[30]); c->sp = ea; }'
+            f'  /* {a:#x}: stp x29, x30, [sp, #-0x30]! (Screen::draw HUD/layout fixes; tools/patches.py) */')
+
+
+def _sc_draw_skip_children_190(gen, a):
+    assert _w(gen, a) == 0xb9826a88, hex(_w(gen, a))  # ldrsw x8, [x20, #0x268]
+    return ('{ extern int rt_hook_sc_draw_skip_children(Cpu *); '
+            'if (!rt_hook_sc_draw_skip_children(c)) c->x[8] = (uint64_t)(int64_t)(int32_t)LD32(c->x[20] + 0x268ull); }'
+            f'  /* {a:#x}: ldrsw x8, [x20, #0x268] (Screen::draw skip child panes; tools/patches.py) */')
+
+
+PATCHES_190[0x7000eb2d5c] = _coop_lookat_190
+PATCHES_190[0x7000e45e8c] = _eui_force_slate_hit_190
+PATCHES_190[0x7000e45e98] = _eui_bypass_hid_190
+PATCHES_190[0x7000e45f00] = _eui_hit_190
+PATCHES_190[0x7000d78978] = _slate_tab_190
+PATCHES_190[0x7000e3a8b4] = _pause_open_tab_190
+PATCHES_190[0x7000e4197c] = _pause_tab_switch_190
+PATCHES_190[0x7000e3fd68] = _pause_tab_snap_190
+PATCHES_190[0x7000e30668] = _opt_decide_190
+PATCHES_190[0x7000d6d9bc] = _catgrid_update_190
+PATCHES_190[0x70013ec1f0] = _base_eui_bypass_hid_190
+PATCHES_190[0x70013ec21c] = _base_eui_hit_190
+PATCHES_190[0x7000e3f4e0] = _pause_null_item_190
+PATCHES_190[0x70013ed3ac] = _sc_draw_190
+PATCHES_190[0x70013ed3d0] = _sc_draw_skip_children_190
 
 
 def patches_for(build_id):

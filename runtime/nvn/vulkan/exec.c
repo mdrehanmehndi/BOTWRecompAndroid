@@ -3163,20 +3163,24 @@ static VkRect2D scissor_rect(void) {
                              !framepace_screen_active_190(46) && !framepace_screen_active_190(44);
         bool comp_arrow_unclip = false;
         bool comp_clip_554 = false;
-        if (g_game_version >= 190 && framepace_screen_active_190(33) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x80) {
+        extern bool dt_native_album_detail_open(void);
+        bool comp_grid_on = (g_game_version >= 190) && framepace_screen_active_190(33);
+        bool album_grid_on = (g_game_version >= 190) && framepace_screen_active_190(32) && !dt_native_album_detail_open();
+        if ((comp_grid_on || album_grid_on) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x80) {
             const float *uf = (const float *)(uintptr_t)st.ubuf[0][0].addr;
+            float ay = comp_grid_on ? -16.0f : 0.0f;
             if (st.ubuf[0][0].size >= 0x230 && uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0) {
                 bool is_arrow_quad =
                     ((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
                      (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
-                    fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] + 16.0f) < 6.0f;
+                    fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] - ay) < 6.0f;
                 if (is_arrow_quad)
                     comp_arrow_unclip = true;
-                else if (uf[132] < 750.0f && uf[23] >= -265.0f && uf[23] <= 232.0f)
+                else if (uf[132] < 750.0f && uf[23] >= -265.0f && uf[23] <= 255.0f)
                     comp_clip_554 = true;
             } else if (uf[15] > 1.0f && uf[0] > 0.0f) {
                 float ly_t = uf[7] / uf[15] * 360.0f;
-                if (isfinite(ly_t) && ly_t >= -265.0f && ly_t <= 232.0f)
+                if (isfinite(ly_t) && ly_t >= -265.0f && ly_t <= 255.0f)
                     comp_clip_554 = true;
             }
         }
@@ -3199,8 +3203,9 @@ static VkRect2D scissor_rect(void) {
         } else if (t0 && sw > 0 && sh > 0 && g < 0.999f && widescreen_ui_centred() && widescreen_in_menu() &&
                    vk_texture_scale_group(t0) == RS_OUT) {
             int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
-            if (y <= b0 + 28) { sh += y; y = 0; }
-            if (y + sh >= b1 - 28) { sh = h - y; }
+            int pad = widescreen_map_open(g) ? 64 : 28;
+            if (y <= b0 + pad) { sh += y; y = 0; }
+            if (y + sh >= b1 - pad) { sh = h - y; }
         }
         if (t0 && comp_clip_554 && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
             vk_texture_scale_group(t0) == RS_OUT) {
@@ -5865,7 +5870,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                     if (top_band || bot_band) e_need = 360.0f / g - (top_band ? y_hi : -y_lo);
                     if (pane && (adapted || fixed) && (is_backdrop || is_cover)) {
                         panefix_log(is_cover ? "tall-full-cover" : "tall-backdrop", f);
-                        if (is_cover && !widescreen_in_menu()) {
+                        if (is_cover && !sc_vign_t && !widescreen_in_menu()) {
                             extern void widescreen_band_seen(void);
                             widescreen_band_seen();
                         }
@@ -6131,7 +6136,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                        (full_width_pane(f) || is_scaled_full)) {
                 panefix_log("full-width", f);
                 extern void widescreen_band_seen(void);  // (a screen of its own: the HUD stays put, widescreen_hud_shift)
-                widescreen_band_seen();
+                if (!is_sc_vign_w) widescreen_band_seen();
                 // A pane as wide as the layout, about its middle (the Game Over screen's black, a menu's dimming, a
                 // loading screen's band) covers the widened screen, not only its middle 16:9 part (the world showed at
                 // the sides, 2026-10-28), at any scale (the Game Over fade animates it)
@@ -10381,10 +10386,32 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     float ssx, ssy, dsx, dsy;
     renderer_texture_scale(st_, &ssx, &ssy);
     renderer_texture_scale(dt, &dsx, &dsy);
-    int sx0 = (int)lroundf(sr[0] * ssx), sy0 = (int)lroundf(sr[1] * ssy);
+    extern bool widescreen_ui_centred(void);
+    bool centered_ui_crop = widescreen_ui_centred() &&
+                            vk_texture_scale_group(st_) == RS_OUT &&
+                            vk_texture_scale_group(dt) == RS_NONE &&
+                            fabsf(ssx - ssy) > 0.005f * fmaxf(ssx, ssy) &&
+                            sr[3] > 0 && sr[4] > 0 &&
+                            (sr[3] < (int)st_->width - 2 || sr[4] < (int)st_->height - 2);
+    int sx0, sy0, sw, sh;
+    if (centered_ui_crop) {
+        float u = fminf(ssx, ssy);
+        float ox = 0.5f * ((float)s->width - (float)st_->width * u);
+        float oy = 0.5f * ((float)s->height - (float)st_->height * u);
+        sx0 = (int)lroundf(ox + sr[0] * u);
+        sy0 = (int)lroundf(oy + sr[1] * u);
+        sw  = (int)lroundf(sr[3] * u);
+        sh  = (int)lroundf(sr[4] * u);
+    } else {
+        sx0 = (int)lroundf(sr[0] * ssx);
+        sy0 = (int)lroundf(sr[1] * ssy);
+        sw  = sr[3] ? (int)lroundf(sr[3] * ssx) : (int)s->width;
+        sh  = sr[4] ? (int)lroundf(sr[4] * ssy) : (int)s->height;
+    }
     int dx0 = (int)lroundf(dr[0] * dsx), dy0 = (int)lroundf(dr[1] * dsy);
-    int sw = sr[3] ? (int)lroundf(sr[3] * ssx) : (int)s->width, sh = sr[4] ? (int)lroundf(sr[4] * ssy) : (int)s->height;
     int dw = dr[3] ? (int)lroundf(dr[3] * dsx) : (int)d->width, dh = dr[4] ? (int)lroundf(dr[4] * dsy) : (int)d->height;
+    if (sx0 < 0) { sw += sx0; sx0 = 0; }
+    if (sy0 < 0) { sh += sy0; sy0 = 0; }
     uint32_t slv = src->has_view && (src->view.setmask & 1) ? src->view.base_level : 0;
     uint32_t dlv = dst->has_view && (dst->view.setmask & 1) ? dst->view.base_level : 0;
     uint32_t sly = src->has_view && (src->view.setmask & 2) ? src->view.min_layer : 0;
@@ -10462,7 +10489,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
                       .srcOffsets = {{sx0, sy0, 0}, {sx0 + sw, sy0 + sh, 1}},
                       .dstSubresource = {depth ? (da & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : da) : da, dlv, dly, 1},
                       .dstOffsets = {{dx0, dy0, 0}, {dx0 + dw, dy0 + dh, 1}}};
-    bool linear = (flags & 1) && !depth && !rt_kind(st_->format) && vk_format_filters_linear(s->format);
+    bool linear = ((flags & 1) || centered_ui_crop) && !depth && !rt_kind(st_->format) && vk_format_filters_linear(s->format);
     dl_note("  blit %p lv%u/%u %ux%u (%d,%d %dx%d) -> %p lv%u/%u %ux%u (%d,%d %dx%d) %s", (void *)s->image, slv, s->levels, s->width,
             s->height, sx0, sy0, sw, sh, (void *)d->image, dlv, d->levels, d->width, d->height, dx0, dy0, dw, dh, linear ? "linear" : "nearest");
     vkCmdBlitImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);

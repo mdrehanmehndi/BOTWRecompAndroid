@@ -287,6 +287,14 @@ void mods_bnp_prepare(bool dlc, BnpRead read, void *ud, const char *game_id) {
 
 const char *mods_bnp_error(void) { return bnp_err[0][0] ? bnp_err[0] : bnp_err[1]; }
 
+static bool is_backup_filename(const char *name) {
+    if (!name || !*name) return false;
+    size_t len = strlen(name);
+    if (len >= 4 && !strcmp(name + len - 4, ".bak")) return true;
+    if (len >= 7 && !strcmp(name + len - 7, ".broken")) return true;
+    return strstr(name, ".pre_") != NULL && len >= 4 && !strcmp(name + len - 4, "_bak");
+}
+
 static void walk(const char *root, const char *rel, int rank) {
     char dirp[1200];
     snprintf(dirp, sizeof dirp, "%s/%s", root, rel);
@@ -295,6 +303,7 @@ static void walk(const char *root, const char *rel, int rank) {
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
+        if (is_backup_filename(e->d_name)) continue;
         char r2[1024], h2[1200];
         snprintf(r2, sizeof r2, "%s%s%s", rel, rel[0] ? "/" : "", e->d_name);
         snprintf(h2, sizeof h2, "%s/%s", root, r2);

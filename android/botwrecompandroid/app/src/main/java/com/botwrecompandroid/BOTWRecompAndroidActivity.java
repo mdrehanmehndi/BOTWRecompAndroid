@@ -217,8 +217,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeSaveDone(int result, String detail);
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
-            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50;
+            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50, REQ_HOTFIX_SO = 0x4c51;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
+    private static native void nativeHotfixImported(int result, String detail);
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
     private static BOTWRecompAndroidActivity self;
@@ -226,9 +227,420 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private CoopVoiceTest coopVoiceTest;
     private CoopVoiceRoom coopVoiceRoom;
 
+    private volatile String activeHotfixSoPath = null;
+
+    private static String sha256Hex(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            byte[] dig = md.digest();
+            StringBuilder sb = new StringBuilder(dig.length * 2);
+            for (byte b : dig) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    private static String shortSha(String fullSha) {
+        if (fullSha == null || fullSha.isEmpty()) return "unknown";
+        return fullSha.length() > 8 ? fullSha.substring(0, 8) : fullSha;
+    }
+
+    private static boolean isElfFile(File f) {
+        if (f == null || !f.isFile() || f.length() < 64) return false;
+        byte[] magic = new byte[4];
+        try (InputStream in = new FileInputStream(f)) {
+            return in.read(magic) == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F';
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static void copyWithSync(InputStream in, File dstTmp) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(dstTmp)) {
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            out.getFD().sync();
+        }
+    }
+
+    private static void writeTextFile(File f, String s) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+            out.getFD().sync();
+        }
+    }
+
+    private static String readTextFile(File f) {
+        if (f == null || !f.exists()) return "";
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] b = new byte[(int) Math.min(f.length(), 4096)];
+            int n = in.read(b);
+            return n > 0 ? new String(b, 0, n, java.nio.charset.StandardCharsets.UTF_8).trim() : "";
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    private static String readMetaSha(File meta) {
+        String raw = readTextFile(meta);
+        if (raw.isEmpty()) return "";
+        String[] lines = raw.split("\\r?\\n");
+        return lines.length >= 2 ? lines[1].trim() : "";
+    }
+
+    private static void unlinkSo(File dst) {
+        if (dst == null || !dst.exists()) return;
+        try { dst.setWritable(true, false); } catch (Throwable ignored) {}
+        try { Os.chmod(dst.getAbsolutePath(), 0644); } catch (Throwable ignored) {}
+        if (!dst.delete()) {
+            Log.w(TAG, "[hotfix] failed to unlink " + dst.getAbsolutePath());
+        }
+    }
+
+    private static void installReadOnlySo(File srcTmp, File dst) throws IOException, ErrnoException {
+        srcTmp.setReadOnly();
+        Os.chmod(srcTmp.getAbsolutePath(), 0444);
+        if (dst.exists()) {
+            try { dst.setWritable(true, false); } catch (Throwable ignored) {}
+            try { Os.chmod(dst.getAbsolutePath(), 0644); } catch (Throwable ignored) {}
+            if (!dst.delete()) throw new IOException("Cannot unlink existing " + dst.getAbsolutePath());
+        }
+        try {
+            Os.rename(srcTmp.getAbsolutePath(), dst.getAbsolutePath());
+        } catch (ErrnoException e) {
+            if (!srcTmp.renameTo(dst)) throw new IOException("Atomic rename failed: " + e.getMessage(), e);
+        }
+        dst.setReadOnly();
+        Os.chmod(dst.getAbsolutePath(), 0444);
+    }
+
+    public static void markHotfixBootOk() {
+        if (self == null) return;
+        File hotfixDir = new File(self.getFilesDir(), "hotfix");
+        File marker = new File(hotfixDir, "boot_in_progress");
+        File failedShaFile = new File(hotfixDir, "failed.sha256");
+        boolean cleared = false;
+        if (marker.exists()) cleared = marker.delete();
+        if (failedShaFile.exists()) failedShaFile.delete();
+        if (cleared) javaBootLog(self, "[hotfix] markHotfixBootOk(): SDL_main started cleanly; boot_in_progress cleared");
+    }
+
+    private static void javaBootLogErr(Context ctx, String line, Throwable t) {
+        StringBuilder sb = new StringBuilder(line);
+        if (t != null) {
+            sb.append(": ").append(t.toString());
+            Throwable c = t.getCause();
+            if (c != null && c != t) sb.append(" (cause: ").append(c.toString()).append(")");
+        }
+        javaBootLog(ctx, sb.toString());
+    }
+
+    private static void javaBootLog(Context ctx, String line) {
+        String msg = new java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(new java.util.Date()) + " " + line + "\n";
+        Log.i(TAG, "[boot] " + line);
+        try {
+            File ext = ctx.getExternalFilesDir(null);
+            if (ext != null) {
+                ext.mkdirs();
+                try (FileOutputStream fos = new FileOutputStream(new File(ext, "java-boot.log"), true)) {
+                    fos.write(msg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            File hubLogs = new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix/logs");
+            if (hubLogs.exists() || (hasAllFilesAccess() && hubLogs.mkdirs())) {
+                try (FileOutputStream fos = new FileOutputStream(new File(hubLogs, "java-boot.log"), true)) {
+                    fos.write(msg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static boolean hasAllFilesAccess() {
+        return android.os.Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager();
+    }
+
+    public static void requestHotfixFolderAccess() {
+        if (self == null) return;
+        if (!hasAllFilesAccess()) {
+            self.runOnUiThread(() -> {
+                try {
+                    self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + self.getPackageName())));
+                } catch (Exception e) {
+                    self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                }
+            });
+            nativeHotfixImported(0, "Allow All Files Access on the page Android opened, then tap Reload / restart.");
+        } else {
+            seedHotfixDirs();
+            nativeHotfixImported(0, "Hotfix folder ready: /storage/emulated/0/Download/BOTWRecompHotfix/");
+        }
+    }
+
+    private static void seedHotfixDirs() {
+        if (!hasAllFilesAccess()) return;
+        File hub = new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix");
+        String[] sub = {"config", "reshade", "reshade/Shaders", "reshade/Presets", "reshade/Textures", "mods", "skins", "logs"};
+        for (String s : sub) new File(hub, s).mkdirs();
+    }
+
+    public static void pickHotfixSo() {
+        self.runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("*/*");
+                self.startActivityForResult(i, REQ_HOTFIX_SO);
+            } catch (Exception e) {
+                Log.e(TAG, "Hotfix picker", e);
+                nativeHotfixImported(2, e.toString());
+            }
+        });
+    }
+
+    public static void resetHotfixSo() {
+        if (self == null) return;
+        File hotfixDir = new File(self.getFilesDir(), "hotfix");
+        File hotfixSo = new File(hotfixDir, "libmain.so");
+        File marker = new File(hotfixDir, "boot_in_progress");
+        File meta = new File(hotfixDir, "hotfix.meta");
+        File failedShaFile = new File(hotfixDir, "failed.sha256");
+        marker.delete();
+        meta.delete();
+        failedShaFile.delete();
+        unlinkSo(hotfixSo);
+        javaBootLog(self, "[hotfix] reset to bundled libmain.so by user");
+        nativeHotfixImported(0, "Reset to bundled libmain.so. Restart to apply.");
+    }
+
+    private void importHotfixSo(Uri u) {
+        try {
+            File hotfixDir = new File(getFilesDir(), "hotfix");
+            hotfixDir.mkdirs();
+            File tmp = new File(hotfixDir, "libmain.so.tmp");
+            File dst = new File(hotfixDir, "libmain.so");
+            if (tmp.exists()) unlinkSo(tmp);
+            try (InputStream in = getContentResolver().openInputStream(u)) {
+                if (in == null) throw new IOException("Could not open selected file");
+                copyWithSync(in, tmp);
+            }
+            if (tmp.length() < 4096 || !isElfFile(tmp)) {
+                unlinkSo(tmp);
+                throw new IOException("Selected file is not a valid arm64-v8a libmain.so ELF binary");
+            }
+            installReadOnlySo(tmp, dst);
+            String fullSha = sha256Hex(dst);
+            new File(hotfixDir, "failed.sha256").delete();
+            new File(hotfixDir, "boot_in_progress").delete();
+            writeTextFile(new File(hotfixDir, "hotfix.meta"), "saf:" + dst.length() + "\n" + fullSha + "\nSAF");
+            javaBootLog(this, "[hotfix] SAF imported libmain.so (" + dst.length() + " B, sha256=" + shortSha(fullSha) + ")");
+            nativeHotfixImported(0, "Imported [HOTFIX " + shortSha(fullSha) + "] (" + (dst.length() / 1024) + " KB). Restart to apply.");
+        } catch (Exception e) {
+            javaBootLogErr(this, "[hotfix] SAF import failed", e);
+            nativeHotfixImported(2, e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+    }
+
     @Override
     protected String[] getLibraries() {
         return new String[] {"SDL3", "shaderc_shared", "main"};
+    }
+
+    @Override
+    public String getMainSharedObject() {
+        String path = activeHotfixSoPath;
+        if (path != null && !path.isEmpty()) return path;
+        return super.getMainSharedObject();
+    }
+
+    @Override
+    public void loadLibraries() {
+        self = this;
+        try {
+            File ext = getExternalFilesDir(null);
+            if (ext != null) {
+                File cur = new File(ext, "java-boot.log");
+                File prev = new File(ext, "java-boot-previous.log");
+                if (cur.exists()) { prev.delete(); cur.renameTo(prev); }
+            }
+        } catch (Throwable ignored) {}
+        if (hasAllFilesAccess()) seedHotfixDirs();
+        javaBootLog(this, "loadLibraries() start (allFilesAccess=" + hasAllFilesAccess() + ")");
+
+        File hotfixDir = new File(getFilesDir(), "hotfix");
+        hotfixDir.mkdirs();
+        File hotfixSo = new File(hotfixDir, "libmain.so");
+        File hotfixTmp = new File(hotfixDir, "libmain.so.tmp");
+        File marker = new File(hotfixDir, "boot_in_progress");
+        File meta = new File(hotfixDir, "hotfix.meta");
+        File failedShaFile = new File(hotfixDir, "failed.sha256");
+        File apkVerFile = new File(hotfixDir, "apk_version.txt");
+        File extSo = new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix/libmain.so");
+
+        long curVerCode = 0;
+        try {
+            curVerCode = getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+        } catch (Throwable ignored) {}
+        long prevVerCode = 0;
+        try {
+            String vs = readTextFile(apkVerFile);
+            if (!vs.isEmpty()) prevVerCode = Long.parseLong(vs.trim());
+        } catch (Throwable ignored) {}
+        if (curVerCode > 0 && prevVerCode > 0 && curVerCode > prevVerCode && !(extSo.exists() && extSo.canRead()) && hotfixSo.exists()) {
+            unlinkSo(hotfixSo);
+            meta.delete();
+            marker.delete();
+            javaBootLog(this, "[hotfix] APK updated (" + prevVerCode + " -> " + curVerCode + "); cleared stale SAF hotfix");
+        }
+        if (curVerCode > 0) {
+            try { writeTextFile(apkVerFile, Long.toString(curVerCode)); } catch (Throwable ignored) {}
+        }
+
+        boolean rolledBack = false;
+        String hotfixLog = "";
+        String hotfixStatus = "Bundled APK libmain.so";
+        String hotfixBadge = "[BUNDLED]";
+
+        if (marker.exists()) {
+            String crashedSha = readTextFile(marker);
+            if (crashedSha.isEmpty()) crashedSha = readMetaSha(meta);
+            if (!crashedSha.isEmpty()) {
+                try { writeTextFile(failedShaFile, crashedSha); } catch (Throwable e) { javaBootLogErr(this, "[hotfix] failed writing failed.sha256", e); }
+            }
+            marker.delete();
+            unlinkSo(hotfixSo);
+            meta.delete();
+            rolledBack = true;
+            hotfixLog = "[hotfix] previous boot with hotfix (sha256=" + shortSha(crashedSha) + ") crashed before SDL_main; rolled back";
+            hotfixStatus = "Rolled back (crashed " + shortSha(crashedSha) + "); drop newer libmain.so";
+            javaBootLog(this, hotfixLog);
+        }
+
+        String badSha = readTextFile(failedShaFile);
+        boolean extExists = extSo.exists() && extSo.isFile() && extSo.length() > 4096;
+        boolean extReadable = extExists && extSo.canRead();
+        if (extExists && !extReadable) {
+            javaBootLog(this, "[hotfix] Download/BOTWRecompHotfix/libmain.so exists (" + extSo.length() + " B) but unreadable (allFilesAccess=" + hasAllFilesAccess() + ")");
+        }
+
+        boolean stageFromExt = false;
+        if (extReadable) {
+            if (!isElfFile(extSo)) {
+                javaBootLog(this, "[hotfix] ignoring Download/BOTWRecompHotfix/libmain.so (not an ELF binary)");
+            } else {
+                String extSha = sha256Hex(extSo);
+                if (!badSha.isEmpty() && extSha.equals(badSha)) {
+                    rolledBack = true;
+                    hotfixStatus = "Skipped crashed build (" + shortSha(extSha) + "); drop newer libmain.so";
+                    javaBootLog(this, "[hotfix] ignoring Download/BOTWRecompHotfix/libmain.so (matches crashed sha256=" + shortSha(extSha) + ")");
+                } else {
+                    if (!badSha.isEmpty()) {
+                        failedShaFile.delete();
+                        badSha = "";
+                        rolledBack = false;
+                        javaBootLog(this, "[hotfix] new SHA-256 detected (" + shortSha(extSha) + "); cleared rollback guard");
+                    }
+                    stageFromExt = true;
+                    String stagedSha = hotfixSo.exists() ? sha256Hex(hotfixSo) : "";
+                    if (!hotfixSo.exists() || !extSha.equals(stagedSha)) {
+                        try {
+                            if (hotfixTmp.exists()) unlinkSo(hotfixTmp);
+                            try (InputStream in = new FileInputStream(extSo)) {
+                                copyWithSync(in, hotfixTmp);
+                            }
+                            installReadOnlySo(hotfixTmp, hotfixSo);
+                            String verifiedSha = sha256Hex(hotfixSo);
+                            if (!verifiedSha.equals(extSha)) {
+                                unlinkSo(hotfixSo);
+                                throw new IOException("SHA-256 mismatch after staging: " + shortSha(verifiedSha) + " != " + shortSha(extSha));
+                            }
+                            writeTextFile(meta, extSo.length() + ":" + extSo.lastModified() + "\n" + extSha + "\nDownload/BOTWRecompHotfix");
+                            javaBootLog(this, "[hotfix] staged Download/BOTWRecompHotfix/libmain.so (" + hotfixSo.length() + " B, sha256=" + shortSha(extSha) + ")");
+                        } catch (Throwable e) {
+                            if (hotfixTmp.exists()) unlinkSo(hotfixTmp);
+                            javaBootLogErr(this, "[hotfix] failed staging Download/BOTWRecompHotfix/libmain.so", e);
+                        }
+                    } else {
+                        javaBootLog(this, "[hotfix] hotfix/libmain.so matches Download/BOTWRecompHotfix (sha256=" + shortSha(extSha) + ")");
+                    }
+                }
+            }
+        }
+
+        if (hotfixSo.exists()) {
+            String curSha = sha256Hex(hotfixSo);
+            if (!badSha.isEmpty() && curSha.equals(badSha)) {
+                unlinkSo(hotfixSo);
+                meta.delete();
+                activeHotfixSoPath = null;
+                rolledBack = true;
+                javaBootLog(this, "[hotfix] removed staged libmain.so matching failed sha256=" + shortSha(badSha));
+            }
+        }
+
+        boolean haveHotfix = !rolledBack && hotfixSo.exists() && hotfixSo.isFile() && hotfixSo.length() > 4096 && isElfFile(hotfixSo);
+        if (!haveHotfix) {
+            activeHotfixSoPath = null;
+            javaBootLog(this, "[hotfix] loading bundled APK libmain.so via super.loadLibraries()");
+            super.loadLibraries();
+            if (hotfixLog.isEmpty()) hotfixLog = "[hotfix] using bundled APK libmain.so";
+        } else {
+            String activeSha = sha256Hex(hotfixSo);
+            String activeShort = shortSha(activeSha);
+            try {
+                org.libsdl.app.SDL.setContext(this);
+                String[] optDeps = {"c++_shared", "avutil", "avcodec", "avformat", "swscale"};
+                for (String dep : optDeps) {
+                    try { System.loadLibrary(dep); } catch (Throwable ignored) {}
+                }
+                System.loadLibrary("SDL3");
+                System.loadLibrary("shaderc_shared");
+                hotfixSo.setReadOnly();
+                Os.chmod(hotfixSo.getAbsolutePath(), 0444);
+                writeTextFile(marker, activeSha);
+                System.load(hotfixSo.getAbsolutePath());
+                activeHotfixSoPath = hotfixSo.getAbsolutePath();
+                String srcNote = stageFromExt ? "Download/BOTWRecompHotfix" : "imported SAF";
+                hotfixBadge = "[HOTFIX " + activeShort + "]";
+                hotfixLog = "[hotfix] loaded " + hotfixBadge + " from " + srcNote + " (size=" + hotfixSo.length() + ", sha256=" + activeShort + ")";
+                hotfixStatus = hotfixBadge + " (" + srcNote + ", " + (hotfixSo.length() / 1024) + " KB)";
+                javaBootLog(this, hotfixLog);
+            } catch (Throwable t) {
+                marker.delete();
+                if (!activeSha.isEmpty()) {
+                    try { writeTextFile(failedShaFile, activeSha); } catch (Throwable ignored) {}
+                }
+                unlinkSo(hotfixSo);
+                meta.delete();
+                activeHotfixSoPath = null;
+                hotfixBadge = "[BUNDLED]";
+                hotfixLog = "[hotfix] System.load failed for sha256=" + activeShort + "; rolled back to super.loadLibraries()";
+                hotfixStatus = "Fallback to bundled [BUNDLED] (load failed: " + t.getClass().getSimpleName() + ")";
+                javaBootLogErr(this, hotfixLog, t);
+                super.loadLibraries();
+            }
+        }
+
+        try {
+            Os.setenv("LARECOMP_HOTFIX_LOG", hotfixLog, true);
+            Os.setenv("LARECOMP_HOTFIX_STATUS", hotfixStatus, true);
+            Os.setenv("LARECOMP_HOTFIX_BADGE", hotfixBadge, true);
+            Os.setenv("LARECOMP_HOTFIX_DIR",
+                      new File(android.os.Environment.getExternalStorageDirectory(), "Download/BOTWRecompHotfix").getAbsolutePath(), true);
+        } catch (ErrnoException e) {
+            javaBootLogErr(this, "[hotfix] failed setting LARECOMP_HOTFIX_* env", e);
+        }
     }
 
     @Override
@@ -631,6 +1043,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (f == null) nativeLsfgImported(1, "");
             else new Thread(() -> importLsfgDll(f), "lsfg-dll").start();
+            return;
+        }
+        if (req == REQ_HOTFIX_SO) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f == null) nativeHotfixImported(1, "");
+            else new Thread(() -> importHotfixSo(f), "hotfix-so-import").start();
             return;
         }
         if (req == REQ_LOG) {

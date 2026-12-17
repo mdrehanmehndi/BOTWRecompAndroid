@@ -35,15 +35,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: android/deps/out
-          key: android-deps-v2-${{ hashFiles('android/deps/build_deps.sh', 'android/deps/build_ffmpeg.sh') }}
+          key: android-deps-v3-${{ hashFiles('android/deps/build_deps.sh', 'android/deps/build_ffmpeg.sh', 'android/deps/build_gen_deps.sh', 'android/deps/build_unicorn.sh') }}
 
       - name: Build Android dependencies
         run: |
           export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           export ANDROID_NDK="$ANDROID_HOME/ndk/30.0.16248370"
+          export ANDROID_NDK_LINUX="$ANDROID_NDK"
+          export PATH="$ANDROID_HOME/cmake/3.30.4/bin:$PATH"
           bash android/deps/build_deps.sh
           if [ -f android/deps/build_ffmpeg.sh ] && [ ! -f android/deps/out/lib/libavformat.a ] && [ ! -f android/deps/out/lib/libavformat.so ]; then
             bash android/deps/build_ffmpeg.sh || echo "::warning::FFmpeg build skipped"
+          fi
+          if [ ! -f android/deps/out/gen/zig/libzig.so ] || [ ! -f android/deps/out/gen/lib/libpymain.so ]; then
+            bash android/deps/build_gen_deps.sh
           fi
 
       - name: Decode persistent release keystore
@@ -92,6 +97,23 @@ jobs:
           echo "Found standalone libmain.so: $SO"
           cp "$SO" dist/libmain.so
           ls -lh dist/
+
+      - name: Verify required Recompiled Mode libs and standalone assets in standard release APK
+        run: |
+          LISTING=$(unzip -l dist/BOTWRecompAndroid-standard-release.apk)
+          for req in \
+            "lib/arm64-v8a/libzig.so" \
+            "lib/arm64-v8a/libpymain.so" \
+            "lib/arm64-v8a/libpython3.14.so" \
+            "assets/gen.id" \
+            "assets/ui_assets/manifest.json" \
+            "assets/config/ui_hud.json"; do
+            if ! echo "$LISTING" | grep -qE "[[:space:]]${req}$"; then
+              echo "::error::Missing required APK entry: $req"
+              exit 1
+            fi
+          done
+          echo "Verified all required Recompiled Mode binaries and standalone assets."
 
       - name: Upload APK and libmain.so artifacts
         uses: actions/upload-artifact@v4

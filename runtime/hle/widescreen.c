@@ -791,8 +791,7 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
             return x < 0 ? -d : d;
         }
         extern uint32_t framepace_pause_mask(void);
-        static _Atomic uint64_t g_last_full_pause_fr = 0;
-        static _Atomic uint64_t g_last_shortcut_fr = 0;
+                static _Atomic uint64_t g_last_shortcut_fr = 0;
         static _Atomic uint64_t g_last_talk_fr = 0;
         uint32_t pmask = framepace_pause_mask();
         bool shortcut_p4 = (pmask == 4u);
@@ -802,19 +801,17 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
                              framepace_screen_active_190(55) || framepace_screen_active_190(56);
         bool talk_now = widescreen_talk() || framepace_screen_active_190(17) ||
                         framepace_screen_active_190(74) || framepace_screen_active_190(76);
-        if (full_menu_now) atomic_store_explicit(&g_last_full_pause_fr, now, memory_order_release);
-        if (shortcut_p4)   atomic_store_explicit(&g_last_shortcut_fr, now, memory_order_release);
+                if (shortcut_p4)   atomic_store_explicit(&g_last_shortcut_fr, now, memory_order_release);
         if (talk_now)      atomic_store_explicit(&g_last_talk_fr, now, memory_order_release);
 
         // Async render-thread grace windows: prevent Inventory closing split, Talk-end name jump, and Quick-Switch close tear
-        bool full_pause_or_grace = full_menu_now || frame_recent(now, atomic_load_explicit(&g_last_full_pause_fr, memory_order_acquire), 8);
-        bool talk_or_grace       = talk_now      || frame_recent(now, atomic_load_explicit(&g_last_talk_fr, memory_order_acquire), 8);
+                bool talk_or_grace       = talk_now      || frame_recent(now, atomic_load_explicit(&g_last_talk_fr, memory_order_acquire), 8);
         bool shortcut_or_grace   = shortcut_p4   || frame_recent(now, atomic_load_explicit(&g_last_shortcut_fr, memory_order_acquire), 10);
-        if (full_pause_or_grace || talk_or_grace) return 0;
+        if (full_menu_now || talk_or_grace) return 0;
 
         // During Weapon/Bow/Arrow/Shield Quick-Switch (pause=4 + close animation), lock the entire middle carousel
         // (y in -135..+245, any x) to dx=0 while keeping top-left Hearts (y>=245) & Minimap (y<=-135) pinned to edges.
-        if (shortcut_or_grace && y > -135.0f && y < 245.0f) return 0;
+        if (shortcut_or_grace && x > -505.0f && x < 505.0f && y > -135.0f && y < 245.0f) return 0;
 
         bool band_block = frame_recent(now, atomic_load_explicit(&band_frame, memory_order_acquire), 3);
         bool loc_banner = !framepace_is_movie_state() && !framepace_paused() && !shortcut_or_grace &&
