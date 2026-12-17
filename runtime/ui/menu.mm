@@ -38,6 +38,10 @@ extern "C" bool vk_low_ram_auto(long *total_mb); // (what Automatic picks on thi
 extern "C" {
 #include "../hle.h"
 #include "../settings.h"
+#ifndef __APPLE__
+#define RESHADE_UI_ONLY
+#include "../nvn/vulkan/reshade.h"
+#endif
 #include "menu.h"
 void input_reset(void);
 void controls_bindings_draw(float scale);  // controls_ui.mm
@@ -767,16 +771,52 @@ static void tab_display(void) {
     }
 #endif
 
+#ifndef __APPLE__
+    opt_section("ReShade");
+#ifdef __ANDROID__
+    {
+        void launcher_pick_graphics_mod(void);
+        std::string launcher_gfx_mod_import_msg(void);
+        std::string imp_msg = launcher_gfx_mod_import_msg();
+        if (opt_button("Import ReShade (.zip / .fx / .ini)",
+                       imp_msg.empty()
+                           ? "Import a ReShade .zip pack, .fx shader, or .ini preset directly into reshade/."
+                           : imp_msg.c_str(),
+                       "Import"))
+            launcher_pick_graphics_mod();
+    }
+#endif
+    opt_toggle("Enable ReShade", &g_settings.gfx_mods_enabled, false,
+               "Applies the selected ReShade preset to the 3D scene before the HUD.");
+    if (g_settings.gfx_mods_enabled) {
+        if (opt_toggle("Bypass ReShade (Before/After)", &g_settings.gfx_mods_bypass, false,
+                       "Temporarily bypasses ReShade for instant Before/After comparison."))
+            settings_save();
+        int np = vk_reshade_preset_count();
+        if (np > 0) {
+            std::vector<const char *> pnames(np);
+            for (int i = 0; i < np; i++) pnames[i] = vk_reshade_preset_name(i);
+            int cur_p = vk_reshade_active_preset();
+            if (cur_p < 0 || cur_p >= np) cur_p = 0;
+            if (opt_choice("Active preset", &cur_p, pnames.data(), np, 0,
+                           "Preset .ini in reshade/Presets/."))
+                vk_reshade_select_preset(cur_p);
+        }
+        const char *rs_err = vk_reshade_last_error();
+        if (rs_err && *rs_err) opt_info("Shader error", "", rs_err);
+    }
+#endif
+
     opt_section("Rendering");
     // display order -> RES_* (the ini / enum order predates the menu order)
     // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
     // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
 #ifdef __ANDROID__  // (3x / 4x: 4K / 8K, beyond a phone)
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2};
+    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "1.25x", "1.5x", "1.75x", "2x"};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, RES_125, RES_150, RES_175, 2};
 #else
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x", "3x", "4x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2, 3, 4};
+    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "1.25x", "1.5x", "1.75x", "2x", "3x", "4x"};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, RES_125, RES_150, RES_175, 2, 3, 4};
 #endif
     enum { RES_MATCH_AT = 3 };
     enum { NRES = sizeof res_mode / sizeof res_mode[0] };

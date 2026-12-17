@@ -66,7 +66,16 @@ set_source_files_properties(${R}/runtime/bnp_7z.c PROPERTIES INCLUDE_DIRECTORIES
 
 add_library(coop_opus STATIC IMPORTED)
 set_target_properties(coop_opus PROPERTIES IMPORTED_LOCATION "${DEPS}/lib/libopus.a")
-add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${UI_SRC} ${IMGUI_SRC}
+set(RESHADEFX_DIR ${R}/third_party/reshadefx)
+set(RESHADEFX_SRC
+    ${RESHADEFX_DIR}/effect_codegen_spirv.cpp
+    ${RESHADEFX_DIR}/effect_expression.cpp
+    ${RESHADEFX_DIR}/effect_lexer.cpp
+    ${RESHADEFX_DIR}/effect_parser_exp.cpp
+    ${RESHADEFX_DIR}/effect_parser_stmt.cpp
+    ${RESHADEFX_DIR}/effect_preprocessor.cpp
+    ${RESHADEFX_DIR}/effect_symbol_table.cpp)
+add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${RESHADEFX_SRC} ${UI_SRC} ${IMGUI_SRC}
             ${DEPS}/volk/volk.c ${R}/android/common/guest_window.c ${R}/runtime/native_gate.S ${LZMA_SRC})
 # the UI sources are plain C++ apart from __APPLE__ blocks (compiled as C++ on Android)
 set_source_files_properties(${UI_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
@@ -78,7 +87,7 @@ add_custom_target(benchmark_commit BYPRODUCTS ${CMAKE_BINARY_DIR}/benchmark/benc
 add_dependencies(main benchmark_commit)
 target_include_directories(main PRIVATE ${CMAKE_BINARY_DIR}/benchmark)
 
-target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${R}/runtime/cloud ${R}/third_party/stb ${IMGUI} ${IMGUI}/backends ${DEPS}/include
+target_include_directories(main PRIVATE ${R}/runtime ${R}/runtime/nvn ${R}/runtime/cloud ${R}/third_party/stb ${R}/third_party/reshadefx/spirv ${RESHADEFX_DIR} ${IMGUI} ${IMGUI}/backends ${DEPS}/include
                            ${DEPS}/volk ${BOTW_GEN_DIR} ${R}/third_party/smaa/Textures ${R}/android/common)
 target_compile_definitions(main PRIVATE
     VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR IMGUI_IMPL_VULKAN_USE_VOLK   # Vulkan from the loaded driver (volk)

@@ -11,7 +11,7 @@ enum {
     ASPECT_18_9 = 6, ASPECT_195_9 = 7, ASPECT_20_9 = 8, ASPECT_21_9 = 9,
     ASPECT_COUNT = 10
 };
-enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
+enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12, RES_125 = 13, RES_150 = 14, RES_175 = 15 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { OUT_AUTO = -1 };  // (Settings.out_lines)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* AMD FSR 1 */,
@@ -146,6 +146,17 @@ typedef struct {
     char mods_order[1024];  // game mods' order, the top one first (runtime/mods.c: folder names, separated by '|'); it wins ties
     bool mods_romfs_enabled;
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
+    // Graphics Mods (ReShade, vulkan/reshade.cpp)
+    bool gfx_mods_enabled;
+    bool gfx_mods_bypass;
+    int gfx_clarity_stack;
+    bool gfx_ssr_stack;
+    float gfx_ssr_intensity;
+    char gfx_mods_preset[128];
+    bool gfx_depth_reversed;
+    bool gfx_depth_upside_down;
+    float gfx_depth_far;
+    bool gfx_depth_debug;
 } Settings;
 
 extern Settings g_settings;

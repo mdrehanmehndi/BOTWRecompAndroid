@@ -30,6 +30,7 @@
 #include "shaders.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#include "reshade.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
 #endif
@@ -10839,7 +10840,9 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     int mode = g_settings.upscaler;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+    bool do_upscale = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1);
+    bool do_reshade = vk_reshade_active();
+    if (!do_upscale && !do_reshade) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
