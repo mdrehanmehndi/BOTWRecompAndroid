@@ -200,6 +200,7 @@ bool cloud_ui_handle_event(const SDL_Event *e, ImVec2 ds, bool pill_visible,
                 g_touch_swallow_until_ms = now_ms + 300;
                 return true;
             }
+            g_touch_swallow_until_ms = 0;
             if (pill_visible && g_account_popover_open) {
                 g_account_popover_open = false;
             }
@@ -916,7 +917,7 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
     CloudSyncStatus sst;
     cloud_sync_get_status(&sst);
 
-    if (sst.state == CLOUD_SYNC_CONFLICT) {
+    if (sst.state == CLOUD_SYNC_CONFLICT && cloud_auth_is_signed_in()) {
         g_skip_sync_requested = false;
         float mw = fminf(520.0f * k, ds.x - 40.0f * k);
         float mh = fminf(340.0f * k, ds.y - 32.0f * k);
@@ -980,7 +981,12 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
         return true;
     }
 
-    if (wants_play && cloud_auth_is_signed_in()) {
+    if (wants_play) {
+        if (!cloud_auth_is_signed_in()) {
+            g_skip_sync_requested = false;
+            if (out_proceed_play) *out_proceed_play = true;
+            return false;
+        }
         if (g_skip_sync_requested || !cloud_sync_is_launch_blocking()) {
             g_skip_sync_requested = false;
             if (out_proceed_play) *out_proceed_play = true;
@@ -1004,6 +1010,7 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
         cloud_set_rect(CLOUD_HIT_MODAL_SKIP_SYNC, sk_p, ImVec2(sk_p.x + sk_s.x, sk_p.y + sk_s.y));
         if (glass_button("##skip_sync_play", "Play Offline Now",
                          sk_p, sk_s, 11.0f * k, false, false, false, k)) {
+            g_skip_sync_requested = false;
             if (out_proceed_play) *out_proceed_play = true;
         }
         ImGui::End();

@@ -2787,16 +2787,23 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     bool pressed = home_button("play", 0, S_PLAY, "Play", "Start the game", ready && !busy, act_w);
     // first PLAY ever: the aspect ratio question, then how to reach our menu, then the game
     if (pressed) {
+        fprintf(stderr, "[launcher] Play pressed (aspect_asked=%d menu_tip_seen=%d ready=%d busy=%d)\n",
+                (int)g_settings.aspect_asked, (int)g_settings.menu_tip_seen, (int)ready, (int)busy);
         if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
         else if (!g_settings.menu_tip_seen) ImGui::OpenPopup("##menutip");
         else *play = true;
     }
     if (g_tip_test) ImGui::OpenPopup(g_settings.aspect_asked ? "##menutip" : "##aspect"), g_tip_test = false;
     if (aspect_prompt(s)) {
+        fprintf(stderr, "[launcher] aspect chosen: %d (menu_tip_seen=%d)\n",
+                g_settings.aspect, (int)g_settings.menu_tip_seen);
         if (g_settings.menu_tip_seen) *play = true;
         else ImGui::OpenPopup("##menutip");
     }
-    if (menu_tip(s)) *play = true;
+    if (menu_tip(s)) {
+        fprintf(stderr, "[launcher] menu tip dismissed -> requesting launch\n");
+        *play = true;
+    }
     ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y + 10 * k));
     if (g_refocus == SETTINGS) ImGui::SetKeyboardFocusHere(), g_refocus = MAIN;  // (back from Settings: it stays selected)
     if (home_button("settings", 1, S_SETTINGS, "Settings", "Picture, audio, controls and files", true, act_w)) {
@@ -3197,7 +3204,17 @@ extern "C" void launcher_run(const char *root) {
                 Page pg = page;
                 bool req_play = false;
                 home_draw(ds, status, busy, &pg, &req_play, s);
-                if (req_play) wants_play = true;
+                if (req_play) {
+                    if (!status.empty() || busy) {
+                        fprintf(stderr, "[launcher] launch blocked: ready=%d busy=%d status=%s\n",
+                                (int)status.empty(), (int)busy, status.c_str());
+                        wants_play = false;
+                    } else {
+                        wants_play = true;
+                        fprintf(stderr, "[launcher] Play requested (signed_in=%d offline=%d aspect=%d)\n",
+                                (int)cloud_auth_is_signed_in(), (int)cloud_auth_is_offline_mode(), g_settings.aspect);
+                    }
+                }
                 page = pg;
             } else
 #endif
@@ -3632,9 +3649,22 @@ extern "C" void launcher_run(const char *root) {
             if (page == MAIN) {
                 bool proceed_play = false, cancel_play = false;
                 ui::frame_begin(ds.y);
-                cloud_ui_draw_modals(ds, ui::k, wants_play, &proceed_play, &cancel_play);
-                if (proceed_play) { wants_play = false; play = true; }
-                else if (cancel_play) { wants_play = false; }
+                bool modal_blocking = cloud_ui_draw_modals(ds, ui::k, wants_play, &proceed_play, &cancel_play);
+                if (proceed_play) {
+                    wants_play = false;
+                    play = true;
+                    fprintf(stderr, "[launcher] cloud gate cleared -> launching game\n");
+                } else if (cancel_play) {
+                    wants_play = false;
+                    fprintf(stderr, "[launcher] launch cancelled by cloud modal\n");
+                } else if (wants_play && !modal_blocking) {
+                    fprintf(stderr, "[launcher] launch stalled: cloud modal did not proceed or block (signed_in=%d offline=%d) — resetting Play state\n",
+                            (int)cloud_auth_is_signed_in(), (int)cloud_auth_is_offline_mode());
+                    wants_play = false;
+                }
+            } else if (wants_play) {
+                fprintf(stderr, "[launcher] page changed to %d while launch pending — resetting Play state\n", (int)page);
+                wants_play = false;
             }
             osk_draw(g_font_menu, s * 0.7f);  // (a text field activated with the controller)
             typed_before = ui_text_busy();
