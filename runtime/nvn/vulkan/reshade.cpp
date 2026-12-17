@@ -1064,7 +1064,7 @@ static CompiledEffect *get_or_compile_effect(const std::string &fx_file, uint32_
     std::string source;
     if (fx_path.empty() || !read_file_bytes(fx_path, source)) {
         fx->failed = true;
-        g_last_error = "Missing shader file: " + fx_file;
+        g_last_error = "Missing shader file: " + fx_file + " (import the shader .zip pack too)";
         LOG("[reshade] %s\n", g_last_error.c_str());
         g_preset.compiled[key_buf] = std::move(fx);
         return nullptr;
@@ -1265,6 +1265,7 @@ static void scan_presets() {
 }
 
 static void load_active_preset() {
+    g_last_error.clear();
     g_preset.techniques.clear();
     g_preset.preproc_defs.clear();
     g_preset.ini_values.clear();
@@ -1858,13 +1859,15 @@ VkImageView vk_reshade_run(VkCommandBuffer cb, TexBackend *color_in, TexBackend 
     }
 
     g_last_frame_ns = t_now;
+    if (log_techs) {
+        s_log_stack = g_settings.gfx_clarity_stack; s_log_ssr = (int)g_settings.gfx_ssr_stack;
+        s_log_preset = g_preset.active_preset_idx; s_log_dbg = (int)g_settings.gfx_depth_debug;
+    }
     if (!ran_any || !cur_dst_tex) return VK_NULL_HANDLE;
     if (log_techs || active_passes != s_log_p) {
         LOG("[reshade] active output: %dx%u, %d BB pass(es), clarity_stack=%d, ssr=%d, view=%p\n",
             (int)w, h, active_passes, g_settings.gfx_clarity_stack, g_settings.gfx_ssr_stack ? 1 : 0, (void *)cur_src_view);
         s_log_p = active_passes;
-        s_log_stack = g_settings.gfx_clarity_stack; s_log_ssr = (int)g_settings.gfx_ssr_stack;
-        s_log_preset = g_preset.active_preset_idx; s_log_dbg = (int)g_settings.gfx_depth_debug;
     }
     vk_full_barrier(cb);
     if (out_tex) *out_tex = cur_dst_tex;

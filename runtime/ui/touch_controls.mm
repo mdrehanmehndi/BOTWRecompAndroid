@@ -525,10 +525,12 @@ static void hub_compute_header_layout(ImFont *font, HubHeaderLayout *out) {
 extern "C" {
 bool dt_native_comp_sensor_mode(void);
 bool dt_native_comp_detail_open(void);
+bool dt_native_album_detail_open(void);
 bool dt_native_slate_tabs_locked(void);
 bool dt_native_has_sensor_plus(void);
 bool dt_native_comp_can_target(void);
 void dt_native_comp_page_step(int dir);
+void dt_native_album_page_step(int dir);
 void dt_native_map_request_tap(float ux, float uy);
 bool dt_native_map_take_tap_a_ready(void);
 void dt_native_map_set_magnet_active(bool on);
@@ -2321,10 +2323,15 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 } else if (fabsf(tdx) > 70.0f && fabsf(tdx) > fabsf(tdy) * 1.4f) {
                     ui_dragged = true;
                 }
-            } else if (ui_touch_mode == 2 && framepace_screen_active_190(33) && !dt_native_comp_detail_open() &&
+            } else if (ui_touch_mode == 2 &&
+                       ((framepace_screen_active_190(33) && !dt_native_comp_detail_open()) ||
+                        (framepace_screen_active_190(32) && !dt_native_album_detail_open())) &&
                        fabsf(tdx) > 75.0f && fabsf(tdx) > fabsf(tdy) * 1.35f) {
                 ui_dragged = true;
-                dt_native_comp_page_step(tdx < 0.0f ? 1 : -1);
+                if (framepace_screen_active_190(33))
+                    dt_native_comp_page_step(tdx < 0.0f ? 1 : -1);
+                else
+                    dt_native_album_page_step(tdx < 0.0f ? 1 : -1);
                 fingers[f].sx = x;
                 fingers[f].sy = y;
             } else if ((ui_touch_mode == 2 || ui_touch_mode == 3) && fabsf(tdx) > 70.0f && fabsf(tdx) > fabsf(tdy) * 1.4f) {
@@ -2504,9 +2511,14 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                                 dt_native_comp_page_step(ux < 0.0f ? -1 : 1);
                             }
                         } else if (grp == 2 && framepace_screen_active_190(32)) {
-                            if (uy >= -160.0f && uy <= 160.0f && (ux <= -430.0f || ux >= 430.0f)) {
-                                // Album detail left/right < > photo arrows
-                                ui_queue_step(ux < 0.0f ? TB_LEFT : TB_RIGHT, 0);
+                            if (dt_native_album_detail_open()) {
+                                if (uy >= -160.0f && uy <= 160.0f && (ux <= -430.0f || ux >= 430.0f)) {
+                                    // Album detail left/right < > photo arrows
+                                    ui_queue_step(ux < 0.0f ? TB_LEFT : TB_RIGHT, 0);
+                                }
+                            } else if (uy >= -190.0f && uy <= 155.0f && (ux <= -540.0f || ux >= 540.0f)) {
+                                // Album grid < > arrows: native full-page scroll
+                                dt_native_album_page_step(ux < 0.0f ? -1 : 1);
                             }
                         }
                     }
@@ -2526,6 +2538,10 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                         bool inv_ok = widescreen_is_inventory_tab() && sux <= 60.0f;
                         if (framepace_screen_active_190(33)) {
                             if (dt_native_comp_detail_open()) {
+                                ui_queue_step(dx < 0.0f ? TB_RIGHT : TB_LEFT, 0);
+                            }
+                        } else if (framepace_screen_active_190(32)) {
+                            if (dt_native_album_detail_open()) {
                                 ui_queue_step(dx < 0.0f ? TB_RIGHT : TB_LEFT, 0);
                             }
                         } else {

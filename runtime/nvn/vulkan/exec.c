@@ -3235,6 +3235,7 @@ static VkRect2D scissor_rect(void) {
         bool unclip_sheikah_ui = (g_game_version >= 190) &&
                                  !framepace_screen_active_190(32) && !framepace_screen_active_190(33) &&
                                  (framepace_screen_active_190(31) ||
+                                  (framepace_paused() && framepace_screen_active_190(34) && framepace_screen_active_190(44)) ||
                                   (framepace_paused() && framepace_screen_active_190(46) && !widescreen_is_inventory_tab() &&
                                    dt_native_get_pause_tab() != 1 && native_pause_tab_settled()) ||
                                   framepace_screen_active_190(52) || framepace_screen_active_190(53) ||

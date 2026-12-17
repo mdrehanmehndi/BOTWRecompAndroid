@@ -1484,6 +1484,24 @@ static void eui_sync_pause_and_link_yaw(void) {
                     }
                 }
             }
+            if (framepace_screen_active_190(32)) {
+                uint64_t holder = *(const uint64_t *)(uintptr_t)(MAIN_BASE + 0x1d66d58ull);
+                uint64_t mgr = (holder >= GUEST_LO && holder + 8 < GUEST_HI) ? *(const uint64_t *)(uintptr_t)holder : 0;
+                if (mgr >= GUEST_LO && mgr + 0x40 < GUEST_HI) {
+                    uint32_t cnt = *(const uint32_t *)(uintptr_t)(mgr + 0x28);
+                    uint64_t arr = *(const uint64_t *)(uintptr_t)(mgr + 0x30);
+                    if (arr >= GUEST_LO && cnt > 32 && cnt < 128 && arr + 33 * 8 < GUEST_HI) {
+                        uint64_t ascr = *(const uint64_t *)(uintptr_t)(arr + 32 * 8);
+                        if (ascr >= GUEST_LO && ascr + 0x3658 < GUEST_HI) {
+                            uint64_t anim = *(const uint64_t *)(uintptr_t)(ascr + 0x3648);
+                            if (anim >= GUEST_LO && anim + 0x28 < GUEST_HI) {
+                                float af = *(const float *)(uintptr_t)(anim + 0x20);
+                                if (isfinite(af) && af > 0.01f) a_detail = 1;
+                            }
+                        }
+                    }
+                }
+            }
             if (framepace_screen_active_190(33) && framepace_screen_active_190(44)) {
                 uint64_t holder = *(const uint64_t *)(uintptr_t)(MAIN_BASE + 0x1d66d58ull);
                 uint64_t mgr = (holder >= GUEST_LO && holder + 8 < GUEST_HI) ? *(const uint64_t *)(uintptr_t)holder : 0;
@@ -1812,7 +1830,10 @@ static bool native_want_sid30_sheikah_bg_190(void) {
     if (ptgt == 1 || ptgt == 2) return true;
     if (ptgt == 0) return false;
 
-    if (framepace_screen_active_190(42) || framepace_screen_active_190(34)) {
+    if (framepace_screen_active_190(34) && framepace_screen_active_190(44)) {
+        return true;
+    }
+    if (framepace_screen_active_190(42)) {
         return (stgt == 0 || stgt == 2 || stgt == 3);
     }
     // Classic Sheikah Slate screens: Runes (31), Album (32), Compendium (33)
@@ -2837,7 +2858,7 @@ static bool map_scan_nearest_icon_190(Cpu *c, uint64_t map_mgr, float ref_x, flo
                 if (ok && ((*(const uint8_t *)(uintptr_t)(icon + 0x3c) & 0x10u) != 0)) {
                     float ix = *(const float *)(uintptr_t)(icon + 0x34);
                     float iy = *(const float *)(uintptr_t)(icon + 0x38);
-                    if (isfinite(ix) && isfinite(iy) && fabsf(ix) < 625.0f && fabsf(iy) < 345.0f) {
+                    if (isfinite(ix) && isfinite(iy) && fabsf(ix) < 638.0f && fabsf(iy) < 355.0f) {
                         float d = hypotf(ix - ref_x, iy - ref_y);
                         if (d < best_d && map_icon_selectable_190(c, icon)) {
                             best_d = d;
@@ -3248,7 +3269,7 @@ static int fix_eui_hit_190(Cpu *c) {
             map_free_now = cur_enabled && !framepace_screen_active_190(68) && !framepace_screen_active_190(62);
             atomic_store_explicit(&g_map_cursor_free_flag, map_free_now ? 1 : 0, memory_order_release);
             float zoom = *(const float *)(uintptr_t)(mm + 0x888);
-            if (map_free_now && isfinite(zoom) && zoom >= 0.05f && zoom <= 20.0f) {
+            if (map_free_now && isfinite(zoom) && zoom >= 0.01f && zoom <= 20.0f) {
                 float cur_mx = *(const float *)(uintptr_t)(mm + 0x3868);
                 float cur_my = *(const float *)(uintptr_t)(mm + 0x386c);
                 float cur_cx = *(const float *)(uintptr_t)(mm + 0x3878);
