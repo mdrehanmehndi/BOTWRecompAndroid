@@ -185,9 +185,17 @@ static float camera_shoulder_setting(void) {
 static float camera_height_setting(void) {
     float h = g_settings.camera_height;
     if (!isfinite(h)) return 0.0f;
-    if (h < -0.30f) h = -0.30f;
-    if (h > 0.40f) h = 0.40f;
+    if (h < -0.80f) h = -0.80f;
+    if (h > 0.60f) h = 0.60f;
     return fabsf(h) <= 0.002f ? 0.0f : h;
+}
+
+static float camera_pitch_setting(void) {
+    float p = g_settings.camera_pitch_offset;
+    if (!isfinite(p)) return 0.0f;
+    if (p < -0.60f) p = -0.60f;
+    if (p > 0.60f) p = 0.60f;
+    return fabsf(p) <= 0.002f ? 0.0f : p;
 }
 
 static int camera_bow_setting(void) {
@@ -218,18 +226,20 @@ static double cam_now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static bool cam_read_player_pos(float out[3]) {
-    if (g_game_version != 190 || !GUEST_LO) return false;
-    uint64_t slot = (uint64_t)(0x7001e13ed0ull - 0x7000000000ull + GUEST_LO);
-    if (slot + 8 >= GUEST_HI) return false;
-    uint64_t pinfo = *(const uint64_t *)(uintptr_t)slot;
-    if (pinfo < GUEST_LO || (pinfo & 7) || pinfo + 0x98 >= GUEST_HI) return false;
-    float p[3];
-    memcpy(p, (const void *)(uintptr_t)(pinfo + 0x88), sizeof p);
-    if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return false;
-    if (p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f) return false;
-    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
-    return true;
+static uint64_t cam_main_lookat_ptr(void) {
+    if (g_game_version != 190 || !GUEST_LO) return 0;
+    uint64_t slot = (uint64_t)(0x7001e39d10ull - 0x7000000000ull + GUEST_LO);
+    if (slot + 8 >= GUEST_HI) return 0;
+    uint64_t cm = *(const uint64_t *)(uintptr_t)slot;
+    if (cm < GUEST_LO || (cm & 7) || cm + 0x120 >= GUEST_HI) return 0;
+    uint64_t b = cm + 0x28 + 0xd0;
+    uint32_t idx = *(const uint32_t *)(uintptr_t)(b + 0xc);
+    if (idx == 0xffffffffu) return 0;
+    uint64_t p_slot = (idx < 2) ? (b + 0x10 + 8 * (uint64_t)idx) : (b + 0x10);
+    if (p_slot + 8 >= GUEST_HI) return 0;
+    uint64_t cam = *(const uint64_t *)(uintptr_t)p_slot;
+    if (cam < GUEST_LO || (cam & 7) || cam + 0x5c >= GUEST_HI) return 0;
+    return cam;
 }
 
 bool widescreen_in_cutscene(void);
@@ -273,49 +283,79 @@ static bool camera_third_person_active(void) {
 // Smooth per-frame state for Dynamic Motion FOV, Bow Aiming blend & OTS ZL lock-on attenuation.
 static pthread_mutex_t g_cam_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct {
-    bool pos_valid;
-    float prev_pos[3];
     bool cam_at_valid;
+    uint64_t cam_at_cam;
+    uint64_t cam_at_seq;
     float cam_at[3];
+    bool prev_at_valid;
+    uint64_t prev_at_cam;
+    uint64_t prev_at_seq;
+    double prev_at_sec;
+    float prev_at[3];
     double last_sec;
-    uint64_t last_frame;
+    uint64_t last_scene_frame;
+    uint64_t fallback_cam;
+    uint64_t fallback_scene_frame;
     float speed_smooth;
     float dyn_boost;
+    float dyn_vel;
     float bow_blend;
+    bool bow_latched;
     float shoulder_blend;
     float shoulder_target;
     float last_main_fovy;
 } g_cam_state = { .shoulder_blend = 1.0f, .shoulder_target = 1.0f, .last_main_fovy = 0.87266f };
 
 static void camera_state_reset_locked(void) {
-    g_cam_state.pos_valid = false;
     g_cam_state.cam_at_valid = false;
+    g_cam_state.cam_at_cam = 0;
+    g_cam_state.cam_at_seq = 0;
+    g_cam_state.prev_at_valid = false;
+    g_cam_state.prev_at_cam = 0;
+    g_cam_state.prev_at_seq = 0;
+    g_cam_state.prev_at_sec = 0.0;
     g_cam_state.last_sec = 0.0;
-    g_cam_state.last_frame = 0;
+    g_cam_state.last_scene_frame = 0;
+    g_cam_state.fallback_cam = 0;
+    g_cam_state.fallback_scene_frame = 0;
     g_cam_state.speed_smooth = 0.0f;
     g_cam_state.dyn_boost = 0.0f;
+    g_cam_state.dyn_vel = 0.0f;
     g_cam_state.bow_blend = 0.0f;
+    g_cam_state.bow_latched = false;
     g_cam_state.shoulder_blend = 1.0f;
     g_cam_state.shoulder_target = 1.0f;
     g_cam_state.last_main_fovy = 0.87266f;
 }
 
-static void camera_state_tick(bool active_3p, float main_fovy_opt) {
-    extern uint64_t renderer_present_count(void);
-    uint64_t pf = renderer_present_count();
+static void camera_state_tick(bool active_3p, float main_fovy_opt, bool is_main_fovy) {
+    extern uint64_t vk_scene_frame(void);
+    uint64_t sf = vk_scene_frame();
     double now = cam_now_sec();
     pthread_mutex_lock(&g_cam_state_mu);
-    if (main_fovy_opt > 0.01f && main_fovy_opt < 3.0f) g_cam_state.last_main_fovy = main_fovy_opt;
-    bool new_tick = (pf != g_cam_state.last_frame) || (g_cam_state.last_sec <= 0.0) || (now - g_cam_state.last_sec >= 0.010);
-    if (new_tick) {
-        double dt = (g_cam_state.last_sec > 0.0 && now > g_cam_state.last_sec) ? (now - g_cam_state.last_sec) : (1.0 / 60.0);
-        if (dt < 0.001) dt = 0.001;
-        if (dt > 0.08) dt = 0.08;
+    if (is_main_fovy && main_fovy_opt > 0.01f && main_fovy_opt < 3.0f) {
+        g_cam_state.last_main_fovy = main_fovy_opt;
+    }
+    // Advance movement speed & blends at most once per rendered 3D scene frame (never per-call or timer-driven).
+    if (sf != 0 && sf != g_cam_state.last_scene_frame) {
+        double dt = (g_cam_state.last_sec > 0.0 && now > g_cam_state.last_sec) ? (now - g_cam_state.last_sec) : (1.0 / 30.0);
+        if (dt < 0.008) dt = 0.008;
+        if (dt > 0.05) dt = 0.05;
         g_cam_state.last_sec = now;
-        g_cam_state.last_frame = pf;
+        g_cam_state.last_scene_frame = sf;
 
-        float bow_raw = active_3p ? cam_smoothstep(0.76f, 0.62f, g_cam_state.last_main_fovy) : 0.0f;
-        if (bow_raw == 0.0f && !active_3p) {
+        // Bow-aiming detection with hysteresis [0.72, 0.76] rad and monotonic ramp (lo < hi).
+        if (!active_3p) {
+            g_cam_state.bow_latched = false;
+        } else if (g_cam_state.last_main_fovy < 0.72f) {
+            g_cam_state.bow_latched = true;
+        } else if (g_cam_state.last_main_fovy > 0.76f) {
+            g_cam_state.bow_latched = false;
+        }
+        float bow_raw = (active_3p && g_cam_state.bow_latched)
+                            ? (1.0f - cam_smoothstep(0.58f, 0.77f, g_cam_state.last_main_fovy))
+                            : 0.0f;
+        if (!active_3p && bow_raw == 0.0f) {
             g_cam_state.bow_blend = 0.0f;
         } else {
             g_cam_state.bow_blend += (bow_raw - g_cam_state.bow_blend) * (1.0f - expf(-(float)dt * 18.0f));
@@ -327,51 +367,78 @@ static void camera_state_tick(bool active_3p, float main_fovy_opt) {
 
         int dyn_mode = camera_dyn_setting();
         if (dyn_mode == CAM_DYN_OFF || !active_3p) {
-            g_cam_state.pos_valid = false;
+            g_cam_state.prev_at_valid = false;
             g_cam_state.speed_smooth = 0.0f;
             if (dyn_mode == CAM_DYN_OFF) {
                 g_cam_state.dyn_boost = 0.0f;
+                g_cam_state.dyn_vel = 0.0f;
             } else {
-                g_cam_state.dyn_boost += (0.0f - g_cam_state.dyn_boost) * (1.0f - expf(-(float)dt * 2.5f));
-                if (fabsf(g_cam_state.dyn_boost) < 0.0005f) g_cam_state.dyn_boost = 0.0f;
+                float omega = 2.0f / 0.35f;
+                float f = omega * (float)dt;
+                float e = expf(-f);
+                float temp = (g_cam_state.dyn_vel + omega * g_cam_state.dyn_boost) * (float)dt;
+                g_cam_state.dyn_vel = (g_cam_state.dyn_vel - omega * temp) * e;
+                g_cam_state.dyn_boost = (g_cam_state.dyn_boost + temp) * e;
+                if (fabsf(g_cam_state.dyn_boost) < 0.0005f && fabsf(g_cam_state.dyn_vel) < 0.0005f) {
+                    g_cam_state.dyn_boost = 0.0f;
+                    g_cam_state.dyn_vel = 0.0f;
+                }
             }
         } else {
-            float pos[3];
-            bool have_pos = cam_read_player_pos(pos);
-            if (!have_pos && g_cam_state.cam_at_valid) {
-                pos[0] = g_cam_state.cam_at[0];
-                pos[1] = g_cam_state.cam_at[1];
-                pos[2] = g_cam_state.cam_at[2];
-                have_pos = true;
-            }
-            float inst_speed = 0.0f;
-            if (have_pos) {
-                if (g_cam_state.pos_valid) {
-                    float dx = pos[0] - g_cam_state.prev_pos[0];
-                    float dy = pos[1] - g_cam_state.prev_pos[1];
-                    float dz = pos[2] - g_cam_state.prev_pos[2];
-                    float disp = sqrtf(dx * dx + dy * dy + dz * dz);
-                    if (disp < 6.0f) {
-                        inst_speed = disp / (float)dt;
-                    } else {
+            // Horizontal (XZ) speed from ONLY the single main gameplay camera's unmodified mAt.
+            if (g_cam_state.cam_at_valid && g_cam_state.cam_at_seq != g_cam_state.prev_at_seq) {
+                float inst_speed = 0.0f;
+                bool reset_sample = false;
+                if (g_cam_state.prev_at_valid && g_cam_state.prev_at_cam == g_cam_state.cam_at_cam) {
+                    double dt_at = (g_cam_state.prev_at_sec > 0.0 && now > g_cam_state.prev_at_sec)
+                                       ? (now - g_cam_state.prev_at_sec)
+                                       : dt;
+                    if (dt_at < 0.008) dt_at = 0.008;
+                    if (dt_at > 0.05) dt_at = 0.05;
+                    float dx = g_cam_state.cam_at[0] - g_cam_state.prev_at[0];
+                    float dz = g_cam_state.cam_at[2] - g_cam_state.prev_at[2];
+                    float dist_xz = hypotf(dx, dz);
+                    if (dist_xz > 2.5f) {
                         g_cam_state.speed_smooth = 0.0f;
+                        reset_sample = true;
+                    } else {
+                        inst_speed = dist_xz / (float)dt_at;
                     }
                 }
-                g_cam_state.prev_pos[0] = pos[0];
-                g_cam_state.prev_pos[1] = pos[1];
-                g_cam_state.prev_pos[2] = pos[2];
-                g_cam_state.pos_valid = true;
-            } else {
-                g_cam_state.pos_valid = false;
+                g_cam_state.prev_at[0] = g_cam_state.cam_at[0];
+                g_cam_state.prev_at[1] = g_cam_state.cam_at[1];
+                g_cam_state.prev_at[2] = g_cam_state.cam_at[2];
+                g_cam_state.prev_at_cam = g_cam_state.cam_at_cam;
+                g_cam_state.prev_at_seq = g_cam_state.cam_at_seq;
+                g_cam_state.prev_at_sec = now;
+                g_cam_state.prev_at_valid = true;
+
+                if (!reset_sample) {
+                    if (inst_speed < 1.5f) inst_speed = 0.0f;
+                    g_cam_state.speed_smooth += (inst_speed - g_cam_state.speed_smooth) * (1.0f - expf(-(float)dt / 0.12f));
+                    if (inst_speed == 0.0f && g_cam_state.speed_smooth < 0.05f) g_cam_state.speed_smooth = 0.0f;
+                }
+            } else if (!g_cam_state.cam_at_valid) {
+                g_cam_state.prev_at_valid = false;
+                g_cam_state.speed_smooth = 0.0f;
             }
-            g_cam_state.speed_smooth += (inst_speed - g_cam_state.speed_smooth) * (1.0f - expf(-(float)dt * 8.0f));
+
             float max_boost = (dyn_mode == CAM_DYN_SUBTLE) ? 0.06f : 0.14f;
-            float target_boost = (g_cam_state.bow_blend > 0.45f)
+            float target_boost = (g_cam_state.bow_blend > 0.45f || g_cam_state.speed_smooth <= 6.2f)
                                      ? 0.0f
-                                     : max_boost * cam_smoothstep(6.5f, 15.5f, g_cam_state.speed_smooth);
-            float rate = (target_boost > g_cam_state.dyn_boost) ? 3.5f : 2.5f;
-            g_cam_state.dyn_boost += (target_boost - g_cam_state.dyn_boost) * (1.0f - expf(-(float)dt * rate));
-            if (target_boost == 0.0f && fabsf(g_cam_state.dyn_boost) < 0.0005f) g_cam_state.dyn_boost = 0.0f;
+                                     : max_boost * cam_smoothstep(6.2f, 14.5f, g_cam_state.speed_smooth);
+            float tau = (target_boost > g_cam_state.dyn_boost) ? 0.25f : 0.35f;
+            float omega = 2.0f / tau;
+            float f = omega * (float)dt;
+            float e = expf(-f);
+            float d = g_cam_state.dyn_boost - target_boost;
+            float temp = (g_cam_state.dyn_vel + omega * d) * (float)dt;
+            g_cam_state.dyn_vel = (g_cam_state.dyn_vel - omega * temp) * e;
+            g_cam_state.dyn_boost = target_boost + (d + temp) * e;
+            if (target_boost == 0.0f && fabsf(g_cam_state.dyn_boost) < 0.0005f && fabsf(g_cam_state.dyn_vel) < 0.0005f) {
+                g_cam_state.dyn_boost = 0.0f;
+                g_cam_state.dyn_vel = 0.0f;
+            }
         }
     }
     pthread_mutex_unlock(&g_cam_state_mu);
@@ -381,8 +448,8 @@ static float camera_effective_fov_mul(float orig_fovy, bool is_169_proj, float f
     bool in_cut = false;
     bool active = fov_scene_active(map3d_open, &in_cut);
     float base_fov = camera_fov_setting();
-    bool is_main_world = far_z > 1000.0f || far_z <= 0.0f;
-    if (advance_tick && is_main_world) camera_state_tick(active && !in_cut, orig_fovy);
+    bool is_main_world = is_169_proj && far_z > 1000.0f;
+    if (advance_tick && is_main_world) camera_state_tick(active && !in_cut, orig_fovy, true);
     if (!active || !is_169_proj) return 1.0f;
     if (in_cut) return camera_cutscene_setting() == CAM_CUTSCENE_CUSTOM ? base_fov : 1.0f;
 
@@ -407,87 +474,57 @@ static bool camera_any_fov_feature_enabled(void) {
 static bool camera_any_pose_feature_enabled(void) {
     return fabsf(camera_dist_setting() - 1.0f) > 0.002f ||
            fabsf(camera_shoulder_setting()) > 0.002f ||
-           fabsf(camera_height_setting()) > 0.002f;
+           fabsf(camera_height_setting()) > 0.002f ||
+           fabsf(camera_pitch_setting()) > 0.002f;
 }
 
-// ---- Non-destructive third-person LookAtCamera pullback, OTS shoulder shift & height offset
-enum { CAM_SLOTS = 32 };
-typedef struct {
-    uint64_t cam, last_use;
-    float orig_eye[3], orig_at[3];
-    float applied_eye[3], applied_at[3];
-    bool modified;
-} SeenCam;
-static pthread_mutex_t g_cam_look_mu = PTHREAD_MUTEX_INITIALIZER;
-static SeenCam g_seen_cams[CAM_SLOTS];
-static uint64_t g_cam_tick;
-static int g_cam_mod_count;
-static _Atomic bool g_cam_used;
-
-static bool cam_vec3_near(const float a[3], const float b[3], float eps) {
-    return fabsf(a[0] - b[0]) < eps && fabsf(a[1] - b[1]) < eps && fabsf(a[2] - b[2]) < eps;
+// ---- Output-matrix-only third-person LookAtCamera pullback, OTS shoulder shift, height & vertical framing
+// Never mutates guest mPos (+0x38), mAt (+0x44), or mUp (+0x50) so BOTW's spring-damper solver cannot fight/oscillate,
+// and writes only the deterministic 3x4 view matrix to dst (x1) so multiple passes per frame are 100% idempotent.
+static bool cam_read_player_pos_checked(float out[3]) {
+    if (g_game_version != 190 || !GUEST_LO) return false;
+    uint64_t slot = (uint64_t)(0x7001e13ed0ull - 0x7000000000ull + GUEST_LO);
+    if (slot + 8 >= GUEST_HI) return false;
+    uint64_t pinfo = *(const uint64_t *)(uintptr_t)slot;
+    if (pinfo < GUEST_LO || (pinfo & 7) || pinfo + 0x98 >= GUEST_HI) return false;
+    float p[3];
+    memcpy(p, (const void *)(uintptr_t)(pinfo + 0x88), sizeof p);
+    if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return false;
+    if (p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f) return false;
+    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+    return true;
 }
 
-void widescreen_camera_lookat(uint64_t cam) {
-    if (!cam) return;
-    if (g_game_version >= 182 && GUEST_LO && (cam < GUEST_LO || cam + 0x5c > GUEST_HI)) return;
+bool widescreen_camera_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_at[3]) {
+    if (!cam) return false;
+    if (g_game_version >= 182 && GUEST_LO && (cam < GUEST_LO || cam + 0x5c > GUEST_HI)) return false;
+
+    bool user_wants_offset = camera_any_pose_feature_enabled();
+    bool want_dyn_track = camera_dyn_setting() != CAM_DYN_OFF;
+    if (!user_wants_offset && !want_dyn_track) return false;
+
+    // Strict main-camera filtering: on v1.9.0 require exact CameraMgr active LookAtCamera* match.
+    uint64_t main_cam = cam_main_lookat_ptr();
+    if (main_cam != 0 && cam != main_cam) return false;
+
     float f[9];
     memcpy(f, (const void *)(uintptr_t)(cam + 0x38), sizeof f);
     for (int i = 0; i < 9; i++) {
-        if (!isfinite(f[i])) return;
+        if (!isfinite(f[i])) return false;
     }
+
     float orig_eye[3] = {f[0], f[1], f[2]};
     float orig_at[3] = {f[3], f[4], f[5]};
-    float dx0 = orig_eye[0] - orig_at[0], dy0 = orig_eye[1] - orig_at[1], dz0 = orig_eye[2] - orig_at[2];
-    float d0 = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
-
-    bool user_wants_offset = camera_any_pose_feature_enabled();
-    if (!user_wants_offset && !atomic_load_explicit(&g_cam_used, memory_order_acquire)) {
-        if ((fabsf(f[0]) + fabsf(f[1]) + fabsf(f[2])) > 1.0f && f[7] > 0.35f && d0 >= 0.85f && d0 <= 30.0f) {
-            pthread_mutex_lock(&g_cam_state_mu);
-            g_cam_state.cam_at[0] = orig_at[0];
-            g_cam_state.cam_at[1] = orig_at[1];
-            g_cam_state.cam_at[2] = orig_at[2];
-            g_cam_state.cam_at_valid = true;
-            pthread_mutex_unlock(&g_cam_state_mu);
-        }
-        return;
-    }
-
-    float dist_mul = camera_dist_setting();
-    float shoulder_off = camera_shoulder_setting();
-    float height_off = camera_height_setting();
-
-    pthread_mutex_lock(&g_cam_look_mu);
-    int idx = -1, free_idx = -1, lru_idx = 0;
-    uint64_t lru = UINT64_MAX;
-    for (int i = 0; i < CAM_SLOTS; i++) {
-        if (g_seen_cams[i].cam == cam) { idx = i; break; }
-        if (!g_seen_cams[i].cam && free_idx < 0) free_idx = i;
-        if (g_seen_cams[i].cam && g_seen_cams[i].last_use < lru) lru = g_seen_cams[i].last_use, lru_idx = i;
-    }
-    if (idx >= 0 && g_seen_cams[idx].modified &&
-        cam_vec3_near(orig_eye, g_seen_cams[idx].applied_eye, 2e-4f) &&
-        cam_vec3_near(orig_at, g_seen_cams[idx].applied_at, 2e-4f)) {
-        memcpy(orig_eye, g_seen_cams[idx].orig_eye, sizeof orig_eye);
-        memcpy(orig_at, g_seen_cams[idx].orig_at, sizeof orig_at);
-    }
-
+    float orig_up[3] = {f[6], f[7], f[8]};
     float dx = orig_eye[0] - orig_at[0], dy = orig_eye[1] - orig_at[1], dz = orig_eye[2] - orig_at[2];
     float orig_dist = sqrtf(dx * dx + dy * dy + dz * dz);
+
     bool is_world_cam = (fabsf(orig_eye[0]) + fabsf(orig_eye[1]) + fabsf(orig_eye[2])) > 1.0f &&
-                        f[7] > 0.35f && orig_dist >= 0.85f && orig_dist <= 30.0f;
-    if (is_world_cam) {
-        pthread_mutex_lock(&g_cam_state_mu);
-        g_cam_state.cam_at[0] = orig_at[0];
-        g_cam_state.cam_at[1] = orig_at[1];
-        g_cam_state.cam_at[2] = orig_at[2];
-        g_cam_state.cam_at_valid = true;
-        pthread_mutex_unlock(&g_cam_state_mu);
-    }
+                        orig_up[1] > 0.35f && orig_dist >= 0.85f && orig_dist <= 30.0f;
+    if (!is_world_cam) return false;
 
     float link_pos[3];
-    bool have_link = cam_read_player_pos(link_pos);
+    bool have_link = cam_read_player_pos_checked(link_pos);
     bool link_near = !have_link;
     float hz_at_link = 0.0f;
     if (have_link) {
@@ -497,20 +534,43 @@ void widescreen_camera_lookat(uint64_t cam) {
         link_near = (ax * ax + ay * ay + az * az) <= (7.5f * 7.5f) &&
                     (ex * ex + ey * ey + ez * ez) <= (35.0f * 35.0f);
     }
+    if (main_cam == 0 && !link_near) return false;
 
-    bool should_apply = user_wants_offset && is_world_cam && link_near && camera_third_person_active();
-    if (!should_apply) {
-        if (idx >= 0 && g_seen_cams[idx].modified) {
-            float restore[6] = {orig_eye[0], orig_eye[1], orig_eye[2], orig_at[0], orig_at[1], orig_at[2]};
-            memcpy((void *)(uintptr_t)(cam + 0x38), restore, sizeof restore);
-            g_seen_cams[idx].modified = false;
-            g_seen_cams[idx].last_use = ++g_cam_tick;
-            if (g_cam_mod_count > 0) g_cam_mod_count--;
-            if (g_cam_mod_count == 0) atomic_store_explicit(&g_cam_used, false, memory_order_release);
+    bool active_3p = camera_third_person_active();
+    if (!active_3p) return false;
+
+    // If CameraMgr pointer is unavailable (non-1.9.0 / unit tests), lock to a single camera pointer per scene frame.
+    if (main_cam == 0) {
+        extern uint64_t vk_scene_frame(void);
+        uint64_t sf = vk_scene_frame();
+        pthread_mutex_lock(&g_cam_state_mu);
+        if (sf != g_cam_state.fallback_scene_frame || g_cam_state.fallback_cam == 0) {
+            g_cam_state.fallback_cam = cam;
+            g_cam_state.fallback_scene_frame = sf;
         }
-        pthread_mutex_unlock(&g_cam_look_mu);
-        return;
+        bool same_cam = (g_cam_state.fallback_cam == cam);
+        pthread_mutex_unlock(&g_cam_state_mu);
+        if (!same_cam) return false;
     }
+
+    // Record unmodified mAt of the single main gameplay camera for Dynamic Motion FOV.
+    pthread_mutex_lock(&g_cam_state_mu);
+    g_cam_state.cam_at[0] = orig_at[0];
+    g_cam_state.cam_at[1] = orig_at[1];
+    g_cam_state.cam_at[2] = orig_at[2];
+    g_cam_state.cam_at_cam = cam;
+    g_cam_state.cam_at_seq++;
+    g_cam_state.cam_at_valid = true;
+    pthread_mutex_unlock(&g_cam_state_mu);
+
+    if (!user_wants_offset || !link_near) return false;
+
+    uint64_t target_dst = (dst && !(dst & 3) && dst >= 0x10000ull) ? dst : (cam + 0x08ull);
+
+    float dist_mul = camera_dist_setting();
+    float shoulder_off = camera_shoulder_setting();
+    float height_off = camera_height_setting();
+    float pitch_off = camera_pitch_setting();
 
     // Smoothly taper OTS shoulder offset during ZL lock-on (at shifts toward target), tight walls, and bow aiming.
     float lock_t = have_link ? (1.0f - cam_smoothstep(1.25f, 2.50f, hz_at_link)) : 1.0f;
@@ -527,7 +587,7 @@ void widescreen_camera_lookat(uint64_t cam) {
     // Positive shoulder shifts camera right -> frames Link on the left side of the screen (OTS).
     float inv_d = (orig_dist > 1e-4f) ? (1.0f / orig_dist) : 0.0f;
     float fx = -dx * inv_d, fy = -dy * inv_d, fz = -dz * inv_d;
-    float ux = f[6], uy = f[7], uz = f[8];
+    float ux = orig_up[0], uy = orig_up[1], uz = orig_up[2];
     float ulen = sqrtf(ux * ux + uy * uy + uz * uz);
     if (ulen > 1e-4f) { ux /= ulen; uy /= ulen; uz /= ulen; }
     else { ux = 0.0f; uy = 1.0f; uz = 0.0f; }
@@ -540,50 +600,85 @@ void widescreen_camera_lookat(uint64_t cam) {
 
     float new_dist = orig_dist;
     if (dist_mul >= 1.0f) {
-        // Wall / indoor / shrine clearance taper: keeps pullback inside geometry when BotW pulls camera close.
         float wall_t = cam_smoothstep(1.35f, 3.60f, orig_dist);
         float aim_atten = 1.0f - bow_t * 0.65f;
         float extra = orig_dist * (dist_mul - 1.0f) * wall_t * aim_atten;
         float max_extra = fmaxf(0.0f, (orig_dist - 1.25f) * 0.85f);
         new_dist = orig_dist + fminf(extra, max_extra);
     } else {
-        // Safe head clearance: OTS shoulder shift avoids Link's head so closer 0.85m zoom stays clip-free.
         float ots_clear = 0.20f * fminf(1.0f, fabsf(eff_shoulder) / 0.35f);
         float safe_min = fminf(orig_dist, 1.05f - ots_clear);
         new_dist = fmaxf(safe_min, orig_dist * dist_mul);
     }
 
     float ceil_t = cam_smoothstep(1.20f, 3.00f, orig_dist);
-    float max_h = orig_dist * 0.18f;
+    float max_h = orig_dist * 0.30f;
     float eff_h = height_off * ceil_t;
     if (eff_h > max_h) eff_h = max_h;
     if (eff_h < -max_h) eff_h = -max_h;
 
+    float bow_pitch_atten = (camera_bow_setting() != CAM_BOW_KEEP) ? (1.0f - bow_t) : 1.0f;
+    float max_pitch = orig_dist * 0.45f;
+    float eff_pitch = pitch_off * ceil_t * bow_pitch_atten;
+    if (eff_pitch > max_pitch) eff_pitch = max_pitch;
+    if (eff_pitch < -max_pitch) eff_pitch = -max_pitch;
+
     float s = orig_dist > 1e-4f ? (new_dist / orig_dist) : 1.0f;
     float new_at[3] = {
         orig_at[0] + rx * eff_shoulder,
-        orig_at[1] + ry * eff_shoulder + eff_h,
+        orig_at[1] + ry * eff_shoulder + eff_h + eff_pitch,
         orig_at[2] + rz * eff_shoulder
     };
     float new_eye[3] = {
-        new_at[0] + dx * s,
-        new_at[1] + dy * s,
-        new_at[2] + dz * s
+        orig_at[0] + rx * eff_shoulder + dx * s,
+        orig_at[1] + ry * eff_shoulder + eff_h + dy * s,
+        orig_at[2] + rz * eff_shoulder + dz * s
     };
-    float out[6] = {new_eye[0], new_eye[1], new_eye[2], new_at[0], new_at[1], new_at[2]};
-    memcpy((void *)(uintptr_t)(cam + 0x38), out, sizeof out);
 
-    if (idx < 0) idx = (free_idx >= 0) ? free_idx : lru_idx;
-    if (!g_seen_cams[idx].modified) g_cam_mod_count++;
-    g_seen_cams[idx].cam = cam;
-    g_seen_cams[idx].last_use = ++g_cam_tick;
-    memcpy(g_seen_cams[idx].orig_eye, orig_eye, sizeof orig_eye);
-    memcpy(g_seen_cams[idx].orig_at, orig_at, sizeof orig_at);
-    memcpy(g_seen_cams[idx].applied_eye, new_eye, sizeof new_eye);
-    memcpy(g_seen_cams[idx].applied_at, new_at, sizeof new_at);
-    g_seen_cams[idx].modified = true;
-    atomic_store_explicit(&g_cam_used, true, memory_order_release);
-    pthread_mutex_unlock(&g_cam_look_mu);
+    // Safe floor clamp relative to Link's mAt.y (and feet when known) so lowering height never clips under ground.
+    float floor_y = have_link ? fmaxf(link_pos[1] + 0.30f, orig_at[1] - 1.15f) : (orig_at[1] - 1.05f);
+    floor_y = fminf(floor_y, orig_eye[1]);
+    if (new_eye[1] < floor_y) new_eye[1] = floor_y;
+
+    // Build sead::Matrix34f view matrix directly in double precision (mPos/mAt/mUp remain 100% untouched).
+    double zx = (double)new_eye[0] - (double)new_at[0];
+    double zy = (double)new_eye[1] - (double)new_at[1];
+    double zz = (double)new_eye[2] - (double)new_at[2];
+    double zlen = sqrt(zx * zx + zy * zy + zz * zz);
+    if (!(zlen > 1e-5)) return false;
+    zx /= zlen; zy /= zlen; zz /= zlen;
+
+    double xx = (double)uy * zz - (double)uz * zy;
+    double xy = (double)uz * zx - (double)ux * zz;
+    double xz = (double)ux * zy - (double)uy * zx;
+    double xlen = sqrt(xx * xx + xy * xy + xz * xz);
+    if (!(xlen > 1e-5)) return false;
+    xx /= xlen; xy /= xlen; xz /= xlen;
+
+    double yx = zy * xz - zz * xy;
+    double yy = zz * xx - zx * xz;
+    double yz = zx * xy - zy * xx;
+    double ylen = sqrt(yx * yx + yy * yy + yz * yz);
+    if (!(ylen > 1e-5)) return false;
+    yx /= ylen; yy /= ylen; yz /= ylen;
+
+    double tx = -(xx * (double)new_eye[0] + xy * (double)new_eye[1] + xz * (double)new_eye[2]);
+    double ty = -(yx * (double)new_eye[0] + yy * (double)new_eye[1] + yz * (double)new_eye[2]);
+    double tz = -(zx * (double)new_eye[0] + zy * (double)new_eye[1] + zz * (double)new_eye[2]);
+
+    float mat[12] = {
+        (float)xx, (float)xy, (float)xz, (float)tx,
+        (float)yx, (float)yy, (float)yz, (float)ty,
+        (float)zx, (float)zy, (float)zz, (float)tz,
+    };
+    for (int i = 0; i < 12; i++) {
+        if (!isfinite(mat[i])) return false;
+    }
+
+    memcpy((void *)(uintptr_t)target_dst, mat, sizeof mat);
+    if (out_eye) { out_eye[0] = new_eye[0]; out_eye[1] = new_eye[1]; out_eye[2] = new_eye[2]; }
+    if (out_at)  { out_at[0]  = new_at[0];  out_at[1]  = new_at[1];  out_at[2]  = new_at[2];  }
+    return true;
 }
 static _Atomic float g_map3d_zoom = 1.0f;
 void widescreen_set_map3d_zoom(float z) {
@@ -638,12 +733,6 @@ RT_ON_RESET(widescreen_reset) {
     log_nseen = log_vert_n = log_wide_n = 0;
     atomic_store_explicit(&vert_used, false, memory_order_release);
     pthread_mutex_unlock(&vert_mu);
-    pthread_mutex_lock(&g_cam_look_mu);
-    memset(g_seen_cams, 0, sizeof g_seen_cams);
-    g_cam_tick = 0;
-    g_cam_mod_count = 0;
-    atomic_store_explicit(&g_cam_used, false, memory_order_release);
-    pthread_mutex_unlock(&g_cam_look_mu);
     pthread_mutex_lock(&g_cam_state_mu);
     camera_state_reset_locked();
     pthread_mutex_unlock(&g_cam_state_mu);
@@ -763,7 +852,8 @@ void rt_persp_update(uint64_t proj) {
         if (tracked_wide) want_aspect = 16.0f / 9.0f * shape;
         bool uw_already_wide = (idx < 0) && reshaped && shape > 1.001f && is_16_9(p[6] / shape);
         bool is_target_169 = is169 || tracked_wide || uw_already_wide;
-        float fov_mul = (fov_active && is_target_169) ? fov_user : 1.0f;
+        bool is_world_proj = p[1] > 1000.0f;
+        float fov_mul = (fov_active && is_target_169 && is_world_proj) ? fov_user : 1.0f;
         float orig_fovy = p[2];
         bool apply = false;
         if (map3d_zooming) {
@@ -782,12 +872,10 @@ void rt_persp_update(uint64_t proj) {
                 bool same_nf = seen_vert[idx].near_z == p[0] && seen_vert[idx].far_z == p[1];
                 bool trig_ok = same_zoom && same_fov && trig_scaled_match(&seen_vert[idx], p) &&
                                fabsf(p[2] - seen_vert[idx].orig_fovy) <= 1e-4f;
-                if (same_nf && !trig_ok) {
-                    apply = true;
-                } else if (trig_ok) {
-                    seen_vert[idx].near_z = p[0];
-                    seen_vert[idx].far_z = p[1];
+                if (trig_ok && same_nf) {
                     seen_vert[idx].last_use = ++vert_tick;
+                } else if (trig_scaled_match(&seen_vert[idx], p) || same_nf) {
+                    apply = true;
                 } else {
                     seen_vert[idx].proj = 0;
                     seen_vert_zoom[idx] = 1.0f;
@@ -895,17 +983,6 @@ uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     float shape = load_shape();
     bool ws_ok = widescreen_allowed();
     bool do_vert = ws_ok && shape_vert_plus(shape);
-    extern bool framepace_screen_active_190(int);
-    bool map3d_open = g_game_version >= 190 && framepace_screen_active_190(34) && framepace_screen_active_190(44);
-    float orig_fovy_bits = 0.0f;
-    memcpy(&orig_fovy_bits, &orig_s0, 4);
-    float fov_user = camera_any_fov_feature_enabled()
-                         ? camera_effective_fov_mul(orig_fovy_bits, true, 25000.0f, map3d_open, false)
-                         : 1.0f;
-    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
-    if (!fov_active) {
-        if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;
-    }
     if (!proj) return orig_s0;
     uintptr_t vt_obj = 0;
     memcpy(&vt_obj, (const void *)(uintptr_t)proj, sizeof vt_obj);
@@ -914,6 +991,17 @@ uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     memcpy(&fovy, &orig_s0, 4);
     if (!isfinite(fovy) || fovy <= 0.01f || fovy >= 3.0f) return orig_s0;
     const float *p = (const float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect
+    extern bool framepace_screen_active_190(int);
+    bool map3d_open = g_game_version >= 190 && framepace_screen_active_190(34) && framepace_screen_active_190(44);
+    bool is_world_proj = isfinite(p[1]) && p[1] > 1000.0f;
+    bool is_169_proj = is_16_9(p[6]) || (ws_ok && shape_reshaped(shape) && is_16_9(p[6] / shape));
+    float fov_user = (camera_any_fov_feature_enabled() && is_world_proj && is_169_proj)
+                         ? camera_effective_fov_mul(fovy, true, p[1], map3d_open, false)
+                         : 1.0f;
+    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
+    if (!fov_active) {
+        if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;
+    }
     float eff_shape = ws_ok ? shape : 1.0f;
     float vert_div = do_vert ? eff_shape : 1.0f;
     if (is_16_9(p[6])) {

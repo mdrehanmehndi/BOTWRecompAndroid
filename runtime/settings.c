@@ -40,6 +40,7 @@ Settings g_settings = {
     .camera_dist = 1.0f,
     .camera_shoulder = 0.0f,
     .camera_height = 0.0f,
+    .camera_pitch_offset = 0.0f,
     .camera_bow_fov = CAM_BOW_VANILLA,
     .camera_dyn_fov = CAM_DYN_OFF,
     .camera_cutscene_fov = CAM_CUTSCENE_VANILLA,
@@ -244,16 +245,16 @@ static bool g_have_defaults;
 
 typedef struct {
     int id;
-    float fov, dist, shoulder, height;
+    float fov, dist, shoulder, height, pitch;
     int bow, dyn;
 } CamPresetDef;
 
 static const CamPresetDef k_cam_presets[] = {
-    {CAM_PRESET_VANILLA,         1.00f, 1.00f, 0.00f, 0.00f, CAM_BOW_VANILLA, CAM_DYN_OFF},
-    {CAM_PRESET_OTS,             0.95f, 0.60f, 0.45f, 0.10f, CAM_BOW_KEEP,    CAM_DYN_OFF},
-    {CAM_PRESET_CLOSE_CINEMATIC, 0.92f, 0.72f, 0.00f, 0.05f, CAM_BOW_VANILLA, CAM_DYN_OFF},
-    {CAM_PRESET_WIDE_ACTION,     1.15f, 1.15f, 0.00f, 0.10f, CAM_BOW_VANILLA, CAM_DYN_SUBTLE},
-    {CAM_PRESET_ULTRA_EXPLORE,   1.30f, 1.30f, 0.00f, 0.15f, CAM_BOW_VANILLA, CAM_DYN_STRONG},
+    {CAM_PRESET_VANILLA,         1.00f, 1.00f, 0.00f, 0.00f,  0.00f, CAM_BOW_VANILLA, CAM_DYN_OFF},
+    {CAM_PRESET_OTS,             0.95f, 0.60f, 0.45f, 0.10f, -0.15f, CAM_BOW_KEEP,    CAM_DYN_OFF},
+    {CAM_PRESET_CLOSE_CINEMATIC, 0.92f, 0.72f, 0.00f, 0.05f,  0.00f, CAM_BOW_VANILLA, CAM_DYN_OFF},
+    {CAM_PRESET_WIDE_ACTION,     1.15f, 1.15f, 0.00f, 0.10f,  0.00f, CAM_BOW_VANILLA, CAM_DYN_SUBTLE},
+    {CAM_PRESET_ULTRA_EXPLORE,   1.30f, 1.30f, 0.00f, 0.15f,  0.00f, CAM_BOW_VANILLA, CAM_DYN_STRONG},
 };
 
 void settings_camera_apply_preset(int preset) {
@@ -264,6 +265,7 @@ void settings_camera_apply_preset(int preset) {
             g_settings.camera_dist = k_cam_presets[i].dist;
             g_settings.camera_shoulder = k_cam_presets[i].shoulder;
             g_settings.camera_height = k_cam_presets[i].height;
+            g_settings.camera_pitch_offset = k_cam_presets[i].pitch;
             g_settings.camera_bow_fov = k_cam_presets[i].bow;
             g_settings.camera_dyn_fov = k_cam_presets[i].dyn;
             return;
@@ -279,6 +281,7 @@ void settings_camera_sync_preset(void) {
             fabsf(g_settings.camera_dist - p->dist) < 0.003f &&
             fabsf(g_settings.camera_shoulder - p->shoulder) < 0.003f &&
             fabsf(g_settings.camera_height - p->height) < 0.003f &&
+            fabsf(g_settings.camera_pitch_offset - p->pitch) < 0.003f &&
             g_settings.camera_bow_fov == p->bow &&
             g_settings.camera_dyn_fov == p->dyn) {
             g_settings.camera_preset = p->id;
@@ -315,6 +318,7 @@ void settings_reset_defaults(void) {
     g_settings.camera_dist = d->camera_dist;
     g_settings.camera_shoulder = d->camera_shoulder;
     g_settings.camera_height = d->camera_height;
+    g_settings.camera_pitch_offset = d->camera_pitch_offset;
     g_settings.camera_bow_fov = d->camera_bow_fov;
     g_settings.camera_dyn_fov = d->camera_dyn_fov;
     g_settings.camera_cutscene_fov = d->camera_cutscene_fov;
@@ -393,6 +397,7 @@ void settings_load(void) {
         else if (!strcmp(key, "camera_dist")) g_settings.camera_dist = (float)atof(val);
         else if (!strcmp(key, "camera_shoulder")) g_settings.camera_shoulder = (float)atof(val);
         else if (!strcmp(key, "camera_height")) g_settings.camera_height = (float)atof(val);
+        else if (!strcmp(key, "camera_pitch_offset")) g_settings.camera_pitch_offset = (float)atof(val);
         else if (!strcmp(key, "camera_bow_fov")) g_settings.camera_bow_fov = atoi(val);
         else if (!strcmp(key, "camera_dyn_fov")) g_settings.camera_dyn_fov = atoi(val);
         else if (!strcmp(key, "camera_cutscene_fov")) g_settings.camera_cutscene_fov = atoi(val);
@@ -552,9 +557,13 @@ void settings_load(void) {
     if (g_settings.camera_shoulder > 1.00f) g_settings.camera_shoulder = 1.00f;
     if (fabsf(g_settings.camera_shoulder) < 0.003f) g_settings.camera_shoulder = 0.0f;
     if (!isfinite(g_settings.camera_height)) g_settings.camera_height = 0.0f;
-    if (g_settings.camera_height < -0.30f) g_settings.camera_height = -0.30f;
-    if (g_settings.camera_height > 0.40f) g_settings.camera_height = 0.40f;
+    if (g_settings.camera_height < -0.80f) g_settings.camera_height = -0.80f;
+    if (g_settings.camera_height > 0.60f) g_settings.camera_height = 0.60f;
     if (fabsf(g_settings.camera_height) < 0.003f) g_settings.camera_height = 0.0f;
+    if (!isfinite(g_settings.camera_pitch_offset)) g_settings.camera_pitch_offset = 0.0f;
+    if (g_settings.camera_pitch_offset < -0.60f) g_settings.camera_pitch_offset = -0.60f;
+    if (g_settings.camera_pitch_offset > 0.60f) g_settings.camera_pitch_offset = 0.60f;
+    if (fabsf(g_settings.camera_pitch_offset) < 0.003f) g_settings.camera_pitch_offset = 0.0f;
     if (g_settings.camera_bow_fov < 0 || g_settings.camera_bow_fov >= CAM_BOW_COUNT) g_settings.camera_bow_fov = CAM_BOW_VANILLA;
     if (g_settings.camera_dyn_fov < 0 || g_settings.camera_dyn_fov >= CAM_DYN_COUNT) g_settings.camera_dyn_fov = CAM_DYN_OFF;
     if (g_settings.camera_cutscene_fov < 0 || g_settings.camera_cutscene_fov >= CAM_CUTSCENE_COUNT)
@@ -648,9 +657,9 @@ static void settings_save_locked(void) {
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
     fprintf(f, "color_saturation = %.2f\ncolor_contrast = %.2f\ncolor_brightness = %.2f\n", g_settings.color_saturation, g_settings.color_contrast, g_settings.color_brightness);
     fprintf(f, "camera_preset = %d\ncamera_fov = %.2f\ncamera_dist = %.2f\ncamera_shoulder = %.2f\ncamera_height = %.2f\n"
-               "camera_bow_fov = %d\ncamera_dyn_fov = %d\ncamera_cutscene_fov = %d\n",
+               "camera_pitch_offset = %.2f\ncamera_bow_fov = %d\ncamera_dyn_fov = %d\ncamera_cutscene_fov = %d\n",
             g_settings.camera_preset, g_settings.camera_fov, g_settings.camera_dist, g_settings.camera_shoulder,
-            g_settings.camera_height, g_settings.camera_bow_fov, g_settings.camera_dyn_fov,
+            g_settings.camera_height, g_settings.camera_pitch_offset, g_settings.camera_bow_fov, g_settings.camera_dyn_fov,
             g_settings.camera_cutscene_fov);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);

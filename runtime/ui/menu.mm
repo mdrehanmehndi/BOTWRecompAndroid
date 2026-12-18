@@ -819,13 +819,23 @@ static void tab_display(void) {
         }
 
         float height = g_settings.camera_height;
-        if (height < -0.30f) height = -0.30f;
-        if (height > 0.40f) height = 0.40f;
+        if (height < -0.80f) height = -0.80f;
+        if (height > 0.60f) height = 0.60f;
         if (fabsf(height) < 0.005f) height = 0.0f;
-        if (opt_slider("Camera Height", &height, -0.30f, 0.40f, 0.05f, 0.00f, "%+.2f",
-                       "Adjusts vertical framing (-0.30 to +0.40) during third-person gameplay so you can see more of the "
-                       "horizon or raise Link above bottom touch controls.")) {
+        if (opt_slider("Camera Height", &height, -0.80f, 0.60f, 0.05f, 0.00f, "%+.2f",
+                       "Adjusts vertical camera height (-0.80 to +0.60) during third-person gameplay with safe ground-plane "
+                       "clamping so you can see more of the horizon or raise Link above bottom touch controls.")) {
             g_settings.camera_height = fabsf(height) < 0.005f ? 0.0f : height;
+            cam_changed = true;
+        }
+
+        float pitch_off = g_settings.camera_pitch_offset;
+        if (pitch_off < -0.60f) pitch_off = -0.60f;
+        if (pitch_off > 0.60f) pitch_off = 0.60f;
+        if (fabsf(pitch_off) < 0.005f) pitch_off = 0.0f;
+        if (opt_slider("Camera Vertical Framing", &pitch_off, -0.60f, 0.60f, 0.05f, 0.00f, "%+.2f",
+                       "Tilts framing down/up - use negative values to keep Link's feet fully visible")) {
+            g_settings.camera_pitch_offset = fabsf(pitch_off) < 0.005f ? 0.0f : pitch_off;
             cam_changed = true;
         }
 
@@ -844,7 +854,7 @@ static void tab_display(void) {
         static const char *const cs_modes[] = {"Vanilla (Recommended)", "Apply Custom FOV"};
         if (opt_choice("Cutscene Camera", &g_settings.camera_cutscene_fov, cs_modes, CAM_CUTSCENE_COUNT, CAM_CUTSCENE_VANILLA,
                        "Vanilla preserves intended framing in cutscenes and NPC dialogue. Apply Custom FOV keeps your FOV "
-                       "multiplier active during in-engine cutscenes (Shoulder, Distance, and Height always stay vanilla there)."))
+                       "multiplier active during in-engine cutscenes (Shoulder, Distance, Height, and Vertical Framing always stay vanilla there)."))
             settings_save();
 
         if (cam_changed) {
@@ -853,8 +863,8 @@ static void tab_display(void) {
         }
 
         if (opt_button("Reset Camera & POV to Default",
-                       "Restores Preset, FOV (100%), Distance (1.00x), Shoulder (0.00), Height (0.00), Bow Aim, Dynamic Motion FOV, "
-                       "and Cutscene Camera back to vanilla.",
+                       "Restores Preset, FOV (100%), Distance (1.00x), Shoulder (0.00), Height (0.00), Vertical Framing (0.00), "
+                       "Bow Aim, Dynamic Motion FOV, and Cutscene Camera back to vanilla.",
                        "Reset")) {
             settings_camera_reset_defaults();
             settings_save();

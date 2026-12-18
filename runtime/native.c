@@ -274,8 +274,8 @@ static int fix_vfr_160(Cpu *c) {
     return 0;
 }
 static int fix_persp_matrix(Cpu *c) { rt_persp_update(c->x[0]); return 0; }
-void rt_coop_lookat(uint64_t cam);  // (coop_looks.inc: the view camera's eye and look point, for names over heads)
-static int fix_lookat(Cpu *c) { rt_coop_lookat(c->x[0]); return 0; }
+int rt_coop_lookat(uint64_t cam, uint64_t dst);  // (coop_looks.inc + widescreen.c: view camera matrix & co-op names)
+static int fix_lookat(Cpu *c) { return rt_coop_lookat(c->x[0], c->x[1]) ? 2 : 0; }
 static int fix_persp_aspect(Cpu *c) { c->v[0] = rt_persp_aspect(c->x[0]); return 3; }
 static int fix_persp_fovy(Cpu *c) { c->v[10] = rt_persp_fovy(c->x[0], (uint32_t)c->v[0]); return 3; }
 // An actor's tag check (`if (!a) return 0; return hasTag(a->[0x570]->[0x88], hash)`) reached with the actor's +0x570

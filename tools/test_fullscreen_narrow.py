@@ -43,9 +43,9 @@ static struct {
     int aspect, res_mode, out_lines;
     bool center_world_map;
     int camera_preset;
-    float camera_fov, camera_dist, camera_shoulder, camera_height;
+    float camera_fov, camera_dist, camera_shoulder, camera_height, camera_pitch_offset;
     int camera_bow_fov, camera_dyn_fov, camera_cutscene_fov;
-} g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false, 1, 1.0f, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+} g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false, 1, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0};
 static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
 static uint64_t frame = 100, scene = 100;
@@ -884,6 +884,60 @@ int main(int argc, char **argv) {
         widescreen_reset();
         for (int vi = 0; vi < PERSP_VTABLES; vi++)
             assert(atomic_load_explicit(&g_persp_vtables[vi], memory_order_acquire) == 0);
+        boot(0.9f, ASPECT_UNLOCKED);
+    }
+
+    /* 6. Output-matrix-only LookAtCamera, Vertical Framing, Floor Clamp & Dynamic Motion FOV stability */
+    {
+        boot(1.25f, ASPECT_UNLOCKED);
+        frame = 700; scene = 700; title = false; menu = false;
+        _Alignas(8) float cam[24] = {0};
+        /* +0x38 = index 14 (eye), +0x44 = index 17 (at), +0x50 = index 20 (up) */
+        cam[14] = 0.0f; cam[15] = 3.0f; cam[16] = 5.0f;
+        cam[17] = 0.0f; cam[18] = 2.0f; cam[19] = 0.0f;
+        cam[20] = 0.0f; cam[21] = 1.0f; cam[22] = 0.0f;
+        float cam_orig[9];
+        memcpy(cam_orig, &cam[14], sizeof cam_orig);
+        _Alignas(8) float dst_mtx[12] = {0};
+        _Alignas(8) float dst_mtx2[12] = {0};
+        float out_eye[3] = {0}, out_at[3] = {0};
+
+        /* Vanilla defaults -> strict no-op */
+        assert(!widescreen_camera_lookat((uint64_t)(uintptr_t)cam, (uint64_t)(uintptr_t)dst_mtx, out_eye, out_at));
+
+        /* Active custom pose -> leaves guest mPos/mAt/mUp untouched and writes deterministic Matrix34f */
+        g_settings.camera_dist = 0.45f;
+        g_settings.camera_height = -0.30f;
+        g_settings.camera_pitch_offset = -0.25f;
+        g_settings.camera_dyn_fov = CAM_DYN_STRONG;
+        g_settings.camera_fov = 0.75f;
+        assert(widescreen_camera_lookat((uint64_t)(uintptr_t)cam, (uint64_t)(uintptr_t)dst_mtx, out_eye, out_at));
+        assert(widescreen_camera_lookat((uint64_t)(uintptr_t)cam, (uint64_t)(uintptr_t)dst_mtx2, NULL, NULL));
+        assert(memcmp(&cam[14], cam_orig, sizeof cam_orig) == 0);
+        assert(memcmp(dst_mtx, dst_mtx2, sizeof dst_mtx) == 0);
+        eqf(out_at[1], 2.0f - 0.30f - 0.25f);
+
+        /* Standing still -> Dynamic Motion FOV stays strictly 0.0f */
+        for (int k = 0; k < 5; k++) {
+            frame++; scene = frame;
+            widescreen_camera_lookat((uint64_t)(uintptr_t)cam, (uint64_t)(uintptr_t)dst_mtx, NULL, NULL);
+            eqf(camera_effective_fov_mul(0.87266f, true, 25000.0f, false, true), 0.75f);
+        }
+
+        /* Floor clamp when camera_height = -0.80f */
+        g_settings.camera_height = -0.80f;
+        g_settings.camera_pitch_offset = 0.0f;
+        cam[15] = 1.10f; cam[18] = 2.0f;
+        assert(widescreen_camera_lookat((uint64_t)(uintptr_t)cam, (uint64_t)(uintptr_t)dst_mtx, out_eye, out_at));
+        assert(out_eye[1] >= 0.94f);
+
+        /* Reset settings back to vanilla */
+        g_settings.camera_dist = 1.0f;
+        g_settings.camera_height = 0.0f;
+        g_settings.camera_pitch_offset = 0.0f;
+        g_settings.camera_dyn_fov = CAM_DYN_OFF;
+        g_settings.camera_fov = 1.0f;
+        widescreen_reset();
         boot(0.9f, ASPECT_UNLOCKED);
     }
 

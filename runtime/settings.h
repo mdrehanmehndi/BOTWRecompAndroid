@@ -58,7 +58,8 @@ typedef struct {
     float camera_fov;      // 3D camera FOV multiplier (0.75..1.55; 1.00 = vanilla)
     float camera_dist;     // third-person camera distance multiplier (0.45..1.60; 1.00 = vanilla)
     float camera_shoulder; // third-person horizontal right-vector offset (-1.00..+1.00; 0.00 = centered)
-    float camera_height;   // third-person vertical framing offset (-0.30..+0.40; 0.00 = vanilla)
+    float camera_height;   // third-person camera height offset (-0.80..+0.60; 0.00 = vanilla)
+    float camera_pitch_offset; // third-person vertical framing look-at Y offset (-0.60..+0.60; 0.00 = vanilla)
     int camera_bow_fov;    // CAM_BOW_*: 0=Vanilla Zoom, 1=Keep Custom FOV, 2=Tighter Zoom
     int camera_dyn_fov;    // CAM_DYN_*: 0=Off, 1=Subtle (+6%), 2=Strong (+14%)
     int camera_cutscene_fov;  // CAM_CUTSCENE_*: 0=Vanilla (Recommended), 1=Apply Custom FOV

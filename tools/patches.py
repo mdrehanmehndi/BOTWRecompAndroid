@@ -363,9 +363,10 @@ for _a190, _a182, _f in CAMERA_SITES.values():
 # Unified Recompiled+Native UI, direct-touch, HUD & co-op hooks for BOTW v1.9.0 (matching runtime/native.c fixes[]).
 def _coop_lookat_190(gen, a):
     assert _w(gen, a) == 0x2d470801, hex(_w(gen, a))  # ldp s1, s2, [x0, #0x38]
-    return ('{ extern void rt_coop_lookat(uint64_t); rt_coop_lookat(c->x[0]); '
+    return ('{ extern int rt_coop_lookat(uint64_t, uint64_t); '
+            'if (rt_coop_lookat(c->x[0], c->x[1])) return; '
             'c->v[1] = LD32(c->x[0] + 0x38ull); c->v[2] = LD32(c->x[0] + 0x3cull); }'
-            f'  /* {a:#x}: ldp s1, s2, [x0, #0x38] (co-op lookat; tools/patches.py) */')
+            f'  /* {a:#x}: ldp s1, s2, [x0, #0x38] (view camera & co-op lookat; tools/patches.py) */')
 
 
 def _eui_force_slate_hit_190(gen, a):
