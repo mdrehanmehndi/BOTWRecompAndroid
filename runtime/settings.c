@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "bindings.h"
 #include "custom_settings.h"
 #include "hle.h"
 #include "input_bind.h"
