@@ -773,7 +773,7 @@ static void tab_display(void) {
 #endif
 
     opt_section_sub("Camera & POV",
-                    "Includes Over-the-Shoulder, Distance, Height & FOV \xe2\x80\x94 no external camera mod needed");
+                    "Includes Over-the-Shoulder, Distance, Height & FOV - no external camera mod needed");
     {
         static const char *const presets[] = {
             "Custom", "Vanilla", "Over-the-Shoulder", "Close Cinematic", "Wide Action", "Ultra Exploration"
@@ -800,7 +800,7 @@ static void tab_display(void) {
         if (dist < 0.45f) dist = 0.45f;
         if (dist > 1.60f) dist = 1.60f;
         if (opt_slider("Camera Distance", &dist, 0.45f, 1.60f, 0.05f, 1.00f, "%.2fx",
-                       "Brings the third-person camera closer (0.45x\xe2\x80\x930.95x) or pulls it further back (1.05x\xe2\x80\x931.60x) "
+                       "Brings the third-person camera closer (0.45x to 0.95x) or pulls it further back (1.05x to 1.60x) "
                        "along the view ray with wall/indoor clearance protection. Disabled in first-person scope, menus, and cutscenes.")) {
             g_settings.camera_dist = dist;
             cam_changed = true;
