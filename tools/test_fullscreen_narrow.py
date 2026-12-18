@@ -621,13 +621,13 @@ int main(int argc, char **argv) {
     assert(run_cbuf(f, sizeof f, &target)); eqf(copied[5], base);
     g_cur_fs_hash = 0x2222;
     init_f_defaults(f, 1.6f); f[19] = 100; f[23] = 180;
-    assert(run_cbuf(f, sizeof f, &target)); eqf(copied[23], 200.0f); eqf(copied[21], 1.0f);
+    assert(run_cbuf(f, sizeof f, &target)); eqf(copied[0], 1.0f / 0.9f); eqf(copied[5], base); eqf(copied[23], 180.0f); eqf(copied[21], 1.0f);
     init_f_defaults(f, base); f[19] = 100; f[23] = 180;
-    assert(run_cbuf(f, sizeof f, &target)); eqf(copied[5], 1.6f); eqf(copied[23], 200.0f);
+    assert(run_cbuf(f, sizeof f, &target)); eqf(copied[0], 1.0f / 0.9f); eqf(copied[5], base); eqf(copied[23], 180.0f);
     memset(f, 0, sizeof f); f[0] = 1.0f; f[5] = 1.6f; f[14] = -1.0f; f[15] = 2.0f; f[7] = 0.9f;
-    assert(run_cbuf(f, 64, &target)); eqf(copied[7], 1.0f); eqf(copied[5], 1.6f);
+    assert(run_cbuf(f, 64, &target)); eqf(copied[7], 1.0f); eqf(copied[5], base); eqf(copied[0], 1.0f / 0.9f);
     memset(f, 0, sizeof f); f[0] = 1.0f; f[5] = base; f[14] = -1.0f; f[15] = 2.0f; f[7] = 1.0f;
-    assert(run_cbuf(f, 64, &target)); eqf(copied[5], 1.6f); eqf(copied[7], 1.0f);
+    assert(run_cbuf(f, 64, &target)); eqf(copied[0], 1.0f / 0.9f); eqf(copied[5], base); eqf(copied[7], 1.0f);
     st.scissor[0][0] = 100; st.scissor[0][1] = 90; st.scissor[0][2] = 1720; st.scissor[0][3] = 900;
     VkRect2D sr = run_scissor_blocks();
     assert(sr.offset.y == 89 && sr.extent.height == 901);
@@ -659,7 +659,7 @@ int main(int argc, char **argv) {
         double scale = w / target.width;
         assert(fabs(sr.offset.y - ((h - target.height * scale) / 2 + 90 * scale)) <= 1);
         assert(fabs(sr.extent.height - 900 * scale) < 2);
-        frame += 4; scene = frame;
+        frame += 11; scene = frame;
         assert(!widescreen_cropped());
     }
     pass_w = 1728; pass_h = 1080; vp_sx = 0.9f; vp_sy = 1.0f;
@@ -1068,9 +1068,9 @@ const WidescreenConfig *config_widescreen(void) { return &g_ws_cfg_test; }
         assert old in source
         source = source.replace(old, 'float e = 0.0f;', 1)
     elif args.negative_control == 'map':
-        old = 'if (vert_plus) { for (int i = 4; i < 8; i++) m[i] /= g; }'
+        old = 'for (int i = 4; i < 8; i++) m[i] /= g;'
         assert old in source
-        source = source.replace(old, 'if (vert_plus) { /* negative control */ }', 1)
+        source = source.replace(old, '/* negative control */')
     elif args.negative_control == 'center_map':
         old = '(widescreen_center_map() && widescreen_map_open(wide))'
         assert old in source
@@ -1104,9 +1104,9 @@ const WidescreenConfig *config_widescreen(void) { return &g_ws_cfg_test; }
         assert old in source
         source = source.replace(old, 'return orig_s0;', 1)
     elif args.negative_control == 'loading_yflip':
-        old = 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(a - 16.0f / 9.0f) < 0.01f)'
+        old = 'for (int i = 0; i < 4; i++) m[i] /= g;'
         assert old in source
-        source = source.replace(old, 'else if (f[15] > 1.0f && g > 1.001f && f[0] > 0 && fabsf(f[5] / f[0] - 16.0f / 9.0f) < 0.01f)', 1)
+        source = source.replace(old, '/* negative control */')
 
     with tempfile.TemporaryDirectory(prefix='fullscreen-narrow-') as directory:
         binary = Path(directory) / 'test'
