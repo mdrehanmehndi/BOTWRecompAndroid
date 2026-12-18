@@ -13,6 +13,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #endif
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -671,7 +674,6 @@ done:
 // no copy of its ~15 GB first; only the movies, opened by path, stay loose - LASRecompAndroid's), then the setup goes
 // on as on the desktop with the game code (runtime/gamebuild.c, on the phone itself). The Vulkan driver is
 // picked the same way (a Turnip .zip, copied to the drivers folder the activity loads from at start).
-#include <jni.h>
 std::atomic<bool> g_android_imported{false};
 static std::string g_driver_msg;
 static bool g_driver_restart;  // (the message asks for a restart: a Restart now button beside it)
