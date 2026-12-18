@@ -103,16 +103,16 @@ jobs:
           echo "Checking 16 KB ELF page alignment with: $NDK_READELF"
           "$NDK_READELF" -l dist/libmain.so | tee /tmp/readelf.out
           python3 -c '
-import sys
-loads = [l.split() for l in open("/tmp/readelf.out") if l.strip().startswith("LOAD")]
-assert loads, "No PT_LOAD headers found in libmain.so"
-for cols in loads:
-    align = int(cols[-1], 0)
-    print(f"PT_LOAD align: {cols[-1]} ({align} bytes)")
-    if align < 16384 or (align & 0x3fff) != 0:
-        sys.exit(f"ERROR: PT_LOAD alignment {cols[-1]} < 16 KB!")
-print("Verified 16 KB ELF PT_LOAD alignment on dist/libmain.so.")
-'
+          import sys
+          loads = [l.split() for l in open("/tmp/readelf.out") if l.strip().startswith("LOAD")]
+          assert loads, "No PT_LOAD headers found in libmain.so"
+          for cols in loads:
+              align = int(cols[-1], 0)
+              print(f"PT_LOAD align: {cols[-1]} ({align} bytes)")
+              if align < 16384 or (align & 0x3fff) != 0:
+                  sys.exit(f"ERROR: PT_LOAD alignment {cols[-1]} < 16 KB!")
+          print("Verified 16 KB ELF PT_LOAD alignment on dist/libmain.so.")
+          '
 
       - name: Verify required Recompiled Mode libs and custom shell assets in standard release APK
         run: |
