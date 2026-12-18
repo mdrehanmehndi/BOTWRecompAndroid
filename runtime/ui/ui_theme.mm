@@ -522,19 +522,50 @@ void glass_backdrop(ImDrawList *dl, ImVec2 a, ImVec2 b, float rounding, ImVec2 s
     float fy1 = fminf(1.0f, fmaxf(0.0f, (b.y - screen_origin.y) / ds.y));
     ImVec2 cuv0(uv0.x + (uv1.x - uv0.x) * fx0, uv0.y + (uv1.y - uv0.y) * fy0);
     ImVec2 cuv1(uv0.x + (uv1.x - uv0.x) * fx1, uv0.y + (uv1.y - uv0.y) * fy1);
-    dl->AddImageRounded(x->bg_blur ? x->bg_blur : x->bg, a, b, cuv0, cuv1, IM_COL32_WHITE, rounding);
+    ImDrawFlags cf = (rounding > 0.0f) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersNone;
+    dl->AddImageRounded(x->bg_blur ? x->bg_blur : x->bg, a, b, cuv0, cuv1, IM_COL32_WHITE, rounding, cf);
+}
+
+static ImU32 lerp_col(ImU32 c0, ImU32 c1, float t) {
+    int r0 = (c0 >> IM_COL32_R_SHIFT) & 0xFF, g0 = (c0 >> IM_COL32_G_SHIFT) & 0xFF;
+    int b0 = (c0 >> IM_COL32_B_SHIFT) & 0xFF, a0 = (c0 >> IM_COL32_A_SHIFT) & 0xFF;
+    int r1 = (c1 >> IM_COL32_R_SHIFT) & 0xFF, g1 = (c1 >> IM_COL32_G_SHIFT) & 0xFF;
+    int b1 = (c1 >> IM_COL32_B_SHIFT) & 0xFF, a1 = (c1 >> IM_COL32_A_SHIFT) & 0xFF;
+    return IM_COL32((int)(r0 + (r1 - r0) * t), (int)(g0 + (g1 - g0) * t),
+                    (int)(b0 + (b1 - b0) * t), (int)(a0 + (a1 - a0) * t));
+}
+
+static void draw_top_specular_rim(ImDrawList *dl, ImVec2 a, ImVec2 b, float r, ImU32 col, float thickness) {
+    float w = b.x - a.x, h = b.y - a.y;
+    if (w <= 4.0f || h <= 4.0f) return;
+    if (r >= 2.0f && w > 2.0f * r + 2.0f && h > 2.0f * r + 2.0f) {
+        float ri = r - 1.0f;
+        dl->PathClear();
+        dl->PathArcTo(ImVec2(a.x + 1.0f + ri, a.y + 1.0f + ri), ri, IM_PI, IM_PI * 1.5f, 10);
+        dl->PathArcTo(ImVec2(b.x - 1.0f - ri, a.y + 1.0f + ri), ri, IM_PI * 1.5f, IM_PI * 2.0f, 10);
+        dl->PathStroke(col, ImDrawFlags_None, thickness);
+    } else if (r <= 0.0f) {
+        dl->AddLine(ImVec2(a.x, a.y + 0.5f), ImVec2(b.x, a.y + 0.5f), col, thickness);
+    }
 }
 
 void glass_rect(ImDrawList *dl, ImVec2 a, ImVec2 b, float rounding, GlassKind kind, ImVec2 screen_origin,
                 ImVec2 screen_size, float focus_x, bool drop_shadow) {
+    float w = b.x - a.x, h = b.y - a.y;
+    if (w <= 0.0f || h <= 0.0f) return;
+    float r = (rounding > 0.0f) ? fminf(rounding, fminf(w, h) * 0.5f) : 0.0f;
+    ImDrawFlags cf = (r > 0.0f) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersNone;
+
     if (drop_shadow) {
         for (int i = 3; i >= 1; --i) {
             float d = (float)i * 4.5f * k;
+            float sr = (r > 0.0f) ? (r + d * 0.35f) : 0.0f;
+            ImDrawFlags scf = (sr > 0.0f) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersNone;
             dl->AddRectFilled(ImVec2(a.x - d * 0.15f, a.y + d * 0.35f), ImVec2(b.x + d * 0.15f, b.y + d * 0.85f),
-                              IM_COL32(4, 9, 11, 34 / i), rounding + d * 0.35f);
+                              IM_COL32(4, 9, 11, 34 / i), sr, scf);
         }
     }
-    glass_backdrop(dl, a, b, rounding, screen_origin, screen_size, focus_x);
+    glass_backdrop(dl, a, b, r, screen_origin, screen_size, focus_x);
 
     ImU32 fill = UI_RGBA(0x0E, 0x18, 0x1A, 0x70);
     ImU32 fill_bot = fill;
@@ -585,29 +616,20 @@ void glass_rect(ImDrawList *dl, ImVec2 a, ImVec2 b, float rounding, GlassKind ki
         break;
     }
 
-    if (fill == fill_bot) {
-        dl->AddRectFilled(a, b, fill, rounding);
-    } else {
-        // Clip gradient fill to rounded rect
-        dl->PushClipRect(a, b, true);
-        dl->AddRectFilled(a, b, fill, rounding);
-        float sh = (b.y - a.y);
-        dl->AddRectFilledMultiColor(ImVec2(a.x, a.y + sh * 0.25f), b,
-                                    alpha(fill_bot, 0.0f), alpha(fill_bot, 0.0f), fill_bot, fill_bot);
-        dl->PopClipRect();
-    }
+    ImU32 fill_mid = (fill == fill_bot) ? fill : lerp_col(fill, fill_bot, 0.45f);
+    dl->AddRectFilled(a, b, fill_mid, r, cf);
 
-    // Subtle vertical inner specular gradient catching sky light
-    float spec_h = fminf((b.y - a.y) * 0.42f, 56.0f * k);
-    if (spec_h > 2.0f) {
-        dl->PushClipRect(ImVec2(a.x + 1, a.y + 1), ImVec2(b.x - 1, a.y + spec_h), true);
-        dl->AddRectFilledMultiColor(ImVec2(a.x, a.y), ImVec2(b.x, a.y + spec_h),
-                                    spec_top, spec_top, IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
-        dl->PopClipRect();
+    // Rounded inset specular highlight strictly inside (a, b, r) — never bleeds outside rounded corners
+    if (r > 0.0f && w > 4.0f && h >= 40.0f * k && h > 2.0f * r + 2.0f) {
+        float r_in = fmaxf(0.0f, r - 1.0f);
+        float top_end = fminf(b.y - 1.0f, a.y + 1.0f + fmaxf(fminf(h * 0.36f, 52.0f * k), 2.0f * r_in));
+        dl->AddRectFilled(ImVec2(a.x + 1.0f, a.y + 1.0f), ImVec2(b.x - 1.0f, top_end), alpha(spec_top, 0.32f),
+                          r_in, r_in > 0.0f ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersNone);
     }
+    draw_top_specular_rim(dl, a, b, r, alpha(spec_top, 0.85f), fmaxf(1.0f, 1.05f * k));
 
     // Crisp 1px luminous border
-    dl->AddRect(a, b, border, rounding, 0, fmaxf(1.0f, 1.0f * k * 0.55f));
+    dl->AddRect(a, b, border, r, cf, fmaxf(1.0f, 1.0f * k * 0.55f));
 }
 
 // ------------------------------------------------------------------ Touch press & fade-out ripple
@@ -653,24 +675,27 @@ void press_ripple_update(ImGuiID id, bool pressed_now, bool triggered, bool canc
 
 void press_ripple_draw(ImDrawList *dl, ImGuiID id, ImVec2 a, ImVec2 b, float rounding, bool warm_tint) {
     if (!id) return;
+    float w = b.x - a.x, h = b.y - a.y;
+    if (w <= 0.0f || h <= 0.0f) return;
+    float r = (rounding > 0.0f) ? fminf(rounding, fminf(w, h) * 0.5f) : 0.0f;
+    ImDrawFlags cf = (r > 0.0f) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersNone;
     for (int i = 0; i < 16; i++) {
         const PressAnim &p = g_press_anims[i];
         if (!p.active || p.id != id || p.alpha <= 0.001f) continue;
         ImU32 base_c = warm_tint ? IM_COL32(236, 206, 128, (int)(36.0f * p.alpha))
                                  : IM_COL32(255, 255, 255, (int)(26.0f * p.alpha));
-        dl->AddRectFilled(a, b, base_c, rounding);
-        float w = b.x - a.x, h = b.y - a.y;
-        float max_r = sqrtf(w * w + h * h) * 0.75f;
+        dl->AddRectFilled(a, b, base_c, r, cf);
         float ease = 1.0f - (1.0f - p.ripple_t) * (1.0f - p.ripple_t);
-        float r = max_r * (0.14f + 0.86f * ease);
+        float sc = 0.25f + 0.75f * ease;
         ImVec2 c = p.origin;
         if (c.x < a.x || c.x > b.x || c.y < a.y || c.y > b.y)
             c = ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
-        dl->PushClipRect(a, b, true);
+        ImVec2 ra(c.x - (c.x - a.x) * sc, c.y - (c.y - a.y) * sc);
+        ImVec2 rb(c.x + (b.x - c.x) * sc, c.y + (b.y - c.y) * sc);
+        float rr = fminf(r * sc, fminf(rb.x - ra.x, rb.y - ra.y) * 0.5f);
         ImU32 rip_c = warm_tint ? IM_COL32(250, 224, 155, (int)(44.0f * p.alpha * (1.0f - 0.35f * p.ripple_t)))
                                 : IM_COL32(255, 255, 255, (int)(34.0f * p.alpha * (1.0f - 0.35f * p.ripple_t)));
-        dl->AddCircleFilled(c, r, rip_c, 32);
-        dl->PopClipRect();
+        dl->AddRectFilled(ra, rb, rip_c, rr, rr > 0.0f ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersNone);
         break;
     }
 }
@@ -743,19 +768,13 @@ bool button(const char *label, ButtonKind kind, Icon ic, bool icon_after, bool d
         text_c = col::footer_subtle;
         break;
     }
-    if (fill) dl->AddRectFilled(a, b, alpha(fill, al), r);
-    // Subtle top specular highlight on Liquid Glass buttons
+    if (fill) dl->AddRectFilled(a, b, alpha(fill, al), r, ImDrawFlags_RoundCornersAll);
     if (fill && !disabled) {
-        dl->PushClipRect(a, ImVec2(b.x, a.y + (b.y - a.y) * 0.45f), true);
-        dl->AddRectFilledMultiColor(a, ImVec2(b.x, a.y + (b.y - a.y) * 0.45f),
-                                    IM_COL32(255, 255, 255, kind == B_PRIMARY ? 40 : 22),
-                                    IM_COL32(255, 255, 255, kind == B_PRIMARY ? 40 : 22),
-                                    IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
-        dl->PopClipRect();
+        draw_top_specular_rim(dl, a, b, r, IM_COL32(255, 255, 255, kind == B_PRIMARY ? 64 : 36), fmaxf(1.0f, 1.05f * k));
     }
-    if (hov) dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 16), r);
+    if (hov) dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 16), r, ImDrawFlags_RoundCornersAll);
     press_ripple_draw(dl, bid, a, b, r, kind == B_PRIMARY);
-    if (border) dl->AddRect(a, b, alpha(border, al), r, 0, fmaxf(1, k * 0.6f));
+    if (border) dl->AddRect(a, b, alpha(border, al), r, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
     float tw = text_size(F_BUTTON, t).x, iw = ic != I_NONE ? (20 + 9) * k : 0;
     float x = a.x + (sz.x - tw - iw) * 0.5f, cy = a.y + sz.y * 0.5f;
     ImU32 itint = alpha(IM_COL32_WHITE, al);
@@ -793,8 +812,8 @@ void notice(const char *t, bool error) {
     ImVec2 b(a.x + w, a.y + th + 2 * py);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     glass_backdrop(dl, a, b, 14 * k);
-    dl->AddRectFilled(a, b, error ? col::error_fill : col::notice_fill, 14 * k);
-    dl->AddRect(a, b, error ? col::error_border : col::notice_border, 14 * k, 0, fmaxf(1, k * 0.6f));
+    dl->AddRectFilled(a, b, error ? col::error_fill : col::notice_fill, 14 * k, ImDrawFlags_RoundCornersAll);
+    dl->AddRect(a, b, error ? col::error_border : col::notice_border, 14 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
     text(dl, F_NOTICE, ImVec2(a.x + px, a.y + py), error ? col::error_text : col::notice_text, t, w - 2 * px, 1.55f);
     ImGui::Dummy(ImVec2(w, b.y - a.y));
     ImGui::Dummy(ImVec2(0, 18 * k - ImGui::GetStyle().ItemSpacing.y));
@@ -805,8 +824,8 @@ ImVec2 badge(ImDrawList *dl, ImVec2 p, const char *t, bool draw) {
     ImVec2 ts = text_size(F_BADGE, up.c_str(), 0, 0, 1);
     ImVec2 sz(ts.x + 20 * k, ts.y + 14 * k);
     if (draw) {
-        dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), col::tag_fill, 999.0f);
-        dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), col::tag_border, 999.0f, 0, fmaxf(1, k * 0.55f));
+        dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), col::tag_fill, 999.0f, ImDrawFlags_RoundCornersAll);
+        dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y), col::tag_border, 999.0f, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.55f));
         text(dl, F_BADGE, ImVec2(p.x + 10 * k, p.y + 7 * k), col::tag_text, up.c_str(), 0, 0, 1);
     }
     return sz;
@@ -814,24 +833,26 @@ ImVec2 badge(ImDrawList *dl, ImVec2 p, const char *t, bool draw) {
 
 // ------------------------------------------------------------------ modals (Liquid Glass)
 static int g_modal_depth;
-bool modal_begin(const char *id) {
+bool modal_begin(const char *id, float max_w_dp) {
     ImGuiIO &io = ImGui::GetIO();
     ImVec4 in = insets();
     float avail_w = io.DisplaySize.x - in.x - in.z, avail_h = io.DisplaySize.y - in.y - in.w;
-    float w = fminf(520 * k, avail_w - 28 * k);
+    float w = fminf(max_w_dp * k, avail_w - 28 * k);
     ImGui::SetNextWindowPos(ImVec2(in.x + avail_w * 0.5f, in.y + avail_h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0), ImVec2(w, avail_h * 0.85f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0), ImVec2(w, avail_h * 0.88f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, col::modal_backdrop);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 22 * k);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26 * k, 26 * k));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26 * k, 24 * k));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12 * k, 0));
-    bool open = ImGui::BeginPopupModal(id, NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                                    ImGuiWindowFlags_NoSavedSettings);
-    ImGui::PopStyleVar(4);
-    ImGui::PopStyleColor(3);
+    bool open = ImGui::BeginPopupModal(id, NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                                                    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleVar(5);
+    ImGui::PopStyleColor(4);
     if (open) {
         g_modal_depth++;
         ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -892,8 +913,8 @@ void toast_draw(void) {
     ImVec2 p((io.DisplaySize.x - sz.x) * 0.5f, io.DisplaySize.y - in.w - 32 * k - sz.y);
     ImVec2 b(p.x + sz.x, p.y + sz.y);
     ImDrawList *dl = ImGui::GetForegroundDrawList();
-    dl->AddRectFilled(p, b, alpha(col::toast_fill, a), 14 * k);
-    dl->AddRect(p, b, alpha(col::modal_border, a), 14 * k, 0, fmaxf(1, k * 0.6f));
+    dl->AddRectFilled(p, b, alpha(col::toast_fill, a), 14 * k, ImDrawFlags_RoundCornersAll);
+    dl->AddRect(p, b, alpha(col::modal_border, a), 14 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
     text(dl, F_VALUE, ImVec2(p.x + 24 * k, p.y + 15 * k), alpha(col::toast_text, a), g_toast.c_str(), ts.x + 1);
 }
 

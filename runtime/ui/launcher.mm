@@ -1934,9 +1934,16 @@ static void switch_to_version(int v) {
 #endif
 }
 
-// The setup's Game code (Native or Recompiled) into the version it set up: each version keeps its own settings, so a
-// setup of 1.8.2 from 1.9.0's page with Native chosen restarted into 1.8.2's - or a copy of 1.0.0's - with Recompiled,
-// and the start screen asked to build the game code the setup had just skipped (players' reports, 2026-10-28)
+static bool g_open_setup_modal = false;
+static bool g_close_setup_modal = false;
+
+static int detect_installed_or_current_older_version(void) {
+    int cur = main_version(g_root + "/exefs/main");
+    if (cur == 100 || cur == 160 || cur == 182) return cur;
+    return detect_installed_base_version();
+}
+
+// The setup's Game code (Native or Recompiled) and File handling into the version it set up.
 static void carry_game_code(int version) {
     char vr[1024], main_root[1024];
     if (!rt_version_root(version, vr, sizeof vr) || !rt_version_root(100, main_root, sizeof main_root)) return;
@@ -1947,13 +1954,14 @@ static void carry_game_code(int version) {
         for (int ch; (ch = fgetc(f)) != EOF;) {
             line += (char)ch;
             if (ch != '\n') continue;
-            if (line.compare(0, 11, "native_code")) text += line;
+            if (line.compare(0, 11, "native_code") && line.compare(0, 14, "files_in_place")) text += line;
             line.clear();
         }
-        if (!line.empty() && line.compare(0, 11, "native_code")) text += line + "\n";
+        if (!line.empty() && line.compare(0, 11, "native_code") && line.compare(0, 14, "files_in_place")) text += line + "\n";
         fclose(f);
     }
     text += std::string("native_code = ") + (g_settings.native_code ? "1" : "0") + "\n";
+    text += std::string("files_in_place = ") + (g_settings.files_in_place ? "1" : "0") + "\n";
     f = fopen(path.c_str(), "wb");
     if (f) fputs(text.c_str(), f), fclose(f);
 }
@@ -2203,33 +2211,64 @@ static void prelaunch_tab(float sc) {
         if (base_v > 0 && !v190_err.empty())
             st_desc += std::string("\n\nDetected Base: v") + version_name(base_v) + " (saves preserved).";
         opt_info("Status", st.c_str(), st_desc.c_str());
+        if (g_busy) opt_disable_next();
+        if (opt_button("Game Setup",
+                       "Open the unified setup modal to choose Native Mode vs Recompiled, Use in place vs Copy, and select BotW v1.9.0 files.",
+                       "Open"))
+            g_open_setup_modal = true;
+        {
+            static const char *const code_modes[] = {"Native Mode (Fast / No Build)", "Recompiled (Build Once)"};
+            int cm = g_settings.native_code ? 0 : 1;
+            if (g_busy) opt_disable_next();
+            opt_choice("Game code mode", &cm, code_modes, 2, 1,
+                       "Native Mode (Fast / No Build): runs the game's ARM64 code directly on the CPU and skips on-device C recompilation.\n"
+                       "Recompiled (Build Once): statically recompiles game code into native C once on-device.");
+            if ((cm == 0) != g_settings.native_code) {
+                g_settings.native_code = (cm == 0);
+                settings_save();
+            }
+        }
 #ifdef __ANDROID__
         {
-            static const char *const ways[] = {"Copy them", "Use them in place"};
-            int w = g_settings.files_in_place ? 1 : 0;
+            static const char *const ways[] = {"Use them in place", "Copy them"};
+            int w = g_settings.files_in_place ? 0 : 1;
             if (g_busy) opt_disable_next();
-            opt_choice("Setup mode", &w, ways, 2, 0,
-                       "Copy them: copies/merges game data into app storage.\n"
-                       "Use them in place: reads extracted romfs from your folder (supports dual-layer Base + v1.9.0 update).");
-            if ((w == 1) != g_settings.files_in_place) {
-                g_settings.files_in_place = w == 1;
+            opt_choice("File handling", &w, ways, 2, 1,
+                       "Use them in place: reads extracted romfs directly from your folder (no extra ~16 GB copy; supports dual-layer Base + v1.9.0 update).\n"
+                       "Copy them: copies/merges game data into app storage.");
+            if ((w == 0) != g_settings.files_in_place) {
+                g_settings.files_in_place = (w == 0);
                 settings_save();
             }
         }
         if (g_busy) opt_disable_next();
-        if (opt_button("Select Full v1.9.0 Folder",
+        if (opt_button("Select BotW v1.9.0 Folder",
                        "Select a complete merged v1.9.0 dump (exefs + romfs or romfs.bin), or an older Base folder.", "Select"))
             android_call(g_settings.files_in_place ? "pickGameFolderInPlace" : "pickGameFolder");
         if (g_busy) opt_disable_next();
         if (opt_button("Add v1.9.0 Update Folder",
                        "Apply an extracted v1.9.0 update folder (exefs + romfs) on top of your installed Base game.", "Add"))
             android_call(g_settings.files_in_place ? "pickGameUpdateFolderInPlace" : "pickGameUpdateFolder");
-        if (g_v190_unreachable && !has_all_files_access()) {
+        if ((g_v190_unreachable || g_settings.files_in_place) && !has_all_files_access()) {
             if (opt_button("Grant All Files Access",
                            "In-place game folders need All Files Access permission on Android.", "Grant"))
                 android_call("requestAllFilesAccess");
         }
 #endif
+        if (!g_busy && check_copied_files(v190_dir).empty() && !native_wanted() && !gamelib_present(v190_dir.c_str())) {
+            if (opt_button("Build Recompiled Game Code",
+                           "Your v1.9.0 data is ready. Compile botwgame.so now, or switch Game code mode to Native Mode above.",
+                           "Build")) {
+                pthread_mutex_lock(&g_lock);
+                g_src.clear();
+                g_dest = v190_dir;
+                g_busy = true;
+                pthread_mutex_unlock(&g_lock);
+                pthread_t t;
+                pthread_create(&t, NULL, extract_thread, NULL);
+                pthread_detach(t);
+            }
+        }
         if (opt_button("Setup & verification details", NULL, "Open")) g_open_files = true;
     }
     static double gb = -1;
@@ -2367,6 +2406,274 @@ static void prelaunch_tab(float sc) {
     opt_end();
 }
 
+// 2-option Liquid Glass segmented control for the unified Game Setup Modal.
+// Returns 0 or 1 when clicked, -1 otherwise.
+static int segmented_glass_toggle(const char *id, const char *t0, const char *s0, const char *t1, const char *s1,
+                                  int active, bool enabled, float w) {
+    using namespace ui;
+    float h = 54 * k, gap = 6 * k, pad = 4 * k;
+    ImVec2 ta = ImGui::GetCursorScreenPos(), tb(ta.x + w, ta.y + h);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    dl->AddRectFilled(ta, tb, UI_RGBA(0x08, 0x10, 0x12, 0x88), 14 * k, ImDrawFlags_RoundCornersAll);
+    dl->AddRect(ta, tb, UI_RGBA(0xFF, 0xFF, 0xFF, 0x2A), 14 * k, ImDrawFlags_RoundCornersAll, fmaxf(1.0f, 0.55f * k));
+
+    float seg_w = (w - 2 * pad - gap) * 0.5f, seg_h = h - 2 * pad;
+    const char *titles[2] = {tr(t0), tr(t1)};
+    const char *subs[2] = {tr(s0), tr(s1)};
+    int picked = -1;
+    ImGui::PushID(id);
+    for (int i = 0; i < 2; i++) {
+        ImVec2 sa(ta.x + pad + i * (seg_w + gap), ta.y + pad);
+        ImVec2 sb(sa.x + seg_w, sa.y + seg_h);
+        ImGui::SetCursorScreenPos(sa);
+        ImGui::PushID(i);
+        ImGui::BeginDisabled(!enabled);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+        bool hit = ImGui::InvisibleButton("##seg", ImVec2(seg_w, seg_h), ImGuiButtonFlags_EnableNav);
+        ImGui::PopStyleColor();
+        bool foc = nav_focused(), held = ImGui::IsItemActive() && enabled;
+        bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse && enabled;
+        ImGuiID bid = ImGui::GetItemID();
+        ImGui::EndDisabled();
+        ImGui::PopID();
+
+        bool sel = (active == i);
+        float al = enabled ? 1.0f : 0.45f;
+        if (sel) {
+            glass_rect(dl, sa, sb, 10 * k, GLASS_GOLD, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
+        } else if (hov || held) {
+            dl->AddRectFilled(sa, sb, UI_RGBA(0xFF, 0xFF, 0xFF, 0x16), 10 * k, ImDrawFlags_RoundCornersAll);
+        }
+        press_ripple_update(bid, held, hit, false, ImGui::GetIO().MousePos);
+        press_ripple_draw(dl, bid, sa, sb, 10 * k, sel);
+        if (foc) focus_ring(dl, sa, sb, 10 * k);
+
+        float th1 = size(F_BUTTON), th2 = 0;
+        {
+            SizeOverride so(11.5f);
+            th2 = size(F_SESSION);
+        }
+        float block_h = th1 + 2 * k + th2;
+        float ty = sa.y + (seg_h - block_h) * 0.5f;
+        ImU32 c_title = sel ? UI_RGBA(0xFF, 0xFD, 0xF4, 0xFF) : col::text_primary;
+        ImU32 c_sub = sel ? UI_RGBA(0xF5, 0xEE, 0xD8, 0xE8) : col::text_secondary;
+        float tw1 = fminf(seg_w - 14 * k, text_size(F_BUTTON, titles[i]).x);
+        text(dl, F_BUTTON, ImVec2(sa.x + (seg_w - tw1) * 0.5f, ty), alpha(c_title, al), titles[i], seg_w - 12 * k);
+        {
+            SizeOverride so(11.5f);
+            float tw2 = fminf(seg_w - 14 * k, text_size(F_SESSION, subs[i]).x);
+            text(dl, F_SESSION, ImVec2(sa.x + (seg_w - tw2) * 0.5f, ty + th1 + 2 * k), alpha(c_sub, al), subs[i],
+                 seg_w - 12 * k);
+        }
+        if (hit && enabled) picked = i;
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(ta.x, tb.y));
+    ImGui::Dummy(ImVec2(w, 0));
+    return picked;
+}
+
+static bool setup_modal_draw(const std::string &status, bool busy, bool *out_status_dirty) {
+    using namespace ui;
+    if (out_status_dirty) *out_status_dirty = false;
+    if (!modal_begin("##game_setup", 548.0f)) return false;
+
+    if (g_close_setup_modal) {
+        g_close_setup_modal = false;
+        ImGui::CloseCurrentPopup();
+        modal_end();
+        return false;
+    }
+
+    static bool show_split_setup = false;
+    if (ImGui::IsWindowAppearing()) {
+        int bv = detect_installed_base_version();
+        show_split_setup = (bv > 0) || (status.find("Update-only") != std::string::npos);
+    }
+
+    bool ready = status.empty();
+    int old_v = detect_installed_or_current_older_version();
+    float w = ImGui::GetContentRegionAvail().x;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+
+    // Header row: status pill + close button
+    {
+        const char *pill_t = ready ? tr("Game Version 1.9.0 Verified")
+                           : old_v > 0 ? tr("BotW v1.9.0 Required")
+                                       : tr("BotW v1.9.0 Required");
+        SizeOverride so(12.0f);
+        float tw = text_size(F_BUTTON, pill_t).x;
+        float ph = 26 * k, pw = fminf(w - 42 * k, tw + 34 * k);
+        ImVec2 pa = ImGui::GetCursorScreenPos(), pb(pa.x + pw, pa.y + ph);
+        glass_rect(dl, pa, pb, ph * 0.5f, ready ? GLASS_MIST : GLASS_AMBER, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
+        dl->AddCircleFilled(ImVec2(pa.x + 12 * k, (pa.y + pb.y) * 0.5f), 3.6f * k,
+                            ready ? col::status_online : col::status_connecting, 12);
+        text(dl, F_BUTTON, ImVec2(pa.x + 22 * k, (pa.y + pb.y - size(F_BUTTON)) * 0.5f),
+             ready ? col::text_primary : col::gold, pill_t, pw - 28 * k);
+
+        float cs = 30 * k;
+        ImVec2 ca(pa.x + w - cs, pa.y - 2 * k), cb(ca.x + cs, ca.y + cs);
+        ImGui::SetCursorScreenPos(ca);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+        bool xhit = ImGui::InvisibleButton("##close_setup_x", ImVec2(cs, cs), ImGuiButtonFlags_EnableNav);
+        ImGui::PopStyleColor();
+        bool xhov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
+        glass_rect(dl, ca, cb, cs * 0.5f, GLASS_MIST, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
+        if (xhov) dl->AddRectFilled(ca, cb, UI_RGBA(0xFF, 0xFF, 0xFF, 0x20), cs * 0.5f, ImDrawFlags_RoundCornersAll);
+        icon(dl, I_CLOSE, ImVec2((ca.x + cb.x) * 0.5f, (ca.y + cb.y) * 0.5f), 15, col::text_primary);
+        if (xhit && !busy) ImGui::CloseCurrentPopup();
+        ImGui::SetCursorScreenPos(ImVec2(pa.x, pb.y + 10 * k));
+    }
+
+    modal_title("Game Setup");
+
+    // 1. Game Code Mode (Native Mode first-class vs Recompiled)
+    {
+        SizeOverride so(12.0f);
+        ImVec2 lp = ImGui::GetCursorScreenPos();
+        text(dl, F_SECTION, lp, col::text_secondary, tr("GAME CODE MODE"), w);
+        ImGui::Dummy(ImVec2(w, size(F_SECTION) + 6 * k));
+    }
+    int code_idx = g_settings.native_code ? 0 : 1;
+    int code_pick = segmented_glass_toggle("##code_mode", "Native Mode", "Fast / No Build", "Recompiled", "Build Once",
+                                           code_idx, !busy, w);
+    if (code_pick >= 0 && ((code_pick == 0) != g_settings.native_code)) {
+        g_settings.native_code = (code_pick == 0);
+        settings_save();
+        if (out_status_dirty) *out_status_dirty = true;
+    }
+    ImGui::Dummy(ImVec2(w, 12 * k));
+
+#ifdef __ANDROID__
+    // 2. File Handling (Use in place vs Copy to app)
+    {
+        SizeOverride so(12.0f);
+        ImVec2 lp = ImGui::GetCursorScreenPos();
+        text(dl, F_SECTION, lp, col::text_secondary, tr("FILE HANDLING"), w);
+        ImGui::Dummy(ImVec2(w, size(F_SECTION) + 6 * k));
+    }
+    int file_idx = g_settings.files_in_place ? 0 : 1;
+    int file_pick = segmented_glass_toggle("##file_mode", "Use in place", "No extra ~16 GB copy",
+                                           "Copy to app", "App storage", file_idx, !busy, w);
+    if (file_pick >= 0 && ((file_pick == 0) != g_settings.files_in_place)) {
+        g_settings.files_in_place = (file_pick == 0);
+        settings_save();
+    }
+    ImGui::Dummy(ImVec2(w, 10 * k));
+
+    if (g_settings.files_in_place && !has_all_files_access()) {
+        notice(tr("Use in place requires All Files Access permission on Android."), false);
+        if (button("Grant All Files Access", B_SECONDARY, I_WARNING, false, busy, w))
+            android_call("requestAllFilesAccess");
+        ImGui::Dummy(ImVec2(w, 10 * k));
+    }
+#endif
+
+    // Status / error diagnostic (wrapped cleanly)
+    pthread_mutex_lock(&g_lock);
+    std::string job = g_job, job_hint = g_job_hint, job_detail = g_job_detail;
+    bool jfailed = g_job_failed;
+    pthread_mutex_unlock(&g_lock);
+    std::string diag;
+    if (jfailed && !job.empty()) {
+        diag = tr(job.c_str());
+        if (!job_hint.empty() && diag != tr(job_hint.c_str())) diag += std::string(" ") + tr(job_hint.c_str());
+        if (!job_detail.empty()) diag += "\n(" + job_detail + ")";
+    } else if (!status.empty()) {
+        diag = tr(status.c_str());
+    }
+    if (!diag.empty()) {
+        notice(diag.c_str(), jfailed);
+    }
+
+    // 3. Primary Action Button (Warm Gold Glass)
+    if (button("Select BotW v1.9.0 Folder", B_PRIMARY, I_COPY, false, busy, w)) {
+#ifdef __ANDROID__
+        android_call(g_settings.files_in_place ? "pickGameFolderInPlace" : "pickGameFolder");
+#else
+        SDL_ShowOpenFolderDialog(picked, NULL, g_launcher_win, NULL, false);
+#endif
+    }
+
+    // Offer direct build if v1.9.0 data already exists and Recompiled mode needs botwgame.so
+    if (!busy && check_copied_files(g_root).empty() && !native_wanted() && !gamelib_present(g_root.c_str())) {
+        ImGui::Dummy(ImVec2(w, 8 * k));
+        if (button("Build Recompiled Game Code", B_SECONDARY, I_PLUS, false, false, w)) {
+            pthread_mutex_lock(&g_lock);
+            g_src.clear();
+            g_dest = g_root;
+            g_busy = true;
+            pthread_mutex_unlock(&g_lock);
+            pthread_t t;
+            pthread_create(&t, NULL, extract_thread, NULL);
+            pthread_detach(t);
+            ImGui::CloseCurrentPopup();
+        }
+    }
+
+    // 4. Subtle Secondary Option Below (Base + v1.9.0 Update)
+#ifdef __ANDROID__
+    ImGui::Dummy(ImVec2(w, 10 * k));
+    {
+        float lh = 34 * k;
+        ImVec2 la = ImGui::GetCursorScreenPos(), lb(la.x + w, la.y + lh);
+        ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+        bool hit = ImGui::InvisibleButton("##toggle_split", ImVec2(w, lh), ImGuiButtonFlags_EnableNav);
+        ImGui::PopStyleColor();
+        bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
+        if (hit) show_split_setup = !show_split_setup;
+        dl->AddRectFilled(la, lb, hov ? UI_RGBA(0xFF, 0xFF, 0xFF, 0x1A) : UI_RGBA(0xFF, 0xFF, 0xFF, 0x0B), 10 * k,
+                          ImDrawFlags_RoundCornersAll);
+        dl->AddRect(la, lb, UI_RGBA(0xFF, 0xFF, 0xFF, 0x24), 10 * k, ImDrawFlags_RoundCornersAll, fmaxf(1.0f, 0.5f * k));
+        const char *q = tr("Have separate Base + v1.9.0 Update folders?");
+        SizeOverride so(12.5f);
+        ImVec2 ts = text_size(F_BUTTON, q);
+        text(dl, F_BUTTON, ImVec2(la.x + (w - ts.x) * 0.5f, la.y + (lh - ts.y) * 0.5f), col::text_secondary, q);
+    }
+
+    if (show_split_setup) {
+        ImGui::Dummy(ImVec2(w, 8 * k));
+        int bv = detect_installed_base_version();
+        char split_msg[220];
+        if (bv > 0)
+            snprintf(split_msg, sizeof split_msg,
+                     tr("Base v%s is ready on device. Select your extracted v1.9.0 Update folder to apply it."),
+                     version_name(bv));
+        else
+            snprintf(split_msg, sizeof split_msg,
+                     "%s", tr("Step 1: Select your Base folder (v1.0.0-v1.8.2). Step 2: Add your extracted v1.9.0 Update folder."));
+
+        ImFont *sf = font(F_SESSION);
+        float fsz = 12.0f * EM * k;
+        ImVec2 sp = ImGui::GetCursorScreenPos();
+        ImGui::PushFont(sf);
+        ImGui::SetWindowFontScale(fsz / (sf->FontSize * ImGui::GetIO().FontGlobalScale));
+        ImGui::PushTextWrapPos((sp.x + w - 4 * k) - ImGui::GetWindowPos().x);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text_secondary));
+        ImGui::TextUnformatted(split_msg);
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        ImGui::SetWindowFontScale(1.0f);
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(w, 8 * k));
+
+        float bgap = 8 * k, bw = (w - bgap) * 0.5f;
+        if (button("Select Base Folder", B_SECONDARY, I_COPY, false, busy, bw))
+            android_call(g_settings.files_in_place ? "pickGameFolderInPlace" : "pickGameFolder");
+        ImGui::SameLine(0, bgap);
+        if (button("Add v1.9.0 Update", B_PRIMARY, I_PLUS, false, busy, bw))
+            android_call(g_settings.files_in_place ? "pickGameUpdateFolderInPlace" : "pickGameUpdateFolder");
+    }
+#endif
+
+    if (!busy && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+        ImGui::CloseCurrentPopup();
+    modal_end();
+    return true;
+}
+
 #ifdef __ANDROID__
 // ------------------------------------------------------------------ the start screen, Liquid Glass UI
 // Edge-to-edge Link-on-Epona artwork with cover scaling (focus right-of-center) + subtle left/bottom edge vignette;
@@ -2374,12 +2681,30 @@ static void prelaunch_tab(float sc) {
 // frosted glass dock at the bottom, and unobstructed right artwork.
 
 static int g_home_left_frame = -1;
+static float home_button_height(const char *name, const char *desc, bool primary_gold, float w) {
+    using namespace ui;
+    Font nf = primary_gold ? F_PLAY : F_HOME_BUTTON;
+    float padx = (primary_gold ? 20 : 18) * k, pady = (primary_gold ? 14 : 12) * k;
+    float isz = primary_gold ? 32.0f : 28.0f, gap = (primary_gold ? 15 : 14) * k;
+    const char *d = tr(desc);
+    float tw = w - 2 * padx - isz * k - gap - 26 * k;
+    float dh = 0, nh = size(nf);
+    {
+        SizeOverride so(13);
+        dh = text_size(F_SESSION, d, tw, 1.35f).y;
+    }
+    float th = nh + 3 * k + dh;
+    return fmaxf((primary_gold ? 72 : 64) * k, 2 * pady + fmaxf(th, isz * k));
+}
+
 static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char *name, const char *desc, bool enabled,
                         float w) {
     using namespace ui;
-    bool play = kind == 0;
-    Font nf = play ? F_PLAY : F_HOME_BUTTON;
-    float padx = (play ? 20 : 18) * k, pady = (play ? 14 : 12) * k, isz = play ? 32.0f : 28.0f, gap = (play ? 15 : 14) * k;
+    bool primary_gold = (kind == 0);
+    bool locked_play = (kind == 0 && ic == S_PLAY && !enabled);
+    Font nf = primary_gold ? F_PLAY : F_HOME_BUTTON;
+    float padx = (primary_gold ? 20 : 18) * k, pady = (primary_gold ? 14 : 12) * k;
+    float isz = primary_gold ? 32.0f : 28.0f, gap = (primary_gold ? 15 : 14) * k;
     const char *n = tr(name), *d = tr(desc);
     float tw = w - 2 * padx - isz * k - gap - 26 * k;
     float dh = 0, nh = size(nf);
@@ -2388,7 +2713,7 @@ static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char
         dh = text_size(F_SESSION, d, tw, 1.35f).y;
     }
     float th = nh + 3 * k + dh;
-    float h = fmaxf((play ? 72 : 64) * k, 2 * pady + fmaxf(th, isz * k));
+    float h = fmaxf((primary_gold ? 72 : 64) * k, 2 * pady + fmaxf(th, isz * k));
     ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + w, a.y + h);
     ImGui::PushID(id);
     ImGui::BeginDisabled(!enabled);
@@ -2404,69 +2729,33 @@ static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 ds = ImGui::GetIO().DisplaySize;
-    float r = (play ? 14 : 13) * k;
-    GlassKind gk = play ? (enabled ? GLASS_GOLD : GLASS_MIST) : (kind == 2 ? GLASS_PANEL : GLASS_MIST);
-    glass_rect(dl, a, b, r, gk, ImVec2(0, 0), ds, kDefaultBgFocusX, play && enabled);
+    float r = (primary_gold ? 14 : 13) * k;
+    GlassKind gk = primary_gold ? (enabled ? GLASS_GOLD : GLASS_MIST) : (kind == 2 ? GLASS_PANEL : GLASS_MIST);
+    glass_rect(dl, a, b, r, gk, ImVec2(0, 0), ds, kDefaultBgFocusX, primary_gold && enabled);
     if (!enabled) {
-        dl->AddRectFilled(a, b, UI_RGBA(0x0A, 0x12, 0x14, 0x7A), r);
+        dl->AddRectFilled(a, b, UI_RGBA(0x0A, 0x12, 0x14, 0x7A), r, ImDrawFlags_RoundCornersAll);
     } else if (hov || held) {
-        dl->AddRectFilled(a, b, play ? UI_RGBA(0xFF, 0xF3, 0xC8, 0x26) : UI_RGBA(0xFF, 0xFF, 0xFF, 0x16), r);
+        dl->AddRectFilled(a, b, primary_gold ? UI_RGBA(0xFF, 0xF3, 0xC8, 0x26) : UI_RGBA(0xFF, 0xFF, 0xFF, 0x16),
+                          r, ImDrawFlags_RoundCornersAll);
     }
     press_ripple_update(bid, enabled && held, enabled && hit, false, ImGui::GetIO().MousePos);
-    press_ripple_draw(dl, bid, a, b, r, play && enabled);
+    press_ripple_draw(dl, bid, a, b, r, primary_gold && enabled);
 
     float al = enabled ? 1.0f : 0.48f;
     float cy = (a.y + b.y) * 0.5f, x = a.x + padx;
-    sicon(dl, play && !enabled ? S_LOCK : ic, ImVec2(x + isz * k * 0.5f, cy), isz, al);
+    sicon(dl, locked_play ? S_LOCK : ic, ImVec2(x + isz * k * 0.5f, cy), isz, al);
     x += isz * k + gap;
     float ty = cy - th * 0.5f;
-    ImU32 title_col = (play && enabled) ? UI_RGBA(0xFF, 0xFD, 0xF4, 0xFF) : col::text_primary;
-    ImU32 desc_col = (play && enabled) ? UI_RGBA(0xF5, 0xEE, 0xD8, 0xE8) : col::text_secondary;
-    if (play && enabled) text(dl, nf, ImVec2(x, ty + 1.0f), UI_RGBA(0x14, 0x1A, 0x12, 0x78), n);
-    text(dl, nf, ImVec2(x, ty), alpha(title_col, al), n);
+    ImU32 title_col = (primary_gold && enabled) ? UI_RGBA(0xFF, 0xFD, 0xF4, 0xFF) : col::text_primary;
+    ImU32 desc_col = (primary_gold && enabled) ? UI_RGBA(0xF5, 0xEE, 0xD8, 0xE8) : col::text_secondary;
+    if (primary_gold && enabled) text(dl, nf, ImVec2(x, ty + 1.0f), UI_RGBA(0x14, 0x1A, 0x12, 0x78), n, tw);
+    text(dl, nf, ImVec2(x, ty), alpha(title_col, al), n, tw);
     {
         SizeOverride so(13);
         text(dl, F_SESSION, ImVec2(x, ty + nh + 3 * k), alpha(desc_col, al), d, tw, 1.35f);
     }
-    icon(dl, play && !enabled ? I_LOCK : I_ARROW_RIGHT, ImVec2(b.x - padx - 10 * k, cy), play ? 21 : 19,
-         alpha((play && enabled) ? UI_RGBA(0xFF, 0xFD, 0xF4, 0xFF) : col::text_primary, 0.85f * al));
-    if (foc) focus_ring(dl, a, b, r);
-    return hit && enabled;
-}
-
-static bool home_setup_pill(const char *id, const char *label, ui::Icon ic, bool warm, bool enabled, float w, float h) {
-    using namespace ui;
-    ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + w, a.y + h);
-    ImGui::PushID(id);
-    ImGui::BeginDisabled(!enabled);
-    ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
-    bool hit = ImGui::InvisibleButton("##setuppill", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
-    ImGui::PopStyleColor();
-    bool foc = nav_focused(), held = ImGui::IsItemActive();
-    ImGuiID bid = ImGui::GetItemID();
-    ImGui::EndDisabled();
-    ImGui::PopID();
-
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec2 ds = ImGui::GetIO().DisplaySize;
-    float r = 11 * k;
-    glass_rect(dl, a, b, r, warm ? GLASS_AMBER : GLASS_MIST, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
-    if (!enabled) dl->AddRectFilled(a, b, UI_RGBA(0x0A, 0x12, 0x14, 0x70), r);
-    press_ripple_update(bid, enabled && held, enabled && hit, false, ImGui::GetIO().MousePos);
-    press_ripple_draw(dl, bid, a, b, r, warm);
-
-    float al = enabled ? 1.0f : 0.45f, cy = (a.y + b.y) * 0.5f;
-    float isz = 16;
-    const char *txt = tr(label);
-    SizeOverride so(13.5f);
-    ImVec2 ts = text_size(F_BUTTON, txt);
-    float total_w = (ic != I_NONE ? isz * k + 8 * k : 0) + ts.x;
-    float x = a.x + fmaxf(10 * k, (w - total_w) * 0.5f);
-    if (ic != I_NONE) {
-        icon(dl, ic, ImVec2(x + isz * k * 0.5f, cy), isz, alpha(warm ? col::gold : col::text_primary, al));
-        x += isz * k + 8 * k;
-    }
-    text(dl, F_BUTTON, ImVec2(x, cy - ts.y * 0.5f), alpha(warm ? UI_RGBA(0xFA, 0xE6, 0xB2, 0xFF) : col::text_primary, al), txt);
+    icon(dl, locked_play ? I_LOCK : I_ARROW_RIGHT, ImVec2(b.x - padx - 10 * k, cy), primary_gold ? 21 : 19,
+         alpha((primary_gold && enabled) ? UI_RGBA(0xFF, 0xFD, 0xF4, 0xFF) : col::text_primary, 0.85f * al));
     if (foc) focus_ring(dl, a, b, r);
     return hit && enabled;
 }
@@ -2487,7 +2776,7 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     bool ready = status.empty();
     bool low = H / k < 650;
     {
-        float need = low ? (ready ? 580.0f : 690.0f) : (ready ? 640.0f : 750.0f);
+        float need = low ? 580.0f : 640.0f;
         k = fminf(k, H / need);
     }
     bool mid = W / k <= 1050;
@@ -2496,7 +2785,6 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     float hx = 24 * k, hy = (low ? 16 : 24) * k, mark = 38 * k;
     {
         ImVec2 m0(A.x + hx, A.y + hy);
-        // Clean luminous crest mark directly beside wordmark (no heavy dark box)
         icon(dl, I_CREST, ImVec2(m0.x + 18 * k, m0.y + mark * 0.5f), 28, UI_RGBA(0xF2, 0xDF, 0xA8, 0xFA));
         float tx = m0.x + 42 * k, l1 = size(F_BRAND), l2;
         {
@@ -2598,7 +2886,7 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         if (confirm("##quit_app", "Close the app?", "BOTWRecompAndroid closes. Your saves stay as they are.", "Close") == 1) exit(0);
     }
 
-    // ---- Body: Floating Liquid Glass hero card on the left; right side stays completely open
+    // ---- Body: Clean 2-button Floating Liquid Glass hero card on the left; right side completely open
     float body_y = A.y + head_h, body_h = foot_y - body_y;
     float bx = hx, bt = (low ? 8 : 14) * k, bb = (low ? 12 : 18) * k;
     ImGui::SetCursorScreenPos(ImVec2(A.x, body_y));
@@ -2625,30 +2913,42 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     }
     float intro_h = text_size(F_VALUE, tr("Hyrule in the palm of your hand."), inner_w, 1.35f).y;
 
+    int old_v = ready ? 0 : detect_installed_or_current_older_version();
     bool dlc = ready && dlc_mixed_in(g_root);
     const char *code_off = codemods_turned_off();
     char off_line[300] = "";
     if (ready && !dlc && *code_off) snprintf(off_line, sizeof off_line, tr(k_mod_code_off), code_off);
+
+    // Concise card status note (never overflows card width)
     std::string warn_note;
     if (*off_line) warn_note = off_line;
     else if (dlc) warn_note = std::string(tr(k_dlc_mixed)) + ". " + tr(k_dlc_mixed_hint);
     else if (!ready) {
         if (state == 3 && !job.empty()) {
             warn_note = tr(job.c_str());
-            if (!job_hint.empty() && warn_note != tr(job_hint.c_str())) warn_note += std::string(" ") + tr(job_hint.c_str());
-        } else {
-            warn_note = tr(status.c_str());
+        } else if (g_v190_unreachable) {
+            warn_note = tr("v1.9.0 files unreachable — tap Set Up Game Files.");
+        } else if (old_v > 0) {
+            char ob[128];
+            snprintf(ob, sizeof ob, tr("Found v%s — v1.9.0 is required to play."), version_name(old_v));
+            warn_note = ob;
         }
     }
+
     float pill_h = 28 * k;
     float warn_h = 0;
+    ImFont *note_font = font(F_SESSION);
+    float note_fsz = 12.5f * EM * k;
     if (!warn_note.empty()) {
-        SizeOverride so(12.5f);
-        warn_h = text_size(F_SESSION, warn_note.c_str(), inner_w - 8 * k, 1.35f).y + 10 * k;
+        warn_h = note_font->CalcTextSizeA(note_fsz, FLT_MAX, inner_w - 4 * k, warn_note.c_str()).y + 10 * k;
     }
-    bool need_perm_btn = (!ready && g_v190_unreachable && !has_all_files_access());
-    float acts_h = 72 * k + 10 * k + 64 * k;
-    if (!ready) acts_h += 10 * k + 46 * k + (need_perm_btn ? 8 * k + 42 * k : 0);
+
+    const char *b1_name = ready ? "Play" : (old_v > 0 ? "Update to v1.9.0" : "Set Up Game Files");
+    const char *b1_desc = ready ? "Start the game"
+                        : (old_v > 0 ? "Add v1.9.0 update or select full dump" : "Choose mode and select BotW v1.9.0");
+    float b1_h = home_button_height(b1_name, b1_desc, true, inner_w);
+    float b2_h = home_button_height("Settings", "Picture, audio, controls and files", false, inner_w);
+    float acts_h = b1_h + 10 * k + b2_h;
 
     float card_h = 2 * pad + eyebrow_h + 10 * k + title_h + 10 * k + intro_h + 14 * k + pill_h + 14 * k + warn_h + acts_h;
     float card_y = c0.y + fmaxf(0.0f, (ch - card_h) * 0.5f);
@@ -2671,7 +2971,7 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     y += text(dl, F_VALUE, ImVec2(x, y), col::text_secondary, tr("Hyrule in the palm of your hand."), inner_w, 1.35f);
     y += 14 * k;
 
-    // Compact verification badge pill
+    // Compact verification badge pill (clamped strictly to inner_w)
     {
         const char *badge_lbl = ready ? tr("Game Version 1.9.0 Verified")
                                       : tr(state == 2 ? "Setting up BotW v1.9.0..." : "BotW v1.9.0 Required");
@@ -2684,39 +2984,53 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         if (state == 2) pcol = alpha(pcol, 0.35f + 0.65f * (0.5f + 0.5f * cosf((float)ImGui::GetTime() * 6.2832f)));
         dl->AddCircleFilled(ImVec2(pa.x + 14 * k, (pa.y + pb.y) * 0.5f), 4 * k, pcol, 14);
         text(dl, F_BUTTON, ImVec2(pa.x + 25 * k, (pa.y + pb.y - size(F_BUTTON)) * 0.5f),
-             ready ? col::text_primary : col::gold, badge_lbl);
+             ready ? col::text_primary : col::gold, badge_lbl, pw - 32 * k);
         y += pill_h + 14 * k;
     }
 
+    // Wrapped concise note via PushTextWrapPos so text NEVER clips past card edge
     if (!warn_note.empty()) {
-        SizeOverride so(12.5f);
-        float sh = text(dl, F_SESSION, ImVec2(x + 2 * k, y), ready ? col::notice_text : col::gold, warn_note.c_str(),
-                        inner_w - 4 * k, 1.35f);
-        y += sh + 10 * k;
+        ImGui::SetCursorScreenPos(ImVec2(x + 2 * k, y));
+        ImGui::PushFont(note_font);
+        ImGui::SetWindowFontScale(note_fsz / (note_font->FontSize * ImGui::GetIO().FontGlobalScale));
+        ImGui::PushTextWrapPos((x + inner_w - 2 * k) - ImGui::GetWindowPos().x);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(ready ? col::notice_text : col::gold));
+        ImGui::TextUnformatted(warn_note.c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        ImGui::SetWindowFontScale(1.0f);
+        ImGui::PopFont();
+        y += warn_h;
     }
 
     ImGui::SetCursorScreenPos(ImVec2(x, y));
     static bool focused_once;
     if (!focused_once) ImGui::SetKeyboardFocusHere(), focused_once = true;
-    bool pressed = home_button("play", 0, S_PLAY, ready ? "Play" : "Play (v1.9.0 Required)",
-                               ready ? "Start the game" : "Select or update to BotW v1.9.0 to play", ready && !busy, inner_w);
-    if (pressed) {
-        fprintf(stderr, "[launcher] Play pressed (aspect_asked=%d menu_tip_seen=%d ready=%d busy=%d)\n",
-                (int)g_settings.aspect_asked, (int)g_settings.menu_tip_seen, (int)ready, (int)busy);
-        if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
-        else if (!g_settings.menu_tip_seen) ImGui::OpenPopup("##menutip");
-        else *play = true;
-    }
-    if (g_tip_test) ImGui::OpenPopup(g_settings.aspect_asked ? "##menutip" : "##aspect"), g_tip_test = false;
-    if (aspect_prompt(s)) {
-        fprintf(stderr, "[launcher] aspect chosen: %d (menu_tip_seen=%d)\n",
-                g_settings.aspect, (int)g_settings.menu_tip_seen);
-        if (g_settings.menu_tip_seen) *play = true;
-        else ImGui::OpenPopup("##menutip");
-    }
-    if (menu_tip(s)) {
-        fprintf(stderr, "[launcher] menu tip dismissed -> requesting launch\n");
-        *play = true;
+    if (ready) {
+        bool pressed = home_button("play", 0, S_PLAY, b1_name, b1_desc, !busy, inner_w);
+        if (pressed) {
+            fprintf(stderr, "[launcher] Play pressed (aspect_asked=%d menu_tip_seen=%d ready=%d busy=%d)\n",
+                    (int)g_settings.aspect_asked, (int)g_settings.menu_tip_seen, (int)ready, (int)busy);
+            if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
+            else if (!g_settings.menu_tip_seen) ImGui::OpenPopup("##menutip");
+            else *play = true;
+        }
+        if (g_tip_test) ImGui::OpenPopup(g_settings.aspect_asked ? "##menutip" : "##aspect"), g_tip_test = false;
+        if (aspect_prompt(s)) {
+            fprintf(stderr, "[launcher] aspect chosen: %d (menu_tip_seen=%d)\n",
+                    g_settings.aspect, (int)g_settings.menu_tip_seen);
+            if (g_settings.menu_tip_seen) *play = true;
+            else ImGui::OpenPopup("##menutip");
+        }
+        if (menu_tip(s)) {
+            fprintf(stderr, "[launcher] menu tip dismissed -> requesting launch\n");
+            *play = true;
+        }
+    } else {
+        if (g_refocus == SETUP) ImGui::SetKeyboardFocusHere(), g_refocus = MAIN;
+        if (home_button("setup_modal", 0, S_FILES, b1_name, b1_desc, !busy, inner_w)) {
+            g_open_setup_modal = true;
+        }
     }
 
     ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y + 10 * k));
@@ -2726,23 +3040,6 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
         menu_tabs_focus(!opened);
         opened = true;
         *page = SETTINGS;
-    }
-
-    if (!ready) {
-        float sy = ImGui::GetCursorScreenPos().y + 10 * k;
-        float gap = 8 * k, hw = (inner_w - gap) * 0.5f;
-        ImGui::SetCursorScreenPos(ImVec2(x, sy));
-        if (g_refocus == SETUP) ImGui::SetKeyboardFocusHere(), g_refocus = MAIN;
-        if (home_setup_pill("pick_full", "Select Full v1.9.0", I_COPY, false, !busy, hw, 46 * k))
-            android_call(g_settings.files_in_place ? "pickGameFolderInPlace" : "pickGameFolder");
-        ImGui::SetCursorScreenPos(ImVec2(x + hw + gap, sy));
-        if (home_setup_pill("add_upd", "Add v1.9.0 Update", I_PLUS, true, !busy, hw, 46 * k))
-            android_call(g_settings.files_in_place ? "pickGameUpdateFolderInPlace" : "pickGameUpdateFolder");
-        if (need_perm_btn) {
-            ImGui::SetCursorScreenPos(ImVec2(x, sy + 46 * k + 8 * k));
-            if (home_setup_pill("grant_files", "Grant All Files Access", I_WARNING, true, !busy, inner_w, 42 * k))
-                android_call("requestAllFilesAccess");
-        }
     }
 
     ImGui::EndChild();
@@ -2815,6 +3112,9 @@ extern "C" void launcher_run(const char *root) {
     st.Colors[ImGuiCol_HeaderActive] = ImVec4(1, 1, 1, 0.14f);
     st.Colors[ImGuiCol_NavCursor] = ImVec4(0.95f, 0.78f, 0.35f, 1);
     st.FrameRounding = st.WindowRounding = 10;
+    st.WindowBorderSize = 0.0f;
+    st.PopupBorderSize = 0.0f;
+    st.ChildBorderSize = 0.0f;
 #ifdef __APPLE__
     ImGui_ImplSDL3_InitForMetal(win);
     ImGui_ImplMetal_Init(dev);
@@ -2952,6 +3252,7 @@ extern "C" void launcher_run(const char *root) {
                 botw_font_reload();
                 load_background(dev);
                 android_prune_loose();
+                g_close_setup_modal = true;
                 if (!dlc_mixed_in(g_root, true)) page = MAIN;
             }
         }
@@ -3029,8 +3330,11 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(ds);
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
             ImGui::Begin("##launcher", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                                                 ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+                                                 ImGuiWindowFlags_NoBringToFrontOnFocus);
             ImGui::SetScrollX(0);  // (the start screen never scrolls; a stray nav move mustn't shift it)
             ImGui::SetScrollY(0);
             float x0 = 90 * s;
@@ -3190,6 +3494,7 @@ extern "C" void launcher_run(const char *root) {
                 if (back) {
                     bind_capture_cancel();
                     settings_save();
+                    status = check_game_files(g_root);
                     page = MAIN, g_refocus = SETTINGS;
                 }
             } else {
@@ -3259,17 +3564,14 @@ extern "C" void launcher_run(const char *root) {
 #ifdef __ANDROID__
                 {   // how the game's code runs - chosen before the folder (picking it sets the game up at once): built
                     // from the files (recompiled) or the game's own on the CPU (native: no build; runtime/native.c)
-                    static const char *const modes[] = {"Recompiled", "Native (experimental)"};
-                    int m = g_settings.native_code ? 1 : 0;
+                    static const char *const modes[] = {"Native Mode (Fast / No Build)", "Recompiled (Build Once)"};
+                    int m = g_settings.native_code ? 0 : 1;
                     if (busy) opt_disable_next();
-                    opt_choice("Game code", &m, modes, 2, 0,
-                               "Recompiled: the setup rebuilds the game's code for this phone from your files (once, it may "
-                               "take a while). Set up this way, the game can still run natively: Video > Native game code.\n\n"
-                               "Native: the game's own code runs directly on the phone's CPU, so the setup only copies the "
-                               "files - no build. An experiment. Switching to Recompiled later means building the game code "
-                               "then.");
-                    if ((m == 1) != g_settings.native_code) {
-                        g_settings.native_code = m == 1;
+                    opt_choice("Game code", &m, modes, 2, 1,
+                               "Native Mode (Fast / No Build): runs the game's own code directly on the CPU so setup finishes without building.\n\n"
+                               "Recompiled (Build Once): rebuilds the game's code once on-device from your files.");
+                    if ((m == 0) != g_settings.native_code) {
+                        g_settings.native_code = (m == 0);
                         settings_save();
                         status = check_game_files(g_root);
                     }
@@ -3491,7 +3793,20 @@ extern "C" void launcher_run(const char *root) {
             }
             ImGui::PopFont();
             }
+            if (g_open_setup_modal) {
+                ImGui::OpenPopup("##game_setup");
+                g_open_setup_modal = false;
+                g_close_setup_modal = false;
+            }
+            {
+                bool status_dirty = false;
+                ui::frame_begin(ds.y);
+                setup_modal_draw(status, busy, &status_dirty);
+                if (status_dirty) status = check_game_files(g_root);
+            }
+
             ImGui::End();
+            ImGui::PopStyleVar(2);
             ImGui::PopStyleColor();
 #ifdef __ANDROID__
             if (page == MAIN && v2_home) {

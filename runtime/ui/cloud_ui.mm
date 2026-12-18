@@ -283,7 +283,7 @@ static bool glass_button(const char *id, const char *label, ImVec2 pos, ImVec2 s
     ui::press_ripple_update(bid, held, clicked && !disabled, false, ImGui::GetIO().MousePos);
     ui::glass_rect(dl, pos, b, rounding, primary_gold ? ui::GLASS_GOLD : ui::GLASS_MIST,
                    ImVec2(0, 0), ImGui::GetIO().DisplaySize, ui::kDefaultBgFocusX, false);
-    if (hovered && !disabled) dl->AddRectFilled(pos, b, IM_COL32(255, 255, 255, 18), rounding);
+    if (hovered && !disabled) dl->AddRectFilled(pos, b, IM_COL32(255, 255, 255, 18), rounding, ImDrawFlags_RoundCornersAll);
     ui::press_ripple_draw(dl, bid, pos, b, rounding, primary_gold);
 
     ImU32 txt_col = primary_gold ? IM_COL32(255, 252, 242, (int)(255 * al)) : IM_COL32(245, 248, 247, (int)(248 * al));
@@ -367,8 +367,8 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
         ImVec2 bts = ui::text_size(ui::F_BADGE, badge, 0, 0, 1.6f);
         float bw = bts.x + 24.0f * k, bh = bts.y + 10.0f * k;
         ImVec2 b0(c0.x + pad_x, y), b1(b0.x + bw, b0.y + bh);
-        dl->AddRectFilled(b0, b1, IM_COL32(226, 195, 117, 28), 999.0f);
-        dl->AddRect(b0, b1, IM_COL32(226, 195, 117, 110), 999.0f, 0, 1.0f);
+        dl->AddRectFilled(b0, b1, IM_COL32(226, 195, 117, 28), 999.0f, ImDrawFlags_RoundCornersAll);
+        dl->AddRect(b0, b1, IM_COL32(226, 195, 117, 110), 999.0f, ImDrawFlags_RoundCornersAll, 1.0f);
         dl->AddCircleFilled(ImVec2(b0.x + 11.0f * k, (b0.y + b1.y) * 0.5f), 3.0f * k, IM_COL32(95, 211, 141, 255), 10);
         ui::text(dl, ui::F_BADGE, ImVec2(b0.x + 18.0f * k, b0.y + 5.0f * k), IM_COL32(245, 230, 184, 255), badge, 0, 0, 1.6f);
         y += bh + 12.0f * k;
@@ -404,8 +404,8 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
         }
 
         ImVec2 w0(c0.x + pad_x, y), w1(c0.x + pad_x + inner_w, y + 64.0f * k);
-        dl->AddRectFilled(w0, w1, IM_COL32(10, 18, 20, 195), 14.0f * k);
-        dl->AddRect(w0, w1, IM_COL32(226, 195, 117, 145), 14.0f * k, 0, 1.4f);
+        dl->AddRectFilled(w0, w1, IM_COL32(10, 18, 20, 195), 14.0f * k, ImDrawFlags_RoundCornersAll);
+        dl->AddRect(w0, w1, IM_COL32(226, 195, 117, 145), 14.0f * k, ImDrawFlags_RoundCornersAll, 1.4f);
         {
             ui::SizeOverride so(30);
             ImVec2 cts = ui::text_size(ui::F_HEADER, st.user_code, 0, 0, 3.0f);
@@ -455,8 +455,8 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
 
     if (st.error_msg[0]) {
         ImVec2 e0(c0.x + pad_x, y), e1(c0.x + pad_x + inner_w, y + 42.0f * k);
-        dl->AddRectFilled(e0, e1, IM_COL32(184, 78, 70, 68), 10.0f * k);
-        dl->AddRect(e0, e1, IM_COL32(232, 122, 112, 130), 10.0f * k, 0, 1.0f);
+        dl->AddRectFilled(e0, e1, IM_COL32(184, 78, 70, 68), 10.0f * k, ImDrawFlags_RoundCornersAll);
+        dl->AddRect(e0, e1, IM_COL32(232, 122, 112, 130), 10.0f * k, ImDrawFlags_RoundCornersAll, 1.0f);
         ui::SizeOverride so(12);
         ui::text(dl, ui::F_HELP, ImVec2(e0.x + 12.0f * k, e0.y + 8.0f * k), IM_COL32(255, 198, 190, 255),
                  st.error_msg, inner_w - 24.0f * k, 1.25f);
@@ -546,10 +546,17 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
     ImVec2 ov_p1 = g_account_popover_open ? ImVec2(fmaxf(p1.x, m1.x), m1.y) : p1;
     ImGui::SetNextWindowPos(ov_p0);
     ImGui::SetNextWindowSize(ImVec2(fmaxf(1.0f, ov_p1.x - ov_p0.x), fmaxf(1.0f, ov_p1.y - ov_p0.y)));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::Begin("##cloud_account_overlay", NULL,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
                  ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(3);
     ImDrawList *dl = ImGui::GetWindowDrawList();
 
     ImGui::SetCursorScreenPos(p0);
@@ -567,9 +574,8 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
     ImGui::PopStyleColor();
     bool hov = ImGui::IsItemHovered();
 
-    ui::glass_backdrop(dl, p0, p1, 999.0f, ImVec2(0, 0), ds, ui::kDefaultBgFocusX);
-    dl->AddRectFilled(p0, p1, hov ? IM_COL32(20, 32, 34, 210) : IM_COL32(10, 18, 20, 168), 999.0f);
-    dl->AddRect(p0, p1, IM_COL32(255, 255, 255, hov ? 105 : 62), 999.0f, 0, 1.0f);
+    ui::glass_rect(dl, p0, p1, ph * 0.5f, ui::GLASS_MIST, ImVec2(0, 0), ds, ui::kDefaultBgFocusX, false);
+    if (hov) dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 18), ph * 0.5f, ImDrawFlags_RoundCornersAll);
     dl->AddCircleFilled(ImVec2(p0.x + 13.0f * k, (p0.y + p1.y) * 0.5f), 3.6f * k, dot_col, 12);
     ui::text(dl, ui::F_BADGE, ImVec2(p0.x + 22.0f * k, (p0.y + p1.y - ui::size(ui::F_BADGE)) * 0.5f),
              IM_COL32(245, 248, 247, 255), pill_label);
@@ -637,7 +643,6 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
     }
 
     ImGui::End();
-    ImGui::PopStyleVar();
 }
 
 bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed_play, bool *out_cancel_play) {
@@ -657,9 +662,14 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
 
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(ds);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin("##cloud_conflict_modal", NULL,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
                      ImGuiWindowFlags_NoSavedSettings);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
         ImDrawList *dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(4, 10, 12, 184));
         ui::glass_rect(dl, a, b, 20.0f * k, ui::GLASS_MODAL, ImVec2(0, 0), ds, ui::kDefaultBgFocusX, true);
@@ -678,10 +688,10 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
         float col_w = (iw - 14.0f * k) * 0.5f;
         ImVec2 la(px, y), lb(px + col_w, y + 106.0f * k);
         ImVec2 ra(lb.x + 14.0f * k, y), rb(ra.x + col_w, y + 106.0f * k);
-        dl->AddRectFilled(la, lb, IM_COL32(255, 255, 255, 16), 12.0f * k);
-        dl->AddRect(la, lb, IM_COL32(255, 255, 255, 48), 12.0f * k, 0, 1.0f);
-        dl->AddRectFilled(ra, rb, IM_COL32(226, 195, 117, 28), 12.0f * k);
-        dl->AddRect(ra, rb, IM_COL32(226, 195, 117, 96), 12.0f * k, 0, 1.0f);
+        dl->AddRectFilled(la, lb, IM_COL32(255, 255, 255, 16), 12.0f * k, ImDrawFlags_RoundCornersAll);
+        dl->AddRect(la, lb, IM_COL32(255, 255, 255, 48), 12.0f * k, ImDrawFlags_RoundCornersAll, 1.0f);
+        dl->AddRectFilled(ra, rb, IM_COL32(226, 195, 117, 28), 12.0f * k, ImDrawFlags_RoundCornersAll);
+        dl->AddRect(ra, rb, IM_COL32(226, 195, 117, 96), 12.0f * k, ImDrawFlags_RoundCornersAll, 1.0f);
 
         {
             ui::SizeOverride so(12);
@@ -726,9 +736,14 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
         ImVec2 a(floorf((ds.x - mw) * 0.5f), floorf((ds.y - mh) * 0.5f)), b(a.x + mw, a.y + mh);
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(ds);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
         ImGui::Begin("##cloud_wait_modal", NULL,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
                      ImGuiWindowFlags_NoSavedSettings);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
         ImDrawList *dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(4, 10, 12, 175));
         ui::glass_rect(dl, a, b, 18.0f * k, ui::GLASS_MODAL, ImVec2(0, 0), ds, ui::kDefaultBgFocusX, true);

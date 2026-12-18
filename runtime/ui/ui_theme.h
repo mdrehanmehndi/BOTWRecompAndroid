@@ -156,7 +156,7 @@ ImVec2 badge(ImDrawList *dl, ImVec2 p, const char *text, bool draw = true);
 void focus_ring(ImDrawList *dl, ImVec2 a, ImVec2 b, float rounding);
 bool nav_focused(void);
 
-bool modal_begin(const char *id);
+bool modal_begin(const char *id, float max_w_dp = 520.0f);
 void modal_end(void);
 void modal_title(const char *t);
 void modal_body(const char *t);

@@ -372,7 +372,7 @@ static void style_init(void) {
     ImGui::StyleColorsDark();
     s.WindowRounding = 14; s.FrameRounding = 8; s.GrabRounding = 8; s.TabRounding = 8; s.ChildRounding = 10;
     s.WindowPadding = ImVec2(28, 24); s.FramePadding = ImVec2(14, 8); s.ItemSpacing = ImVec2(14, 12);
-    s.WindowBorderSize = 0; s.ScrollbarSize = 18;
+    s.WindowBorderSize = 0; s.PopupBorderSize = 0; s.ChildBorderSize = 0; s.ScrollbarSize = 18;
     ImVec4 *c = s.Colors;
     ImVec4 gold(0.93f, 0.76f, 0.33f, 1), gold_dim(0.62f, 0.49f, 0.20f, 1), green(0.15f, 0.36f, 0.25f, 1);
     c[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.09f, 0.08f, 0.94f);
@@ -1297,6 +1297,7 @@ static void keyboard_draw_touch(ImGuiIO &io, float scale, bool appearing) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(24 * scale, 20 * scale));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18 * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12 * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::Begin("##kbd", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                     ImGuiWindowFlags_AlwaysAutoResize);
     ImFont *big = g_menu_font_big ? g_menu_font_big : g_font_big, *small = g_menu_font ? g_menu_font : g_font;
@@ -1322,7 +1323,7 @@ static void keyboard_draw_touch(ImGuiIO &io, float scale, bool appearing) {
     ImGui::TextDisabled("%d / %d", letters, g_kbd_max);
     ImGui::PopFont();
     ImGui::End();
-    ImGui::PopStyleVar(5);
+    ImGui::PopStyleVar(6);
 }
 #endif
 
@@ -1341,6 +1342,7 @@ static void keyboard_draw(ImGuiIO &io, float scale) {
     float w = fminf(io.DisplaySize.x * 0.9f, 1100 * scale);
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(w, 0), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::Begin("##kbd", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                     ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PushFont(g_font_big);
@@ -1478,8 +1480,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         float sx = sb0.x + 14 * k, sw = sb_w - 28 * k, sy = sb0.y + (low ? 12 : 16) * k;
         // Brand crest + Settings title inside sidebar header
         float crest = (low ? 30 : 34) * k;
-        wdl->AddRectFilled(ImVec2(sx, sy), ImVec2(sx + crest, sy + crest), col::crest_fill, 10 * k);
-        wdl->AddRect(ImVec2(sx, sy), ImVec2(sx + crest, sy + crest), col::crest_border, 10 * k, 0, fmaxf(1, k * 0.6f));
+        wdl->AddRectFilled(ImVec2(sx, sy), ImVec2(sx + crest, sy + crest), col::crest_fill, 10 * k, ImDrawFlags_RoundCornersAll);
+        wdl->AddRect(ImVec2(sx, sy), ImVec2(sx + crest, sy + crest), col::crest_border, 10 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
         icon(wdl, I_CREST, ImVec2(sx + crest * 0.5f, sy + crest * 0.5f), low ? 18 : 21);
         {
             SizeOverride so(low ? 18 : 20);
@@ -1540,12 +1542,12 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             press_ripple_update(tid, held, hit, scroll_cancel, io.MousePos);
 
             if (open) {
-                sdl->AddRectFilled(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x3A), 12 * k);
-                sdl->AddRect(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x98), 12 * k, 0, fmaxf(1, k * 0.6f));
+                sdl->AddRectFilled(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x3A), 12 * k, ImDrawFlags_RoundCornersAll);
+                sdl->AddRect(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x98), 12 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
                 sdl->AddRectFilled(ImVec2(a.x + 2 * k, a.y + 9 * k), ImVec2(a.x + 5.5f * k, b.y - 9 * k),
-                                   col::gold, 2 * k);
+                                   col::gold, 2 * k, ImDrawFlags_RoundCornersAll);
             } else if (hov) {
-                sdl->AddRectFilled(a, b, col::room_hover, 12 * k);
+                sdl->AddRectFilled(a, b, col::room_hover, 12 * k, ImDrawFlags_RoundCornersAll);
             }
             press_ripple_draw(sdl, tid, a, b, 12 * k, open);
 
@@ -1584,8 +1586,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         float hx = 14 * k, ht = 10 * k, hb = 8 * k;
         float crest = 34 * k, h1_h = size(F_HEADER), inner = fmaxf(crest, h1_h), head_h = ht + inner + hb;
         ImVec2 c0(A.x + hx, A.y + ht + (inner - crest) * 0.5f);
-        wdl->AddRectFilled(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_fill, 10 * k);
-        wdl->AddRect(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_border, 10 * k, 0, fmaxf(1, k * 0.6f));
+        wdl->AddRectFilled(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_fill, 10 * k, ImDrawFlags_RoundCornersAll);
+        wdl->AddRect(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_border, 10 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
         icon(wdl, I_CREST, ImVec2(c0.x + crest * 0.5f, c0.y + crest * 0.5f), 20);
         text(wdl, F_HEADER, ImVec2(c0.x + crest + 12 * k, A.y + ht + (inner - h1_h) * 0.5f), col::text_primary, tr("Settings"), 0, 0, -0.5f);
         wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k * 0.6f));
@@ -1613,8 +1615,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             bool open = g_tab == t.id;
             if (open && shown_tab != g_tab) ImGui::SetScrollHereX(0.5f), shown_tab = g_tab;
             if (open) {
-                dl->AddRectFilled(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x3A), 999.0f);
-                dl->AddRect(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x98), 999.0f, 0, fmaxf(1, k * 0.6f));
+                dl->AddRectFilled(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x3A), 999.0f, ImDrawFlags_RoundCornersAll);
+                dl->AddRect(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x98), 999.0f, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
             }
             text(dl, F_TAB, ImVec2(a.x + 14 * k, a.y + (tab_h - size(F_TAB)) * 0.5f),
                  open ? col::tab_selected : col::tab_idle, nm);
