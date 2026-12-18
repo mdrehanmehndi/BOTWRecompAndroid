@@ -325,7 +325,7 @@ void rt_persp_update(uint64_t proj) {
                             (fabsf(p[6] - 16.0f / 9.0f * shape) < 0.002f ||
                              (seen_vert_is_169[idx] && fabsf(p[6] - seen_vert[idx].scaled_aspect) < 0.002f));
         if (tracked_wide) want_aspect = 16.0f / 9.0f * shape;
-        bool uw_already_wide = (idx < 0) && reshaped && is_16_9(p[6] / shape);
+        bool uw_already_wide = (idx < 0) && (shape > 1.001f) && reshaped && is_16_9(p[6] / shape);
         bool is_target_169 = is169 || tracked_wide || uw_already_wide;
         bool is_world_proj = p[1] > 1000.0f;
         float fov_mul = (fov_active && is_target_169 && is_world_proj) ? fov_user : 1.0f;
