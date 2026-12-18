@@ -65,6 +65,10 @@ void opt_focus_first(bool on);
 
 // Android: call inside each scrollable child before drawing its controls (a finger drags it; a flick glides).
 void ui_touch_scroll();
+// True while a touch gesture has exceeded touch-slop and locked into scrolling / cancelled item press.
+bool opt_touch_scroll_active(void);
+// Direct SDL finger feed for crisp DPI-scaled touch-slop & velocity tracking.
+void opt_touch_feed_finger(unsigned int sdl_event_type, float x_px, float y_px);
 // a choice list or a confirmation of the option rows is open (B / back closes it first)
 bool opt_modal_open(void);
 // A section title on its own (small gold capitals, no panel after it): pages drawn without option rows

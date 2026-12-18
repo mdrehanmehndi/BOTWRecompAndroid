@@ -25,6 +25,7 @@
 #include "codemods.h"
 #include "rt.h"
 #include "settings.h"
+#include "direct_touch.h"
 
 typedef struct { uint64_t tp; Cpu *cpu; } NativeTabEnt;
 // Open addressing from the hashed slot (native_gate.S: the same hash; up to 64 probes, past the end: no wrap). tp 0:
@@ -237,7 +238,7 @@ static int fix_ticks_100(Cpu *c) { c->x[9] = (uint64_t)rt_frame_ticks(*(const in
 static int fix_ticks_160(Cpu *c) { c->x[8] = (uint64_t)rt_frame_ticks(*(const int64_t *)(uintptr_t)(c->x[19] + 0x248)); return 3; }
 static int fix_frame_wait(Cpu *c) { (void)c; return rt_frame_wait() ? 2 : 0; }
 void rt_coop_frame(Cpu *c);  // (runtime/coop.c: co-op's game frame, on the game's main thread)
-static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); rt_coop_frame(c); return 0; }
+static int fix_vfr(Cpu *c) { rt_vfr_update(c->x[19]); dt190_vfr_tick(c); rt_coop_frame(c); return 0; }
 // 1.6.0 (tools/patches.py, the same sites): the vsync wait's two paths each go where their "no wait" case goes (the alt
 // address) when the runtime paces the frames; its VFR update is in the function that inlines updateInterval (x0 = VFR),
 // and s1 holds the ratio for the first pass of the loop after it, so it is loaded again from + 0x3c.
@@ -758,6 +759,20 @@ static const Fix fixes[] = {  // (canonical addresses, 0x7000000000 + the offset
     {190, 0x7001551004, 0, 0x1e2c1001, fix_snd_floor, "high fps: sound frame floor"},
     {190, 0x7001280ee8, 0, 0xbd0b2100, fix_gui_speed, "high fps: GUI speed"},
     {190, 0x7000e26a38, 0x7000e26a54, 0x540000e1, fix_quick_capture, "high fps: quick menu backdrop"},
+    {190, 0x7000e45efc, 0x7000e45f04, 0xf9400908, dt190_fix_eui_hit, "native eui direct touch"},
+    {190, 0x7000d78978, 0, 0x3940d008, dt190_fix_slate_tab, "native slate direct tab"},
+    {190, 0x7000e3a8b4, 0, 0xb97a4a68, dt190_fix_pause_open_tab, "native pause direct tab"},
+    {190, 0x7000e4197c, 0, 0xb97a4e62, dt190_fix_pause_tab_switch, "native pause in-menu direct tab"},
+    {190, 0x7000e3fd68, 0, 0xa8c37bfd, dt190_fix_pause_tab_snap, "native pause instant non-adjacent snap"},
+    {190, 0x7000e45e8c, 0x7000e45ee8, 0xf9401108, dt190_fix_eui_force_slate_hit, "native slate/shop/talk hit"},
+    {190, 0x7000e45e98, 0x7000e45ee8, 0x39441268, dt190_fix_eui_bypass_hid, "native bypass raw hid touch"},
+    {190, 0x7000e30668, 0, 0xb976b008, dt190_fix_opt_decide, "native options decide op inject"},
+    {190, 0x7000d6d9bc, 0x7000d6c240, 0x14000001, dt190_fix_catgrid_update, "native universal CategoryGrid 1-frame jump"},
+    {190, 0x70013ec1f0, 0x70013ec234, 0x39441268, dt190_fix_base_eui_bypass_hid, "native base eui bypass hid (sid=17/74/76)"},
+    {190, 0x70013ec21c, 0x70013ec2b0, 0xf9400905, dt190_fix_base_eui_hit, "native base eui direct touch (sid=17/74/76)"},
+    {190, 0x7000e3f4e0, 0x7000e3f5c4, 0xf95b2679, dt190_fix_pause_null_item, "PauseMenu Drink/Use NULL PouchItem guard"},
+    {190, 0x70013ed3ac, 0, 0xa9bd7bfd, dt190_fix_sc_draw, "hide MainShortCut_00 rune bar at draw"},
+    {190, 0x70013ed3d0, 0, 0xb9826a88, dt190_fix_sc_draw_skip_children, "skip MainShortCut_00 child parts in rune mode"},
 };
 int native_patch_c(Cpu *c, uint32_t i) { return fixes[i].fn(c); }
 

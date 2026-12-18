@@ -66,6 +66,7 @@ set_source_files_properties(${R}/runtime/bnp_7z.c PROPERTIES INCLUDE_DIRECTORIES
 
 add_library(coop_opus STATIC IMPORTED)
 set_target_properties(coop_opus PROPERTIES IMPORTED_LOCATION "${DEPS}/lib/libopus.a")
+add_subdirectory(${R}/custom ${CMAKE_BINARY_DIR}/custom)
 add_library(main SHARED ${R}/runtime/platform/android_voice_opus.c ${RT_SRC} ${R}/runtime/platform/android.c ${VK_SRC} ${UI_SRC} ${IMGUI_SRC}
             ${DEPS}/volk/volk.c ${R}/android/common/guest_window.c ${R}/runtime/native_gate.S ${LZMA_SRC})
 # the UI sources are plain C++ apart from __APPLE__ blocks (compiled as C++ on Android)
@@ -92,6 +93,6 @@ endif()
 # game thread's time
 target_compile_options(main PRIVATE -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format  # (as on Linux: %llx for uint64_t)
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>)
-target_link_libraries(main PRIVATE SDL3 shaderc_shared adrenotools coop_opus android log dl m)
+target_link_libraries(main PRIVATE botw_custom SDL3 shaderc_shared adrenotools coop_opus android log dl m)
 # (runtime/hle.h, ipc.h, main.c: tables in named sections found through __start_ / __stop_ symbols)
-target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc)
+target_link_options(main PRIVATE -Wl,-z,nostart-stop-gc -Wl,-z,max-page-size=16384)

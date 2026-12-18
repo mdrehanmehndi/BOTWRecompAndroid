@@ -1,0 +1,40 @@
+cmake_minimum_required(VERSION 3.22)
+
+# libbotw_custom.a: modular Touch Controls, Direct-Touch Menus/Map, and In-Game UI Overhaul
+# Built separately from upstream runtime/ so upstream v0.8.2-beta stays cleanly isolated.
+add_library(botw_custom STATIC
+    src/shell/bridge_impl.c
+    src/shell/config_hot.c
+    src/shell/bps_patcher.c
+    src/shell/botw_font.cpp
+    src/hud/direct_touch_190.c
+    src/hud/custom_hud.cpp
+)
+
+target_include_directories(botw_custom
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/hud
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/shell
+    PRIVATE
+        ${R}/runtime
+        ${R}/runtime/nvn
+        ${IMGUI}
+        ${IMGUI}/backends
+        ${DEPS}/include
+        ${DEPS}/volk
+        ${R}/android/common
+)
+
+target_compile_definitions(botw_custom PRIVATE
+    VK_NO_PROTOTYPES
+    VK_USE_PLATFORM_ANDROID_KHR
+    IMGUI_IMPL_VULKAN_USE_VOLK
+)
+
+target_compile_options(botw_custom PRIVATE
+    -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Wno-format
+    $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+)
+
+target_link_libraries(botw_custom PRIVATE SDL3 log m)

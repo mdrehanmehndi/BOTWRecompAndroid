@@ -102,6 +102,7 @@ bool mods_wiiu_file(const char *rel, const uint8_t *h, size_t n) {
 
 #include "hle.h"
 #include "settings.h"
+#include "bps_patcher.h"
 
 // mods_off, mods_code: folder names separated by '|'
 static bool in_list(const char *list, const char *name) {
@@ -299,6 +300,7 @@ static char bnp_err[2][300];
 static void bnp_line(const char *s) { LOG("%s\n", s); }
 
 void mods_bnp_prepare(bool dlc, BnpRead read, void *ud, const char *game_id) {
+    if (!dlc) bps_apply_bundled_ui_patches(read, ud, g_settings.mods_romfs_enabled);
     ModInfo m[MODS_MAX];
     static char bases[MODS_MAX][1024];
     const char *dirs[MODS_MAX];
@@ -386,6 +388,12 @@ void mods_scan(void) {
             cur = was_cur;
         }
         if (wiiu_count[i]) LOG("[mods] %s: %d files made for the Wii U (Cemu) left out\n", m[i].name, wiiu_count[i]);
+    }
+    if (g_settings.mods_romfs_enabled) {
+        cur = 0;
+        int before = nfiles;
+        walk("mods/romfs", "", MODS_MAX + 2);
+        if (nfiles > before) LOG("[mods] bundled UI patches: %d files\n", nfiles - before);
     }
     for (cur = 0; cur < 2; cur++) if (nfiles) qsort(files, nfiles, sizeof *files, by_rel);
     cur = was;

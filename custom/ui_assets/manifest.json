@@ -1,0 +1,408 @@
+{
+  "source_dir": "/storage/emulated/0/Download/UI",
+  "output_dir": "/storage/emulated/0/Download/BOTWRecompHotfix/ui_assets",
+  "assets": [
+    {
+      "source": "action sword.png",
+      "stem": "action_sword",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "action_ability.png",
+      "stem": "action_ability",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "action_bow.png",
+      "stem": "action_bow",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "action_dash.png",
+      "stem": "action_dash",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "action_horse.png",
+      "stem": "action_horse",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "action_shield.png",
+      "stem": "action_shield",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "/storage/emulated/0/Download/cross.png",
+      "stem": "cross",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "crouch.png",
+      "stem": "crouch",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "jump.png",
+      "stem": "jump",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "menu_settings_bag.png",
+      "stem": "menu_settings_bag",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "menu_settings_cloth.png",
+      "stem": "menu_settings_cloth",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "menu_settings_helmet.png",
+      "stem": "menu_settings_helmet",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "menu_settings_setting.png",
+      "stem": "menu_settings_setting",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "menu_settings_weapon.png",
+      "stem": "menu_settings_weapon",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "res_063_white.png",
+      "stem": "res_063_white",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "ring small.png",
+      "stem": "ring_small",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "scope.png",
+      "stem": "scope",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "border action.png (512px)",
+      "stem": "border_action",
+      "size": [
+        512,
+        512
+      ]
+    },
+    {
+      "source": "procedural:border_joystick (512px)",
+      "stem": "border_joystick",
+      "size": [
+        512,
+        512
+      ]
+    },
+    {
+      "source": "organic:switch_bow",
+      "stem": "switch_bow",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "organic:switch_arrow",
+      "stem": "switch_arrow",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "custom:round bomb.png",
+      "stem": "rune_0_bomb",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "custom:square bomb.png",
+      "stem": "rune_1_cube",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "custom:magnesis.png",
+      "stem": "rune_2_magnesis",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "custom:magnet.png",
+      "stem": "rune_3_stasis",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "custom:cryonis.png",
+      "stem": "rune_4_cryonis",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "custom:camera.png",
+      "stem": "rune_5_camera",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "procedural:rune_6_cycle",
+      "stem": "rune_6_cycle",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "custom:amibbo.png",
+      "stem": "rune_7_amiibo",
+      "size": [
+        192,
+        192
+      ]
+    },
+    {
+      "source": "procedural:action_throw",
+      "stem": "action_throw",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "procedural:action_soothe",
+      "stem": "action_soothe",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "procedural:action_underfoot",
+      "stem": "action_underfoot",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "procedural:action_push",
+      "stem": "action_push",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "procedural:action_pull",
+      "stem": "action_pull",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "procedural:action_pin",
+      "stem": "action_pin",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "procedural:action_capture",
+      "stem": "action_capture",
+      "size": [
+        160,
+        160
+      ]
+    },
+    {
+      "source": "procedural:action_selfie",
+      "stem": "action_selfie",
+      "size": [
+        160,
+        160
+      ]
+    }
+  ],
+  "cutouts": [
+    {
+      "stem": "ring_cut_rune_0_bomb",
+      "icon": "rune_0_bomb"
+    },
+    {
+      "stem": "ring_cut_rune_1_cube",
+      "icon": "rune_1_cube"
+    },
+    {
+      "stem": "ring_cut_rune_2_magnesis",
+      "icon": "rune_2_magnesis"
+    },
+    {
+      "stem": "ring_cut_rune_3_stasis",
+      "icon": "rune_3_stasis"
+    },
+    {
+      "stem": "ring_cut_rune_4_cryonis",
+      "icon": "rune_4_cryonis"
+    },
+    {
+      "stem": "ring_cut_rune_5_camera",
+      "icon": "rune_5_camera"
+    },
+    {
+      "stem": "ring_cut_rune_6_cycle",
+      "icon": "rune_6_cycle"
+    },
+    {
+      "stem": "ring_cut_rune_7_amiibo",
+      "icon": "rune_7_amiibo"
+    },
+    {
+      "stem": "ring_cut_sword",
+      "icon": "action_sword"
+    },
+    {
+      "stem": "ring_cut_bow",
+      "icon": "action_bow"
+    },
+    {
+      "stem": "ring_cut_shield",
+      "icon": "action_shield"
+    },
+    {
+      "stem": "ring_cut_ability",
+      "icon": "action_ability"
+    },
+    {
+      "stem": "ring_cut_jump",
+      "icon": "jump"
+    },
+    {
+      "stem": "ring_cut_crouch",
+      "icon": "crouch"
+    },
+    {
+      "stem": "ring_cut_quick_weap",
+      "icon": "res_063_white"
+    },
+    {
+      "stem": "ring_cut_switch_bow",
+      "icon": "switch_bow"
+    },
+    {
+      "stem": "ring_cut_switch_arrow",
+      "icon": "switch_arrow"
+    },
+    {
+      "stem": "ring_cut_cancel",
+      "icon": "cross"
+    },
+    {
+      "stem": "ring_cut_throw",
+      "icon": "action_throw"
+    },
+    {
+      "stem": "ring_cut_soothe",
+      "icon": "action_soothe"
+    },
+    {
+      "stem": "ring_cut_underfoot",
+      "icon": "action_underfoot"
+    },
+    {
+      "stem": "ring_cut_push",
+      "icon": "action_push"
+    },
+    {
+      "stem": "ring_cut_pull",
+      "icon": "action_pull"
+    },
+    {
+      "stem": "ring_cut_pin",
+      "icon": "action_pin"
+    },
+    {
+      "stem": "ring_cut_capture",
+      "icon": "action_capture"
+    },
+    {
+      "stem": "ring_cut_selfie",
+      "icon": "action_selfie"
+    }
+  ]
+}

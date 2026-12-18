@@ -1,0 +1,126 @@
+name: Build Android APK (Modular v0.8.2)
+
+on:
+  push:
+    branches: ["modular-v082"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK components (API 36, NDK 30.0.16248370, CMake 3.30.4)
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$(command -v sdkmanager || ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -n1)"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370" "cmake;3.30.4"
+
+      - name: Cache android/deps/out
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: android/deps/out
+          key: android-deps-v082-${{ hashFiles('android/deps/build_deps.sh', 'android/deps/build_ffmpeg.sh', 'android/deps/build_gen_deps.sh', 'android/deps/build_unicorn.sh') }}
+
+      - name: Build Android dependencies
+        run: |
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/30.0.16248370"
+          export ANDROID_NDK_LINUX="$ANDROID_NDK"
+          export PATH="$ANDROID_HOME/cmake/3.30.4/bin:$PATH"
+          bash android/deps/build_deps.sh
+          if [ -f android/deps/build_ffmpeg.sh ] && [ ! -f android/deps/out/lib/libavformat.so ] && [ ! -f android/deps/out/lib/libavformat.a ]; then
+            bash android/deps/build_ffmpeg.sh || echo "::warning::FFmpeg build skipped"
+          fi
+          if [ ! -f android/deps/out/gen/zig/libzig.so ] || [ ! -f android/deps/out/gen/lib/libpymain.so ]; then
+            bash android/deps/build_gen_deps.sh
+          fi
+
+      - name: Decode persistent release keystore
+        run: |
+          if [ -z "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing"
+            exit 1
+          fi
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.jks"
+          keytool -list -v -keystore "${{ runner.temp }}/release.jks" -alias "${{ secrets.ANDROID_KEYSTORE_ALIAS }}" -storepass "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" | grep -E "Alias name:|SHA256:"
+
+      - name: Build Standard Android APK (arm64-v8a)
+        working-directory: android/botwrecompandroid
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleStandardRelease --no-daemon
+
+      - name: Verify APK signing certificate (must match persistent release key)
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          APKSIGNER="$SDK/build-tools/36.0.0/apksigner"
+          APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
+          test -n "$APK"
+          echo "Verifying APK: $APK"
+          "$APKSIGNER" verify --print-certs "$APK"
+          CERT=$(keytool -printcert -jarfile "$APK" || true)
+          echo "$CERT" | grep -E "Owner:|SHA256:" || true
+          if echo "$CERT" | grep -q "CN=Android Debug"; then
+            echo "::error::APK was signed with the debug key instead of your release keystore!"
+            exit 1
+          fi
+
+      - name: Stage standard release APK and arm64-v8a libmain.so
+        run: |
+          mkdir -p dist
+          STD_APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
+          cp "$STD_APK" dist/BOTWRecompAndroid-standard-release.apk
+          SO=$(find android/botwrecompandroid/app/build -path "*/standardRelease/*/arm64-v8a/libmain.so" -o -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
+          echo "Found standalone libmain.so: $SO"
+          cp "$SO" dist/libmain.so
+          ls -lh dist/
+
+      - name: Verify required Recompiled Mode libs and custom shell assets in standard release APK
+        run: |
+          LISTING=$(unzip -l dist/BOTWRecompAndroid-standard-release.apk)
+          for req in \
+            "lib/arm64-v8a/libzig.so" \
+            "lib/arm64-v8a/libpymain.so" \
+            "lib/arm64-v8a/libpython3.14.so" \
+            "assets/gen.id" \
+            "assets/ui_assets/manifest.json" \
+            "assets/config/ui_hud.json" \
+            "assets/patches/Bootup.pack.bps" \
+            "assets/patches/Bootup_USen.pack.bps" \
+            "assets/patches/Font_US.sbfarc.bps" \
+            "assets/patches/RSTB.bps"; do
+            if ! echo "$LISTING" | grep -qE "[[:space:]]${req}$"; then
+              echo "::error::Missing required APK entry: $req"
+              exit 1
+            fi
+          done
+          echo "Verified all required Recompiled Mode binaries and custom shell assets."
+
+      - name: Upload APK and libmain.so artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecompAndroid-v082-touch-test
+          path: |
+            dist/BOTWRecompAndroid-standard-release.apk
+            dist/libmain.so

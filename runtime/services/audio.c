@@ -1007,6 +1007,70 @@ static void wav_header(FILE *f, uint32_t bytes) {
     fseek(f, 0, SEEK_END);
 }
 
+// Native low-latency float32 UI SFX synthesizer (Rune Wheel hover & confirm)
+static volatile uint32_t g_ui_sfx_req = 0;  // bits: [31:16]=seq, [15:8]=slot, [7:0]=kind (1=hover, 2=confirm)
+static uint32_t g_ui_sfx_seen = 0;
+static int   g_ui_sfx_kind = 0;
+static int   g_ui_sfx_slot = 0;
+static float g_ui_sfx_t = 1.0f;
+static float g_ui_sfx_ph1 = 0.0f;
+static float g_ui_sfx_ph2 = 0.0f;
+
+void audio_ui_sfx_trigger(int kind, int slot) {
+    static uint32_t s_seq = 0;
+    uint32_t seq = (++s_seq) & 0xFFFFu;
+    uint32_t v = (seq << 16) | (((uint32_t)(slot & 0xFF)) << 8) | (uint32_t)(kind & 0xFF);
+    __atomic_store_n(&g_ui_sfx_req, v, __ATOMIC_RELEASE);
+}
+
+static void mix_ui_sfx_f32(float *pcm, int frames, int ch, uint32_t sr) {
+    uint32_t req = __atomic_load_n(&g_ui_sfx_req, __ATOMIC_ACQUIRE);
+    if (req != g_ui_sfx_seen && req != 0) {
+        g_ui_sfx_seen = req;
+        g_ui_sfx_kind = (int)(req & 0xFFu);
+        g_ui_sfx_slot = (int)((req >> 8) & 0xFFu);
+        g_ui_sfx_t = 0.0f;
+        g_ui_sfx_ph1 = 0.0f;
+        g_ui_sfx_ph2 = 0.0f;
+    }
+    if (g_ui_sfx_kind == 0 || g_ui_sfx_t > 0.16f || sr == 0 || ch <= 0) return;
+
+    const float dt = 1.0f / (float)sr;
+    const float two_pi = 6.283185307f;
+    float f1 = (g_ui_sfx_kind == 1) ? (690.0f + (float)(g_ui_sfx_slot & 7) * 26.0f) : 784.0f;
+    float f2 = (g_ui_sfx_kind == 1) ? (f1 * 2.02f) : 1174.66f;
+    float dur = (g_ui_sfx_kind == 1) ? 0.055f : 0.145f;
+
+    for (int i = 0; i < frames; i++) {
+        float t = g_ui_sfx_t;
+        if (t >= dur) { g_ui_sfx_kind = 0; break; }
+        float s = 0.0f;
+        if (g_ui_sfx_kind == 1) {
+            float attack = (t < 0.0022f) ? (t / 0.0022f) : 1.0f;
+            float env = attack * expf(-t * 68.0f);
+            float sweep = f1 * (1.0f + 0.12f * expf(-t * 220.0f));
+            g_ui_sfx_ph1 += two_pi * sweep * dt;
+            g_ui_sfx_ph2 += two_pi * f2 * dt;
+            s = (sinf(g_ui_sfx_ph1) * 0.72f + sinf(g_ui_sfx_ph2) * 0.28f) * env * 0.18f;
+        } else {
+            float atk1 = (t < 0.003f) ? (t / 0.003f) : 1.0f;
+            float env1 = atk1 * expf(-t * 28.0f);
+            float t2 = t - 0.018f;
+            float env2 = (t2 > 0.0f) ? ((t2 < 0.003f ? t2 / 0.003f : 1.0f) * expf(-t2 * 24.0f)) : 0.0f;
+            g_ui_sfx_ph1 += two_pi * f1 * dt;
+            g_ui_sfx_ph2 += two_pi * f2 * dt;
+            s = (sinf(g_ui_sfx_ph1) * env1 * 0.58f + sinf(g_ui_sfx_ph2) * env2 * 0.62f) * 0.20f;
+        }
+        for (int c = 0; c < ch; c++) {
+            float v = pcm[i * ch + c] + s;
+            if (v > 1.0f) v = 1.0f;
+            else if (v < -1.0f) v = -1.0f;
+            pcm[i * ch + c] = v;
+        }
+        g_ui_sfx_t += dt;
+    }
+}
+
 static void *renderer_tick(void *arg) {
 #ifdef __ANDROID__
     plat_thread_unpin();  // (not the presenting thread's fast cores: platform.h)
@@ -1047,6 +1111,11 @@ static void *renderer_tick(void *arg) {
             memset(out, 0, frame_bytes);
         }
         pthread_mutex_unlock(&r->lock);
+        {
+            int ch = (N > 0 && (size_t)frame_bytes >= (size_t)N * sizeof(float))
+                ? (int)((size_t)frame_bytes / ((size_t)N * sizeof(float))) : 2;
+            mix_ui_sfx_f32(out, (int)N, ch, r->sample_rate);
+        }
         if (r->stream) { apply_gain(r->stream); SDL_PutAudioStreamData(r->stream, out, frame_bytes); }
         if (r->wav && r->state == 0) {
             fwrite(out, 1, frame_bytes, r->wav);

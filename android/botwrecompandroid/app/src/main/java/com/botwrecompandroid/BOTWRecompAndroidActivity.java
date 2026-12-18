@@ -241,6 +241,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         try {
             File res = new File(getFilesDir(), "res");
             copyAssets("res", res);
+            com.botwrecompandroid.shell.ShellAssetUnpacker.unpackIfNeeded(this, res);
             File games = new File(getExternalFilesDir(null), "extracted");
             copyIfChanged(new File(games, "botwgame.so"), new File(res, "botwgame.so"));
             copyIfChanged(new File(games, "botwgame.so.id"), new File(res, "botwgame.so.id"));

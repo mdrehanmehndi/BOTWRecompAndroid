@@ -420,6 +420,9 @@ static void style_init(void) {
 }
 
 
+static ImFont *g_hub_font = NULL;
+extern "C" ImFont *menu_hub_font(void) { return g_hub_font; }
+
 #ifdef __APPLE__
 static void init(id<MTLDevice> dev) {
 #else
@@ -462,6 +465,17 @@ static void init(void) {
         else continue;
         g_overlay_font = io.Fonts->AddFontFromFileTTF(p, 48, &cfg);
         break;
+    }
+    {
+        char res_hub_font[1100] = "";
+        if (const char *rdir = getenv("LARECOMP_RES_DIR"))
+            snprintf(res_hub_font, sizeof res_hub_font, "%s/ui_assets/DK_Sensory_Overload.ttf", rdir);
+        if (res_hub_font[0]) {
+            if (FILE *hf = fopen(res_hub_font, "rb")) {
+                fclose(hf);
+                g_hub_font = io.Fonts->AddFontFromFileTTF(res_hub_font, 46, &cfg);
+            }
+        }
     }
 #endif
     if (!g_font) g_font = io.Fonts->AddFontDefault();
@@ -507,6 +521,7 @@ static void drain_events(ImGuiIO &io) {
             float k = g_screen_h_px > 0 && io.DisplaySize.y > 0 ? io.DisplaySize.y / (float)g_screen_h_px : 1.0f;
             io.AddMouseSourceEvent(q.touch ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
             io.AddMousePosEvent(q.x * k, q.y * k);
+            if (q.touch) opt_touch_feed_finger(0, q.x * k, q.y * k);
             break;
         }
         case QEvent::MOUSE_BUTTON:

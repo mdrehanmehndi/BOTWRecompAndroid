@@ -74,36 +74,93 @@ bool framepace_on(void) {
 }
 
 // ------------------------------------------------------------------ the frame rate
+static inline bool valid_guest_ptr(uint64_t p) {
+    return GUEST_LO && p >= GUEST_LO && p <= GUEST_HI - 0x40 && !(p & 7);
+}
+
+bool framepace_screen_active_190(int sid);
+
 // The menus: the game is paused (pause menu, map), or the title screen's menu is up (screen 1 in the UI screen
 // manager [0x7001c05d88]: +0x28 count, +0x30 screens by id).
 static bool in_menu(void) {
-    if (!KNOWN_GLOBALS) return false;
-    if (*(uint32_t *)(uintptr_t)PAUSE_STATE) return true;
-    uint64_t mgr = *(uint64_t *)(uintptr_t)*(uint64_t *)(uintptr_t)UI_SCREENS;
-    return mgr && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
-           *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 8);
+    if (!KNOWN_GLOBALS || !GUEST_LO) return false;
+    if ((*(uint32_t *)(uintptr_t)PAUSE_STATE) & ~32u) return true;
+    if (g_game_version >= 190) return framepace_screen_active_190(1);
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    uint64_t mgr = valid_guest_ptr(holder) ? *(uint64_t *)(uintptr_t)holder : 0;
+    if (!valid_guest_ptr(mgr)) return false;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    return cnt > 1 && cnt < 64 && valid_guest_ptr(list) && *(uint64_t *)(uintptr_t)(list + 8);
 }
 
 // (widescreen.c: the HUD stays in place in the menus)
 bool framepace_in_menu(void) { return g_game_version >= 182 && in_menu(); }
 
+bool framepace_is_movie_state(void) {
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return true;
+    if (g_game_version >= 190 && GUEST_LO && ((*(uint32_t *)(uintptr_t)PAUSE_STATE) & 32u) != 0) return true;
+    return false;
+}
+
+bool framepace_paused(void) {
+    if (g_game_version < 182 || !GUEST_LO) return false;
+    uint32_t ps = *(uint32_t *)(uintptr_t)PAUSE_STATE;
+    if ((ps & 32u) != 0 || __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return false;
+    return ps != 0;
+}
+
+uint32_t framepace_pause_mask(void) {
+    if (g_game_version < 182 || !GUEST_LO) return 0;
+    uint32_t ps = *(uint32_t *)(uintptr_t)PAUSE_STATE;
+    if ((ps & 32u) != 0 || __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return 0;
+    return ps;
+}
+
 // The menu flag is only the UI screen stack (not the pause state): the title's menu, or a screen the game puts over the
 // world (an item pickup's popup, #620) - widescreen_in_menu tells them apart by the world being drawn.
-bool framepace_menu_screens_only(void) { return g_game_version >= 182 && !*(uint32_t *)(uintptr_t)PAUSE_STATE && in_menu(); }
+bool framepace_menu_screens_only(void) { return g_game_version >= 182 && GUEST_LO && !*(uint32_t *)(uintptr_t)PAUSE_STATE && in_menu(); }
 
 // (widescreen.c) the title screen's menu is up - screen 1 in the UI screen manager, as in_menu - and the game isn't paused
 bool framepace_on_title(void) {
-    if (g_game_version < 182) return false;
-    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
-    uint64_t mgr = holder ? *(uint64_t *)(uintptr_t)holder : 0;
-    bool on = mgr && !*(uint32_t *)(uintptr_t)PAUSE_STATE && VF(uint32_t, mgr, 0x28) > 1 && VF(uint64_t, mgr, 0x30) &&
-              *(uint64_t *)(uintptr_t)(VF(uint64_t, mgr, 0x30) + 8);
+    if (g_game_version < 182 || !GUEST_LO) return false;
+    bool on;
+    uint64_t mgr = 0;
+    if (g_game_version >= 190) {
+        on = !(*(uint32_t *)(uintptr_t)PAUSE_STATE) && framepace_screen_active_190(1);
+    } else {
+        uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+        mgr = valid_guest_ptr(holder) ? *(uint64_t *)(uintptr_t)holder : 0;
+        uint32_t cnt = valid_guest_ptr(mgr) ? VF(uint32_t, mgr, 0x28) : 0;
+        uint64_t list = valid_guest_ptr(mgr) ? VF(uint64_t, mgr, 0x30) : 0;
+        on = valid_guest_ptr(mgr) && !*(uint32_t *)(uintptr_t)PAUSE_STATE && cnt > 1 && cnt < 64 &&
+             valid_guest_ptr(list) && *(uint64_t *)(uintptr_t)(list + 8);
+    }
     static int last = -1;
     if (getenv("LARECOMP_LOG_TITLE") && on != last) {
         last = on;
-        LOG("[framepace] title screen %d (screens %u, menu %d)\n", on, mgr ? VF(uint32_t, mgr, 0x28) : 0, in_menu());
+        LOG("[framepace] title screen %d (screens %u, menu %d)\n", on, valid_guest_ptr(mgr) ? VF(uint32_t, mgr, 0x28) : 0, in_menu());
     }
     return on;
+}
+
+bool framepace_title_has_subscreen(void) {
+    if (g_game_version < 182 || !GUEST_LO) return false;
+    if (g_game_version >= 190) {
+        if (!framepace_on_title()) return false;
+        // On Title_00, main screen has only 0, 1, 68, 78, 84; any other active screen (e.g. 52/55/56/57/63) is Save/Options/DLC/Dialog
+        for (int sid = 2; sid < 99; sid++) {
+            if (sid == 68 || sid == 78 || sid == 84) continue;
+            if (framepace_screen_active_190(sid)) return true;
+        }
+        return false;
+    }
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    uint64_t mgr = valid_guest_ptr(holder) ? *(uint64_t *)(uintptr_t)holder : 0;
+    if (!valid_guest_ptr(mgr) || *(uint32_t *)(uintptr_t)PAUSE_STATE) return false;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    return cnt > 2 && cnt < 64 && valid_guest_ptr(list) && *(uint64_t *)(uintptr_t)(list + 16);
 }
 
 // An event is running: a cutscene, a talk, an item fanfare (ksys::evt::Manager [0x7001cd8db8]: its active event at
@@ -717,5 +774,143 @@ void rt_vfr_update(uint64_t vfr) {
             "%.2f ms%s%s; gui %.3f (game %.3f), solver %.2f (game %.2f), phys %u/%u steps\n", framepace_target(),
             s * 1e3, smooth * 1e3, ratio, iv, (real - given) * 1e3, paused ? ", paused" : "",
             g_movie_playing > 0 ? ", movie" : "", g_gui_given, g_gui_game, g_solver_given, g_solver_game, pt, ps);
+    }
+}
+
+// Crash-free 1.9.0 ScreenMgr (+0xfe state & SeekPadMenuBG +0x3824 tab) helpers
+#include <stdio.h>
+void framepace_dump_ui_ram(FILE *fp) { (void)fp; }
+uint64_t framepace_ui_signature(void) { return 0; }
+
+bool framepace_screen_active_190(int sid) {
+    if (g_game_version < 190 || !GUEST_LO || sid < 0 || sid >= 128) return false;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!valid_guest_ptr(holder)) return false;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    if (!valid_guest_ptr(mgr) || mgr + 0x40 >= GUEST_HI) return false;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    if (!valid_guest_ptr(list) || (uint32_t)sid >= cnt || cnt > 128 || list + (uint64_t)cnt * 8 >= GUEST_HI) return false;
+    uint64_t scr = *(uint64_t *)(uintptr_t)(list + (uint64_t)sid * 8);
+    if (!valid_guest_ptr(scr) || scr + 0x108 >= GUEST_HI) return false;
+    uint8_t st = *(uint8_t *)(uintptr_t)(scr + 0xfe);
+    return st == 1 || st == 2;
+}
+
+void framepace_dump_nonzero_sids_190(char *out, size_t cap) {
+    if (!out || cap < 8) return;
+    out[0] = 0;
+    if (g_game_version < 190 || !GUEST_LO) return;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!valid_guest_ptr(holder)) return;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    if (!valid_guest_ptr(mgr) || mgr + 0x40 >= GUEST_HI) return;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    if (!valid_guest_ptr(list) || cnt > 128 || list + (uint64_t)cnt * 8 >= GUEST_HI) return;
+    size_t pos = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t scr = *(uint64_t *)(uintptr_t)(list + (uint64_t)i * 8);
+        if (!valid_guest_ptr(scr) || scr + 0x108 >= GUEST_HI) continue;
+        uint8_t st = *(uint8_t *)(uintptr_t)(scr + 0xfe);
+        if (st != 0 && pos + 12 < cap) {
+            pos += (size_t)snprintf(out + pos, cap - pos, "%u(s%u) ", i, (unsigned)st);
+        }
+    }
+}
+
+bool framepace_screen_visible_190(int sid) {
+    if (g_game_version < 190 || !GUEST_LO || sid < 0 || sid >= 128) return false;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!valid_guest_ptr(holder)) return false;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    if (!valid_guest_ptr(mgr) || mgr + 0x40 >= GUEST_HI) return false;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    if (!valid_guest_ptr(list) || (uint32_t)sid >= cnt || cnt > 128 || list + (uint64_t)cnt * 8 >= GUEST_HI) return false;
+    uint64_t scr = *(uint64_t *)(uintptr_t)(list + (uint64_t)sid * 8);
+    if (!valid_guest_ptr(scr) || scr + 0x108 >= GUEST_HI) return false;
+    uint8_t st = *(uint8_t *)(uintptr_t)(scr + 0xfe);
+    return st == 1 || st == 2 || st == 3;
+}
+
+bool framepace_scope_active_190(void) {
+    return false;
+}
+
+bool framepace_fade_active_190(void) {
+    return g_game_version >= 190 && framepace_screen_active_190(78);
+}
+
+bool framepace_hud_active_190(void) {
+    return g_game_version >= 190 && framepace_screen_active_190(42);
+}
+
+// Reads BOTW 1.9.0 SeekPadMenuBG_00 (Screen 44) live tab index at +0x3824:
+// 0=Runes, 1=Map, 2=Compendium, 3=Album, -1=closed.
+int framepace_slate_tab_190(void) {
+    if (g_game_version < 190 || !GUEST_LO) return -1;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!valid_guest_ptr(holder)) return -1;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    if (!valid_guest_ptr(mgr) || mgr + 0x40 >= GUEST_HI) return -1;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    if (!valid_guest_ptr(list) || cnt <= 44 || cnt > 128 || list + (uint64_t)cnt * 8 >= GUEST_HI) return -1;
+    uint64_t scr = *(uint64_t *)(uintptr_t)(list + 44ull * 8);
+    if (valid_guest_ptr(scr) && scr + 0x3830 < GUEST_HI) {
+        uint8_t st = *(uint8_t *)(uintptr_t)(scr + 0xfe);
+        if (st == 1 || st == 2) {
+            uint32_t tab = *(uint32_t *)(uintptr_t)(scr + 0x3824);
+            if (tab <= 3) return (int)tab;
+        }
+    }
+    if (!framepace_screen_active_190(44)) return -1;
+    if (framepace_screen_active_190(31)) return 0;
+    if (framepace_screen_active_190(32)) return 2;
+    if (framepace_screen_active_190(33)) return 3;
+    return 1;
+}
+
+bool framepace_map_screen_active_190(void) {
+    if (g_game_version < 190 || !GUEST_LO) return false;
+    int st = framepace_slate_tab_190();
+    if (st >= 0) return st == 1;
+    return framepace_screen_active_190(44) &&
+           !framepace_screen_active_190(31) &&
+           !framepace_screen_active_190(32) &&
+           !framepace_screen_active_190(33);
+}
+
+void framepace_log_active_screens_190(void) {
+    if (g_game_version < 190 || !GUEST_LO) return;
+    uint64_t holder = *(uint64_t *)(uintptr_t)UI_SCREENS;
+    if (!valid_guest_ptr(holder)) return;
+    uint64_t mgr = *(uint64_t *)(uintptr_t)holder;
+    if (!valid_guest_ptr(mgr) || mgr + 0x40 >= GUEST_HI) return;
+    uint32_t cnt = VF(uint32_t, mgr, 0x28);
+    uint64_t list = VF(uint64_t, mgr, 0x30);
+    if (!valid_guest_ptr(list) || cnt == 0 || cnt > 128 || list + (uint64_t)cnt * 8 >= GUEST_HI) return;
+
+    uint64_t hash = 0xcbf29ce484222325ull;
+    char buf[256];
+    int pos = 0;
+    uint32_t ps = *(uint32_t *)(uintptr_t)PAUSE_STATE;
+    int sl = framepace_slate_tab_190();
+    hash = (hash ^ ps ^ ((uint64_t)(sl + 2) << 24)) * 0x100000001b3ull;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint64_t scr = *(uint64_t *)(uintptr_t)(list + (uint64_t)i * 8);
+        if (!valid_guest_ptr(scr) || scr + 0x108 >= GUEST_HI) continue;
+        uint8_t st = *(uint8_t *)(uintptr_t)(scr + 0xfe);
+        if (st == 1 || st == 2) {
+            hash = (hash ^ ((i << 4) | st)) * 0x100000001b3ull;
+            if (pos < (int)sizeof(buf) - 16)
+                pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%u(s%u) ", i, st);
+        }
+    }
+    static uint64_t last_hash = 0;
+    if (hash != last_hash) {
+        last_hash = hash;
+        LOG("[screen190] pause=%u slate=%d active: %s\n", ps, sl, pos ? buf : "(none)");
     }
 }

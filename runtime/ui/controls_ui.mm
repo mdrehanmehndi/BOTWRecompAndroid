@@ -12,9 +12,14 @@
 #include "ui_theme.h"
 
 extern "C" {
+#include "config_hot.h"
 #include "../input_bind.h"
 #include "../settings.h"
 #include "../touch_cam.h"
+#ifdef __ANDROID__
+bool touch_controls_get_pad_fallback(void);
+void touch_controls_set_pad_fallback(bool on);
+#endif
 }
 
 static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_left) {
@@ -41,6 +46,7 @@ static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_l
 }
 
 #ifdef __ANDROID__
+#include "custom_hud.h"
 extern "C" bool touch_edit_available(void);  // ui/touch_controls.mm
 extern "C" void touch_edit_begin_layout(int icons);  // (1 the action layout, 0 the classic one)
 extern "C" void touch_layout_reset(void);
@@ -83,18 +89,10 @@ static void touch_layout_draw(void) {
     const char *why = can ? "While editing, touch a button to select it, then - and + change its own size."
                     : g_settings.touch_controls ? "Get into the game to edit the layout."
                                                 : "Turn on Touch controls (Video tab) to edit the layout.";
-    if (g_settings.touch_scheme == 1) {  // (two layouts: the icons' in the world, the classic one in the game's menus)
-        if (!can) opt_disable_next();
-        if (opt_button("Edit the action layout", why, "Edit")) touch_edit_begin_layout(1);
-        if (!can) opt_disable_next();
-        if (opt_button("Edit the classic layout", "Used in the game's menus.", "Edit")) touch_edit_begin_layout(0);
-    } else {
-        if (!can) opt_disable_next();
-        if (opt_button("Edit touch layout", why, "Edit")) touch_edit_begin_layout(0);
-    }
-    bool def = true;
-    for (int i = 0; i < TOUCH_NCTL; i++) def &= g_settings.touch_pos[i][0] < 0;
-    for (int i = 0; i < TOUCH_NCTL2; i++) def &= g_settings.touch_pos2[i][0] < 0;
+    g_settings.touch_scheme = 1;
+    if (!can) opt_disable_next();
+    if (opt_button("Edit touch layout", why, "Edit")) touch_edit_begin_layout(1);
+    bool def = custom_hud_layout_is_default();
     if (def) opt_disable_next();
     if (opt_button("Reset layout to defaults", "Puts the buttons and the stick back where they started.", "Reset"))
         ImGui::OpenPopup("##touch_reset");
@@ -104,13 +102,7 @@ static void touch_layout_draw(void) {
     pct_row("Button size", &g_settings.touch_scale, 60, 160, NULL);
     pct_row("Opacity", &g_settings.touch_opacity, 20, 100, NULL);
     // FPS-style play (ui/touch_controls.mm drag_frame): the camera by dragging, the sticks hidden, larger areas
-    bool icons = g_settings.touch_scheme == 1;
-    if (opt_toggle("Action icons in the world", &icons, false,
-                   "While playing in the world, buttons drawn as what they do (attack, jump, the bow...) instead of A, B, "
-                   "ZR. The game's menus keep the classic buttons. Edit the layout while playing to move them.")) {
-        g_settings.touch_scheme = icons ? 1 : 0;
-        settings_save();
-    }
+    const bool icons = true;
     if (icons) {  // (the bow and throw buttons' drag: ui/touch_controls.mm recompute)
         float *aim = touch_cam_supported() && g_settings.touch_cam_direct ? &g_settings.touch_cam_aim : &g_settings.touch_aim_sens;
         if (!(*aim > 0.1f)) *aim = 1.0f;
@@ -141,6 +133,8 @@ static void touch_layout_draw(void) {
         }
     }
     if (drags && !direct) pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
+    pct_row("Map pan sensitivity", &g_settings.map_pan_sens, 25, 400,
+            "How fast dragging pans the Sheikah Slate Map.");
     if (opt_toggle("Sticks only while touched", &g_settings.touch_sticks_hidden, false,
                    "The sticks are drawn only while a finger holds them, for a cleaner screen."))
         settings_save();
@@ -148,6 +142,14 @@ static void touch_layout_draw(void) {
                    "Each stick starts anywhere on its half of the screen, not only in the lower part. The buttons stay in "
                    "front."))
         settings_save();
+    {
+        bool pad_fb = touch_controls_get_pad_fallback();
+        if (opt_toggle("Emergency Classic Pad Fallback", &pad_fb, false,
+                       "Temporarily restores full Classic Switch buttons on menus/map if a popup needs them."))
+            touch_controls_set_pad_fallback(pad_fb);
+    }
+    if (opt_button("Reload Config (JSON)", "Hot-reloads config/ui_hud.json and config/widescreen.json.", "Reload"))
+        config_hot_reload();
     opt_group_end();
 }
 #endif

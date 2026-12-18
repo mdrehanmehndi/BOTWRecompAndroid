@@ -23,8 +23,14 @@ static bool g_focus_req, g_take_first;  // (opt_focus_first: requested / this pa
 void opt_focus_first(bool on) { g_focus_req = on; }
 static bool g_held;          // the focused row's left / right has been held a while (steppers go faster)
 static ImGuiID g_drag_id;    // a slider being dragged along its track (a finger or the mouse)
+static ImGuiID g_pending_slider_id;  // touch down on slider track awaiting slop disambiguation
+static ImGuiID g_tap_slider_id;      // slider tapped within touch-slop
+static float g_tap_slider_x;
 static bool g_page_has_title;
 static bool g_first_section;
+
+extern float g_screen_dp;
+extern int g_screen_h_px;
 
 // ------------------------------------------------------------------ panels (groups) and sub-groups
 // A group's rows are drawn on channel 1 of a splitter; its panel (fill, border, radius 16) goes on channel 0 when the
@@ -94,47 +100,140 @@ static void sub_close(void) {
     ImGui::Dummy(ImVec2(0, 18 * k));
 }
 
-// ------------------------------------------------------------------ touch scrolling
-// A finger dragged up / down scrolls the window it started in (pages, a choice's list), and a flick keeps it going,
-// slowing down, as phone lists do. A new touch stops the glide; a drag never activates what it started on.
+// ------------------------------------------------------------------ touch scrolling (Android touch-slop + axis lock)
+enum TouchGesture { TG_NONE = 0, TG_PENDING, TG_SCROLL, TG_SLIDER, TG_CANCELLED };
+static TouchGesture g_gesture = TG_NONE;
+static int g_suppress_frame = -10;
+static ImVec2 g_finger_pos;
+static bool g_has_finger_feed = false;
+static uint64_t g_finger_feed_frame = 0;
+
+void opt_touch_feed_finger(unsigned int sdl_event_type, float x_px, float y_px) {
+    (void)sdl_event_type;
+    g_finger_pos = ImVec2(x_px, y_px);
+    g_has_finger_feed = true;
+    g_finger_feed_frame = (uint64_t)ImGui::GetFrameCount() + 1;
+}
+
+bool opt_touch_scroll_active(void) {
+    return g_gesture == TG_SCROLL || g_gesture == TG_CANCELLED || g_suppress_frame == ImGui::GetFrameCount();
+}
+
+static float touch_slop_px(void) {
+    ImGuiIO &io = ImGui::GetIO();
+    float dp_scale = k / 0.78f;
+    if (g_screen_dp > 0 && g_screen_h_px > 0 && io.DisplaySize.y > 0) {
+        dp_scale = g_screen_dp * (io.DisplaySize.y / (float)g_screen_h_px);
+    }
+    float s = 12.0f * dp_scale;
+    return s < 16.0f ? 16.0f : s > 56.0f ? 56.0f : s;
+}
+
 void ui_touch_scroll() {
 #ifdef __ANDROID__
     ImGuiIO &io = ImGui::GetIO();
     static ImGuiContext *context;
     static ImGuiID owner;
-    static ImVec2 origin;
-    static float start_scroll, velocity;  // velocity: px a second, upward finger motion positive
-    static bool dragging;
-    static ImGuiID glide;
+    static ImVec2 origin, prev_pos;
+    static float start_scroll, velocity;
+    static int vel_samples;
+    static ImGuiContext *glide_ctx;
+    static ImGuiID glide_win;
     static float glide_v;
+    static int frame_seen = -1;
     ImGuiWindow *window = ImGui::GetCurrentWindow();
-    float dt = io.DeltaTime > 0 && io.DeltaTime < 0.1f ? io.DeltaTime : 1.0f / 60;
-    if (glide == window->ID && !io.MouseDown[0]) {
-        float y = window->Scroll.y + glide_v * dt;
-        glide_v *= expf(-dt * 3.5f);
-        if (y <= 0 || y >= window->ScrollMax.y || fabsf(glide_v) < 30) glide = 0;
-        ImGui::SetScrollY(fminf(fmaxf(y, 0), window->ScrollMax.y));
+    float dt = io.DeltaTime > 0 && io.DeltaTime < 0.1f ? io.DeltaTime : 1.0f / 60.0f;
+
+    if (frame_seen != ImGui::GetFrameCount()) {
+        frame_seen = ImGui::GetFrameCount();
+        g_tap_slider_id = 0;
     }
-    if (io.MouseSource != ImGuiMouseSource_TouchScreen) return;
-    if (ImGui::IsMouseClicked(0)) glide = 0;
+
+    if (glide_ctx == ImGui::GetCurrentContext() && glide_win == window->ID && !io.MouseDown[0]) {
+        float y = window->Scroll.y + glide_v * dt;
+        glide_v *= expf(-dt * 4.2f);
+        if (y <= 0.0f || y >= window->ScrollMax.y || fabsf(glide_v) < 22.0f) glide_win = 0;
+        ImGui::SetScrollY(fminf(fmaxf(y, 0.0f), window->ScrollMax.y));
+    }
+
+    if (io.MouseSource != ImGuiMouseSource_TouchScreen) {
+        if (!io.MouseDown[0]) {
+            g_gesture = TG_NONE;
+            g_pending_slider_id = 0;
+        }
+        return;
+    }
+
+    ImVec2 pos = (g_has_finger_feed && (uint64_t)ImGui::GetFrameCount() <= g_finger_feed_frame) ? g_finger_pos : io.MousePos;
+    if (ImGui::IsMouseClicked(0)) glide_win = 0;
+
     if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
         (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) || (window->Flags & ImGuiWindowFlags_Popup))) {
-        context = ImGui::GetCurrentContext(); owner = window->ID;
-        origin = io.MousePos; start_scroll = window->Scroll.y; dragging = false; velocity = 0;
+        context = ImGui::GetCurrentContext();
+        owner = window->ID;
+        origin = pos;
+        prev_pos = pos;
+        start_scroll = window->Scroll.y;
+        velocity = 0.0f;
+        vel_samples = 0;
+        g_gesture = TG_PENDING;
+        g_pending_slider_id = 0;
+        g_drag_id = 0;
     }
     if (context != ImGui::GetCurrentContext() || owner != window->ID) return;
-    float dx = io.MousePos.x - origin.x, dy = io.MousePos.y - origin.y;
-    if (io.MouseDown[0] && fabsf(dy) > 8 * k && fabsf(dy) > fabsf(dx) * 1.3f && window->ScrollMax.y > 0 && !g_drag_id)
-        dragging = true;
-    if (dragging && io.MouseDown[0]) {
-        ImGui::ClearActiveID();  // a swipe must not activate the row when the finger lifts
-        ImGui::SetScrollY(start_scroll - dy);
-        velocity = velocity * 0.6f + (-io.MouseDelta.y / dt) * 0.4f;
+
+    if (io.MouseDown[0]) {
+        float dx = pos.x - origin.x, dy = pos.y - origin.y;
+        float dist = sqrtf(dx * dx + dy * dy);
+        float slop = touch_slop_px();
+        if (g_gesture == TG_PENDING && dist > slop) {
+            if (g_pending_slider_id != 0 && fabsf(dx) > fabsf(dy) * 1.15f) {
+                g_gesture = TG_SLIDER;
+                g_drag_id = g_pending_slider_id;
+                g_pending_slider_id = 0;
+            } else {
+                g_pending_slider_id = 0;
+                g_drag_id = 0;
+                g_gesture = (window->ScrollMax.y > 0.0f) ? TG_SCROLL : TG_CANCELLED;
+                ImGui::ClearActiveID();
+                g_suppress_frame = ImGui::GetFrameCount();
+            }
+        }
+        if (g_gesture == TG_SCROLL) {
+            ImGui::ClearActiveID();
+            g_suppress_frame = ImGui::GetFrameCount();
+            ImGui::SetScrollY(fminf(fmaxf(start_scroll - dy, 0.0f), window->ScrollMax.y));
+            float step_dy = pos.y - prev_pos.y;
+            if (dt > 0.0005f) {
+                float inst_v = -step_dy / dt;
+                velocity = (vel_samples++ == 0) ? inst_v : (velocity * 0.55f + inst_v * 0.45f);
+            }
+        } else if (g_gesture == TG_CANCELLED) {
+            ImGui::ClearActiveID();
+            g_suppress_frame = ImGui::GetFrameCount();
+        }
+        prev_pos = pos;
+    } else {
+        if (g_gesture == TG_SCROLL) {
+            g_suppress_frame = ImGui::GetFrameCount();
+            if (fabsf(velocity) > 100.0f && window->ScrollMax.y > 0.0f) {
+                glide_ctx = context;
+                glide_win = window->ID;
+                glide_v = velocity;
+            }
+        } else if (g_gesture == TG_CANCELLED) {
+            g_suppress_frame = ImGui::GetFrameCount();
+        } else if (g_gesture == TG_PENDING && g_pending_slider_id != 0) {
+            g_tap_slider_id = g_pending_slider_id;
+            g_tap_slider_x = pos.x;
+        }
+        owner = 0;
+        g_gesture = TG_NONE;
+        g_pending_slider_id = 0;
+        g_drag_id = 0;
     }
-    if (!io.MouseDown[0]) {
-        if (dragging && fabsf(velocity) > 200) glide = window->ID, glide_v = velocity;
-        owner = 0; dragging = false;
-    }
+#else
+    (void)touch_slop_px;
 #endif
 }
 
@@ -256,8 +355,10 @@ static bool row_item(Row &r, bool *hovered = NULL, bool *focused = NULL) {
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(r.b.x - r.a.x, r.b.y - r.a.y), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
     r.id = ImGui::GetItemID();
+    bool scroll_cancel = opt_touch_scroll_active();
+    if (scroll_cancel) clicked = false;
     bool foc = nav_focused(), hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
-    bool held = ImGui::IsItemActive() && g_drag_id != r.id;
+    bool held = ImGui::IsItemActive() && g_drag_id != r.id && !scroll_cancel && !r.off;
     ImGui::EndDisabled();
     if (g_take_first && !r.off) {  // (opt_focus_first)
         g_take_first = false;
@@ -359,7 +460,7 @@ bool opt_toggle_ordered(const char *label, bool *v, const char *desc, int pos, i
     for (int i = 0; i < 2; i++) {  // (before the row's item: the first item under a finger takes it)
         ImGui::SetCursorScreenPos(ImVec2(r.ctl.x + i * (as + 8 * k), r.ctl.y));
         ImGui::PushID(i);
-        if (ImGui::InvisibleButton("##move", ImVec2(as, as)) && ok[i]) *move = i ? 1 : -1;
+        if (ImGui::InvisibleButton("##move", ImVec2(as, as)) && ok[i] && !opt_touch_scroll_active()) *move = i ? 1 : -1;
         ImGui::PopID();
     }
     ImGui::PopItemFlag();
@@ -425,10 +526,13 @@ static int choice_list(const char *title, const char *const *names, int n, int c
         ImGui::Dummy(ImVec2(0, 4 * k));
         ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + w, a.y + opt_h);
         ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
-        if (ImGui::InvisibleButton("##o", ImVec2(w, opt_h), ImGuiButtonFlags_EnableNav)) picked = i;
+        bool hit = ImGui::InvisibleButton("##o", ImVec2(w, opt_h), ImGuiButtonFlags_EnableNav);
         ImGui::PopStyleColor();
+        bool scroll_cancel = opt_touch_scroll_active();
+        if (scroll_cancel) hit = false;
+        if (hit) picked = i;
         if (i == cur && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus(), ImGui::SetScrollHereY(0.5f);
-        bool foc = nav_focused(), sel = i == cur, held = ImGui::IsItemActive();
+        bool foc = nav_focused(), sel = i == cur, held = ImGui::IsItemActive() && !scroll_cancel;
         bool hov = ImGui::IsItemHovered() && io.MouseSource == ImGuiMouseSource_Mouse;
         if (sel || hov || held) dl->AddRectFilled(a, b, held ? IM_COL32(168, 188, 124, 0x30) : col::option_selected, 9 * k);
         const char *t = tr(names[i]);
@@ -492,13 +596,25 @@ static float slider_row(const char *label, const char *desc, const char *value, 
     dl->AddRectFilled(ImVec2(tx0, cy - 2 * k), ImVec2(tx1, cy + 2 * k), alpha(col::slider_track, al), 2 * k);
     ImGuiIO &io = ImGui::GetIO();
     float drag = -1;
-    // (the finger went down on the track - its 48-tall target - and the row is the active item: dragged)
-    if (!r.off && ImGui::IsItemActivated() && io.MousePos.x >= r.ctl.x && io.MousePos.x <= tx1 + 10 * k &&
-        fabsf(io.MousePos.y - cy) <= 24 * k)
-        g_drag_id = r.id;
-    if (g_drag_id == r.id) {
-        if (io.MouseDown[0] && ImGui::IsItemActive()) drag = fminf(1, fmaxf(0, (io.MousePos.x - tx0) / (tx1 - tx0)));
-        else g_drag_id = 0;
+    bool on_track = !r.off && io.MousePos.x >= r.ctl.x - 6 * k && io.MousePos.x <= tx1 + 14 * k &&
+                    fabsf(io.MousePos.y - cy) <= 26 * k;
+    if (io.MouseSource == ImGuiMouseSource_TouchScreen) {
+        if (on_track && ImGui::IsItemActivated()) g_pending_slider_id = r.id;
+        if (g_drag_id == r.id) {
+            if (io.MouseDown[0] && g_gesture == TG_SLIDER)
+                drag = fminf(1.0f, fmaxf(0.0f, (io.MousePos.x - tx0) / fmaxf(1.0f, tx1 - tx0)));
+            else g_drag_id = 0;
+        } else if (g_tap_slider_id == r.id && !r.off) {
+            drag = fminf(1.0f, fmaxf(0.0f, (g_tap_slider_x - tx0) / fmaxf(1.0f, tx1 - tx0)));
+            g_tap_slider_id = 0;
+        }
+    } else {
+        if (on_track && ImGui::IsItemActivated()) g_drag_id = r.id;
+        if (g_drag_id == r.id) {
+            if (io.MouseDown[0] && ImGui::IsItemActive())
+                drag = fminf(1.0f, fmaxf(0.0f, (io.MousePos.x - tx0) / fmaxf(1.0f, tx1 - tx0)));
+            else g_drag_id = 0;
+        }
     }
     float f = drag >= 0 ? drag : frac;
     dl->AddCircleFilled(ImVec2(tx0 + (tx1 - tx0) * f, cy), 10 * k, alpha(col::slider_thumb, al), 24);
@@ -646,8 +762,10 @@ bool opt_card(const char *name, const char *detail, int ic, const char *count, c
     ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
     bool hit = ImGui::InvisibleButton("##card", ImVec2(x1 - x0, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
+    bool scroll_cancel = opt_touch_scroll_active();
+    if (scroll_cancel) hit = false;
     bool foc = nav_focused(), hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
-    bool held = ImGui::IsItemActive();
+    bool held = ImGui::IsItemActive() && !scroll_cancel && !off;
     ImGui::EndDisabled();
     if (g_take_first && !off) {
         g_take_first = false;

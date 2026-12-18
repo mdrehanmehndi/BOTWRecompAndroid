@@ -130,6 +130,7 @@ typedef struct {
     // and touch_cam_aim of both while aiming (the bow, a throw, the scope)
     bool touch_cam_direct;
     float touch_cam_sens, touch_cam_sens_y, touch_cam_aim;
+    float map_pan_sens;
     float stick_deadzone;  // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
                            // (hle/input.c): worn sticks that drift. 0: the game's own only
     float stick_anti_deadzone;  // 0-0.3: past the dead zone a stick reads at least this much (hle/input.c), for games that
@@ -154,6 +155,7 @@ typedef struct {
     char coop_room[24];
     char coop_addr[128];
     char mods_order[1024];  // game mods' order, the top one first (runtime/mods.c: folder names, separated by '|'); it wins ties
+    bool mods_romfs_enabled;
     char mods_code[512];  // game mods whose own modules (exefs/subsdkN) are loaded (runtime/mods.c; the same way)
 } Settings;
 
