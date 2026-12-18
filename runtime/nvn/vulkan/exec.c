@@ -3376,10 +3376,10 @@ static VkRect2D scissor_rect(void) {
             int b0 = (int)floorf(w * (1 - 1 / g) * 0.5f), b1 = w - b0;
             if (x < b0) { sw -= b0 - x; x = b0; }
             if (x + sw > b1) sw = b1 - x;
-        } else if (t0 && sw > 0 && sh > 0 && g < 0.999f && widescreen_ui_centred() && widescreen_in_menu() &&
+        } else if (t0 && sw > 0 && sh > 0 && g < 0.999f && !widescreen_cropped() && widescreen_ui_centred() && widescreen_in_menu() &&
                    vk_texture_scale_group(t0) == RS_OUT) {
             int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
-            int pad = widescreen_map_open(g) ? 64 : 28;
+            int pad = widescreen_map_open(g) ? 8 : 28;
             if (y <= b0 + pad) { sh += y; y = 0; }
             if (y + sh >= b1 - pad) { sh = h - y; }
         }
@@ -5865,7 +5865,7 @@ static bool tall_full_cover(const float *f) {
     float y0 = f[23] + f[21] * (f[135] - f[133]), y1 = f[23] + f[21] * f[135];
     if (y0 > y1) { float t = y0; y0 = y1; y1 = t; }
     if (!isfinite(x0) || !isfinite(x1) || !isfinite(y0) || !isfinite(y1)) return false;
-    return (x1 - x0) >= 1220.0f && (y1 - y0) >= 660.0f && x0 <= -600.0f && x1 >= 600.0f && y0 <= -325.0f && y1 >= 325.0f;
+    return (x1 - x0) >= 1220.0f && (y1 - y0) >= 660.0f && x0 < 639.5f && x1 > -639.5f && y0 <= -325.0f && y1 >= 325.0f;
 }
 
 static void tall_fit_proj(float *m, float g, bool vert_plus, bool fixed) {

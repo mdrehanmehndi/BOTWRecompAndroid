@@ -569,11 +569,13 @@ int main(int argc, char **argv) {
     assert(!run_cbuf(f, sizeof f, &target));
     init_f_defaults(f, 1.6f); f[19] = 0; f[23] = -19.0f; f[132] = 1280; f[133] = 545; f[134] = -640; f[135] = 272.5f;
     assert(!run_cbuf(f, sizeof f, &target));
-    /* Off-center backdrop must NOT match is_backdrop; centered backdrop matches */
+    /* Off-center / too-small backdrop must NOT match is_backdrop; centered backdrop matches */
     g_wide_backdrop = true; g_cur_fs_hash = 0xc94630386244616eull;
-    init_f_defaults(f, 1.6f); f[19] = 100.0f; f[132] = 1280; f[133] = 400; f[134] = -640; f[135] = 200;
+    init_f_defaults(f, 1.6f); f[19] = 0.0f; f[132] = 1280; f[133] = 400; f[134] = -640; f[135] = 200;
     assert(!run_cbuf(f, sizeof f, &target));
-    init_f_defaults(f, 1.6f); f[19] = 0.0f;
+    init_f_defaults(f, 1.6f); f[19] = 200.0f; f[132] = 1200; f[133] = 630; f[134] = -600; f[135] = 315;
+    assert(!run_cbuf(f, sizeof f, &target));
+    init_f_defaults(f, 1.6f); f[19] = 0.0f; f[132] = 1200; f[133] = 630; f[134] = -600; f[135] = 315;
     assert(run_cbuf(f, sizeof f, &target)); eqf(copied[5], base);
     g_wide_backdrop = false; g_cur_fs_hash = 0;
 
