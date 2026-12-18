@@ -2785,7 +2785,7 @@ static void draw_xp_bottom_brush_bar(ImDrawList *dl, float w, float h, float vis
 }  // namespace
 
 // ---------------- Public API ----------------
-void custom_hud_reset(void) {
+extern "C" void custom_hud_reset(void) {
     pthread_mutex_lock(&g_lock);
     g_nfingers = 0;
     g_stick_on = false;

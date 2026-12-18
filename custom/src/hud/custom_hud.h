@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #ifdef __ANDROID__
+#ifdef __cplusplus
 #include <SDL3/SDL.h>
 #include "imgui.h"
 
@@ -16,9 +17,6 @@ enum CustomHudAction {
     CHUD_ACT_INVENTORY,
     CHUD_ACT_OPTIONS,
 };
-
-// Resets all active touches, pulses, and sprint lock (called on mode/focus changes).
-void custom_hud_reset(void);
 
 // True while a quick-select picker, bow draw, or rune wheel is actively held.
 bool custom_hud_picker_held(void);
@@ -91,10 +89,15 @@ void custom_hud_layout_reset(void);
 void custom_hud_edit_begin(void);
 bool custom_hud_edit_handle_event(const SDL_Event *e, float disp_w, float disp_h, int *out_exit);
 void custom_hud_edit_draw(ImDrawList *dl, ImFont *font, ImVec2 display);
+bool custom_hud_cloud_indicator_visible(void);
+void custom_hud_draw_cloud_indicator(ImDrawList *dl, ImVec2 display);
+#endif  // __cplusplus
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Resets all active touches, pulses, and sprint lock (called on mode/focus changes).
+void custom_hud_reset(void);
 // True while the custom Rune Fan is open (used by direct_touch_190.c to hide MainShortCut_00 visual root pane).
 bool custom_hud_rune_fan_open(void);
 // One-shot request consumed on main game thread in direct_touch_190.c to pull equipped Bow into Link's hand cleanly.
@@ -106,6 +109,4 @@ bool native_flurry_rush_prompt(float *out_lx, float *out_ly, float *out_lsz);
 #ifdef __cplusplus
 }
 #endif
-bool custom_hud_cloud_indicator_visible(void);
-void custom_hud_draw_cloud_indicator(ImDrawList *dl, ImVec2 display);
 #endif
