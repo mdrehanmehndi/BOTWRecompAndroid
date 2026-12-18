@@ -95,6 +95,8 @@ void bps_apply_bundled_ui_patches(BnpRead read, void *ud, bool enabled) {
         {"Font/Font_US.sbfarc", "Font/Font_US.sbfarc", "Font_US.sbfarc.bps"},
         {"Pack/Bootup.pack", "Pack/Bootup.pack", "Bootup.pack.bps"},
         {"Pack/Bootup_USen.pack", "Pack/Bootup_USen.pack", "Bootup_USen.pack.bps"},
+        {"Pack/Title.pack", "Pack/Title_tall.pack", "Title_tall.pack.bps"},
+        {"Pack/Title.pack", "Pack/Title_wide.pack", "Title_wide.pack.bps"},
     };
     enum { N_PAIRS = sizeof(pairs) / sizeof(pairs[0]) };
 
@@ -177,6 +179,18 @@ void bps_apply_bundled_ui_patches(BnpRead read, void *ud, bool enabled) {
 
 bool bps_bundled_ui_patches_ok(void) {
     return g_bundled_bps_ok;
+}
+
+int bps_title_pack_tier(void) {
+    if (rt_game_version() != 190 || g_game_version != 190 || !g_bundled_bps_ok) return 0;
+    extern float widescreen_target_aspect(void);
+    extern float vk_swapchain_aspect(void);
+    float ar = widescreen_target_aspect();
+    if (ar <= 0.1f) ar = vk_swapchain_aspect();
+    if (ar <= 0.1f) return 0;
+    if (ar < 1.75f) return -1;
+    if (ar > 1.80f) return 1;
+    return 0;
 }
 
 void bps_patcher_reset(void) {

@@ -8,8 +8,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "custom_settings.h"
 #include "rt.h"
-#include "settings.h"
 
 static UiHudConfig g_ui_cfg;
 static WidescreenConfig g_ws_cfg;
@@ -441,7 +441,7 @@ void config_hot_sync_hub(void) {
     // Clean any stale/renamed mod folders and sync ONLY exact mods/romfs if enabled
     clean_stale_mods_root("mods");
     clean_stale_mods_root("../mods");
-    if (g_settings.mods_romfs_enabled) {
+    if (custom_settings_get()->mods_romfs_enabled) {
         snprintf(sub, sizeof sub, "%s/mods/romfs", hub);
         struct stat hs;
         if (stat(sub, &hs) == 0 && S_ISDIR(hs.st_mode)) {

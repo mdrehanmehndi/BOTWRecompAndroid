@@ -564,6 +564,15 @@ for _a190, _a182, _f in HIGH_FPS_SITES.values():
     PATCHES_182[_a182] = _f
 
 
+# Unified Recompiled+Native view camera matrix & co-op hook for BOTW v1.9.0 (matching runtime/native.c fix_lookat).
+def _coop_lookat_190(gen, a):
+    assert _w(gen, a) == 0x2d470801, hex(_w(gen, a))  # ldp s1, s2, [x0, #0x38]
+    return ('{ extern int rt_coop_lookat(uint64_t, uint64_t); '
+            'if (rt_coop_lookat(c->x[0], c->x[1])) return; '
+            'c->v[1] = LD32(c->x[0] + 0x38ull); c->v[2] = LD32(c->x[0] + 0x3cull); }'
+            f'  /* {a:#x}: ldp s1, s2, [x0, #0x38] (view camera & co-op lookat; tools/patches.py) */')
+
+
 # Recompiled direct-touch, EUI & HUD hooks for BOTW v1.9.0 (matching runtime/native.c fixes[]).
 def _eui_force_slate_hit_190(gen, a):
     assert _w(gen, a) == 0xf9401108, hex(_w(gen, a))  # ldr x8, [x8, #0x20]
@@ -672,6 +681,7 @@ def _sc_draw_skip_children_190(gen, a):
             f'  /* {a:#x}: ldrsw x8, [x20, #0x268] (Screen::draw skip child panes; tools/patches.py) */')
 
 
+PATCHES_190[0x7000eb2d5c] = _coop_lookat_190
 PATCHES_190[0x7000e45e8c] = _eui_force_slate_hit_190
 PATCHES_190[0x7000e45e98] = _eui_bypass_hid_190
 PATCHES_190[0x7000e45f00] = _eui_hit_190

@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bindings.h"
+#include "custom_settings.h"
 #include "hle.h"
 #include "input_bind.h"
 #ifdef __ANDROID__
@@ -31,7 +33,6 @@ const char *settings_file(void) {
 
 Settings g_settings = {
     .aspect = ASPECT_UNLOCKED,
-    .mods_romfs_enabled = true,
     .center_world_map = false,
     .fullscreen = false,
     .color_saturation = 1.0f, .color_contrast = 1.0f, .color_brightness = 1.0f,
@@ -70,7 +71,6 @@ Settings g_settings = {
     .touch_drag_sens = 1.0f,
     .touch_cam_direct = true,
     .touch_cam_sens = 1.0f,
-    .map_pan_sens = 1.0f,
     .touch_cam_sens_y = 0.75f,
     .touch_cam_aim = 0.7f,
     .touch_aim_sens = 1.0f,
@@ -296,6 +296,7 @@ void settings_reset_defaults(void) {
     g_settings.files_in_place = d->files_in_place;
 #endif
     pthread_mutex_unlock(&g_settings_lock);
+    custom_settings_reset_defaults();
 }
 
 void settings_load(void) {
@@ -304,7 +305,7 @@ void settings_load(void) {
     if (loaded) return;
     loaded = true;
     FILE *f = fopen(SETTINGS_FILE, "r");
-    if (!f) return;
+    if (!f) { custom_settings_load(); return; }
 #ifdef __ANDROID__
     char line[1200];  // (touch_layout: 24 numbers; mods_order)
 #else
@@ -415,7 +416,6 @@ void settings_load(void) {
                 while (*q == ',' || *q == ' ') q++;
             }
         }
-        else if (!strcmp(key, "map_pan_sens")) g_settings.map_pan_sens = fminf(fmaxf((float)atof(val), 0.25f), 4.0f);
 #endif
         else if (!strcmp(key, "resolution")) {
             int n = atoi(val);
@@ -467,7 +467,6 @@ void settings_load(void) {
         else if (!strcmp(key, "coop_room")) snprintf(g_settings.coop_room, sizeof g_settings.coop_room, "%s", val);
         else if (!strcmp(key, "coop_addr")) snprintf(g_settings.coop_addr, sizeof g_settings.coop_addr, "%s", val);
         else if (!strcmp(key, "mods_order")) snprintf(g_settings.mods_order, sizeof g_settings.mods_order, "%s", val);
-        else if (!strcmp(key, "mods_romfs_enabled")) g_settings.mods_romfs_enabled = atoi(val) != 0;
         else if (!strcmp(key, "mods_code")) snprintf(g_settings.mods_code, sizeof g_settings.mods_code, "%s", val);
         else if (!strcmp(key, "aspect_asked")) g_settings.aspect_asked = atoi(val) != 0, aspect_key = true;
         else bind_settings_load(key, val);  // bind_pad_* / bind_key_*: runtime/hle/bindings.c
@@ -486,9 +485,7 @@ void settings_load(void) {
     if (g_settings.music_volume < 0) g_settings.music_volume = 0;
     g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
     g_settings.effects_volume = g_settings.effects_volume < 0 ? 0 : g_settings.effects_volume > 100 ? 100 : g_settings.effects_volume;
-#ifdef __ANDROID__
-    g_settings.map_pan_sens = g_settings.map_pan_sens != g_settings.map_pan_sens ? 1.0f : fminf(fmaxf(g_settings.map_pan_sens, 0.25f), 4.0f);
-#endif
+    custom_settings_load();
     LOG("[settings] center_world_map %d after loading (aspect %d)\n", g_settings.center_world_map, g_settings.aspect);
     LOG("[settings] loaded %s\n", SETTINGS_FILE);
 }
@@ -549,7 +546,7 @@ static void settings_save_locked(void) {
             g_settings.touch_half_areas);
     fprintf(f, "touch_cam_direct = %d\ntouch_cam_sens = %.2f\ntouch_cam_sens_y = %.2f\ntouch_cam_aim = %.2f\n",
             g_settings.touch_cam_direct, g_settings.touch_cam_sens, g_settings.touch_cam_sens_y, g_settings.touch_cam_aim);
-    fprintf(f, "touch_minimap_top = %d\nmap_pan_sens = %.2f\n", g_settings.touch_minimap_top ? 1 : 0, g_settings.map_pan_sens);
+    fprintf(f, "touch_minimap_top = %d\n", g_settings.touch_minimap_top ? 1 : 0);
     fprintf(f, "stick_deadzone = %.2f\n", g_settings.stick_deadzone);
     fprintf(f, "stick_anti_deadzone = %.2f\n", g_settings.stick_anti_deadzone);
     fprintf(f, "vibration = %d\nvibration_phone = %d\n", g_settings.vibration, g_settings.vibration_phone ? 1 : 0);
@@ -599,7 +596,6 @@ static void settings_save_locked(void) {
     fprintf(f, "coop_map_off = %d\n", g_settings.coop_map_off);
     fprintf(f, "coop_enemyhp = %d\n", g_settings.coop_enemyhp);
     fprintf(f, "mods_code = %s\n", g_settings.mods_code);
-    fprintf(f, "mods_romfs_enabled = %d\n", g_settings.mods_romfs_enabled ? 1 : 0);
     fprintf(f, "mods_order = %s\n", g_settings.mods_order);
     bind_settings_save(f);
     fclose(f);
@@ -609,6 +605,7 @@ void settings_save(void) {
     pthread_mutex_lock(&g_settings_lock);
     settings_save_locked();
     pthread_mutex_unlock(&g_settings_lock);
+    custom_settings_on_engine_save();
 }
 
 bool settings_migrate_pad_gyro_axes(int *out_prev) {

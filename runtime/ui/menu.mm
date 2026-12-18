@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "i18n.h"
+#include "menu_custom_tabs.h"
 #include "imgui.h"
 #include "option_rows.h"
 #include "ui_theme.h"
@@ -611,15 +612,7 @@ static void tab_display(void) {
     opt_begin("##video", scale);
     opt_page("Video", "Adjust the picture and the performance on your device.");
     opt_section("Display");
-    const char *aspects[] = {"Unlocked", "Original 16:9"};
-    opt_choice("Aspect ratio", &g_settings.aspect, aspects, 2, ASPECT_UNLOCKED,
-               "Unlocked: the view fills the screen, so wider screens show more of Hyrule, and the HUD moves out to its "
-               "edges (menus stay in the middle). Game versions 1.8.2 and 1.9.0 (1.0.0 and 1.6.0 keep 16:9 with bars); a change applies "
-               "when the game starts again (Quit -> Return to start, then Play). Original 16:9: the game's own framing, "
-               "with bars.");
-    if (g_settings.aspect == ASPECT_UNLOCKED)
-        opt_toggle("Center world map at 16:9", &g_settings.center_world_map, false,
-                   "Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.");
+    custom_menu_draw_aspect_controls();
 #ifndef __ANDROID__  // (Android: always the whole screen)
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {
@@ -836,6 +829,8 @@ static void tab_display(void) {
         }
     }
 #endif
+
+    custom_menu_draw_camera_pov_section();
 
     opt_section("Rendering");
     // display order -> RES_* (the ini / enum order predates the menu order)

@@ -51,6 +51,9 @@ jobs:
             bash android/deps/build_gen_deps.sh
           fi
 
+      - name: Run widescreen & camera host unit tests
+        run: python3 tools/test_fullscreen_narrow.py
+
       - name: Decode persistent release keystore
         run: |
           if [ -z "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
@@ -95,6 +98,21 @@ jobs:
           echo "Found standalone libmain.so: $SO"
           cp "$SO" dist/libmain.so
           ls -lh dist/
+          NDK_READELF="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          test -x "$NDK_READELF" || NDK_READELF="$(command -v llvm-readelf || command -v readelf)"
+          echo "Checking 16 KB ELF page alignment with: $NDK_READELF"
+          "$NDK_READELF" -l dist/libmain.so | tee /tmp/readelf.out
+          python3 -c '
+import sys
+loads = [l.split() for l in open("/tmp/readelf.out") if l.strip().startswith("LOAD")]
+assert loads, "No PT_LOAD headers found in libmain.so"
+for cols in loads:
+    align = int(cols[-1], 0)
+    print(f"PT_LOAD align: {cols[-1]} ({align} bytes)")
+    if align < 16384 or (align & 0x3fff) != 0:
+        sys.exit(f"ERROR: PT_LOAD alignment {cols[-1]} < 16 KB!")
+print("Verified 16 KB ELF PT_LOAD alignment on dist/libmain.so.")
+'
 
       - name: Verify required Recompiled Mode libs and custom shell assets in standard release APK
         run: |
@@ -106,21 +124,24 @@ jobs:
             "assets/gen.id" \
             "assets/ui_assets/manifest.json" \
             "assets/config/ui_hud.json" \
+            "assets/config/widescreen.json" \
             "assets/patches/Bootup.pack.bps" \
             "assets/patches/Bootup_USen.pack.bps" \
             "assets/patches/Font_US.sbfarc.bps" \
-            "assets/patches/RSTB.bps"; do
+            "assets/patches/RSTB.bps" \
+            "assets/patches/Title_tall.pack.bps" \
+            "assets/patches/Title_wide.pack.bps"; do
             if ! echo "$LISTING" | grep -qE "[[:space:]]${req}$"; then
               echo "::error::Missing required APK entry: $req"
               exit 1
             fi
           done
-          echo "Verified all required Recompiled Mode binaries and custom shell assets."
+          echo "Verified all required Recompiled Mode binaries and 6 custom UI/Title .bps patches."
 
       - name: Upload APK and libmain.so artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-touch-test
+          name: BOTWRecompAndroid-v082-widescreen-cam-test
           path: |
             dist/BOTWRecompAndroid-standard-release.apk
             dist/libmain.so

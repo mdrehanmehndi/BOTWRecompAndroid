@@ -29,6 +29,9 @@
 #include "../hle.h"
 #include "../rt.h"
 #include "../settings.h"
+#include "aspect_7_5_eui.h"
+#include "camera_pov_190.h"
+#include "custom_settings.h"
 
 #define NARROW_MIN (9.0f / 16.0f)
 
@@ -38,7 +41,7 @@ static _Atomic float g_shape = 1.0f;  // the window's, whether widened or not (w
 static float load_wide(void) { return atomic_load_explicit(&g_wide, memory_order_relaxed); }
 static float load_shape(void) { return atomic_load_explicit(&g_shape, memory_order_relaxed); }
 
-void widescreen_set_factor(float f) { atomic_store_explicit(&g_wide, f, memory_order_relaxed); }
+void widescreen_set_factor(float f) { atomic_store_explicit(&g_wide, aspect_7_5_clamp_factor(f), memory_order_relaxed); }
 float widescreen_factor(void) { return load_wide(); }
 void widescreen_set_shape(float f) { atomic_store_explicit(&g_shape, f, memory_order_relaxed); }
 
@@ -57,6 +60,7 @@ static bool frame_recent(uint64_t now, uint64_t seen, uint64_t max_age) {
 static bool g_allowed;              // (widescreen_set_allowed: tests)
 static _Atomic bool g_hooked;       // (the game code calls rt_persp_update: built with the hooks)
 static _Atomic int g_boot_aspect = -1;  // (the setting this boot of the game started with)
+static _Atomic int g_boot_aspect_preset = -1;
 bool widescreen_allowed(void) {
     // 1.6.0 and 1.8.2 on, once their game code shows the hooks (one built before them would stretch the image: it stays 16:9), with
     // the setting the game started with: the layouts' camera takes its aspect once, early on (a copy of a projection
@@ -65,14 +69,36 @@ bool widescreen_allowed(void) {
     bool hooked = atomic_load_explicit(&g_hooked, memory_order_acquire);
     if (boot_aspect < 0 && hooked) {
         int want = g_settings.aspect;
+        int want_preset = (want == ASPECT_ORIGINAL) ? CUST_ASPECT_ORIGINAL : custom_settings_get()->aspect_preset;
         if (atomic_compare_exchange_strong_explicit(&g_boot_aspect, &boot_aspect, want, memory_order_acq_rel,
-                                                    memory_order_acquire))
+                                                    memory_order_acquire)) {
             boot_aspect = want;
+            atomic_store_explicit(&g_boot_aspect_preset, want_preset, memory_order_release);
+        }
     }
-    bool game = g_game_version >= 160 && hooked && boot_aspect == ASPECT_UNLOCKED;
-    bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect == ASPECT_UNLOCKED;
+    bool game = g_game_version >= 160 && hooked && boot_aspect != ASPECT_ORIGINAL;
+    bool test = (g_allowed || ENV("LARECOMP_WIDESCREEN")) && g_settings.aspect != ASPECT_ORIGINAL;
     return (game || test) && !ENV("LARECOMP_NO_WIDESCREEN");
 }
+float widescreen_target_aspect(void) {
+    int a = atomic_load_explicit(&g_boot_aspect, memory_order_acquire);
+    int p = atomic_load_explicit(&g_boot_aspect_preset, memory_order_acquire);
+    if (a < 0) a = g_settings.aspect;
+    if (p < 0) p = custom_settings_get()->aspect_preset;
+    if (a == ASPECT_ORIGINAL) p = CUST_ASPECT_ORIGINAL;
+    return aspect_7_5_target_ratio(p);
+}
+void widescreen_fit_box(float disp_w, float disp_h, float target_ar, float *fx, float *fy, float *fw, float *fh) {
+    aspect_7_5_fit_box(disp_w, disp_h, target_ar, fx, fy, fw, fh);
+}
+bool widescreen_camera_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_at[3]) {
+    return cam_pov_190_lookat(cam, dst, out_eye, out_at);
+}
+bool widescreen_stamina_clearance_wanted(void) { return cam_pov_190_stamina_clearance_wanted(); }
+bool widescreen_stamina_clearance(float gauge_lx, float gauge_ly, float *out_dx, float *out_dy) {
+    return cam_pov_190_stamina_clearance(gauge_lx, gauge_ly, out_dx, out_dy);
+}
+float widescreen_fov_sens_scale(void) { return cam_pov_190_fov_sens_scale(); }
 void widescreen_set_allowed(bool on) { g_allowed = on; }
 bool widescreen_narrow_vert_plus(void) { return widescreen_allowed() && shape_vert_plus(load_wide()); }
 
@@ -83,9 +109,11 @@ bool widescreen_narrow_vert_plus(void) { return widescreen_allowed() && shape_ve
 static bool in_world(void) {
     extern uint64_t vk_scene_frame(void);
     extern uint64_t renderer_present_count(void);
+    extern bool framepace_paused(void), framepace_fade_active_190(void);
     if (framepace_on_title()) return false;
     uint64_t seen = vk_scene_frame(), now = renderer_present_count();
-    return seen && ((now <= seen || now - seen < 20) || framepace_in_menu());
+    return seen && ((now <= seen || now - seen < 20) || framepace_in_menu() ||
+                    (g_game_version >= 190 && framepace_paused() && !framepace_fade_active_190()));
 }
 
 // A camera aspect at a patched site: 16:9 times the output's shape (g_wide: 1 unless widened)
@@ -111,6 +139,8 @@ typedef struct {
 } VertProj;
 static pthread_mutex_t vert_mu = PTHREAD_MUTEX_INITIALIZER;
 static VertProj seen_vert[VERT_SLOTS];
+static float seen_vert_zoom[VERT_SLOTS];
+static float seen_vert_fov[VERT_SLOTS];
 static uint64_t vert_tick;
 static int vert_count;
 static _Atomic bool vert_used;
@@ -142,6 +172,7 @@ static _Atomic uint64_t minimap_frame, talk_frame, band_frame, fade_load_frame, 
 RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&g_wide, 1.0f, memory_order_relaxed);
     atomic_store_explicit(&g_boot_aspect, -1, memory_order_release);
+    atomic_store_explicit(&g_boot_aspect_preset, -1, memory_order_release);
     atomic_store_explicit(&g_hooked, false, memory_order_release);
     atomic_store_explicit(&g_widened, false, memory_order_release);
     atomic_store_explicit(&g_map_sensor_state, 0, memory_order_release);
@@ -164,12 +195,18 @@ RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&menu_last, 0, memory_order_release);
     pthread_mutex_lock(&vert_mu);
     memset(seen_vert, 0, sizeof seen_vert);
+    for (int i = 0; i < VERT_SLOTS; i++) {
+        seen_vert_zoom[i] = 1.0f;
+        seen_vert_fov[i] = 1.0f;
+    }
     vert_tick = 0;
     vert_count = 0;
     memset(log_seen, 0, sizeof log_seen);
     log_nseen = log_vert_n = log_wide_n = 0;
     atomic_store_explicit(&vert_used, false, memory_order_release);
     pthread_mutex_unlock(&vert_mu);
+    cam_pov_190_reset();
+    aspect_7_5_reset();
 }
 
 static bool trig_scaled_match(const VertProj *e, const float *p) {
@@ -209,10 +246,22 @@ void rt_persp_update(uint64_t proj) {
     uintptr_t vt = 0;
     memcpy(&vt, (const void *)(uintptr_t)proj, sizeof vt);
     persp_vtable_record(vt);
-    if (!widescreen_allowed()) return;
-    float shape = load_shape();
+    bool ws_ok = widescreen_allowed();
+    float shape = ws_ok ? load_shape() : 1.0f;
     float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)
-    if (!shape_vert_plus(shape) && atomic_load_explicit(&vert_used, memory_order_acquire)) {
+    extern bool framepace_screen_active_190(int);
+    bool map3d_open = g_game_version >= 190 && framepace_screen_active_190(34) && framepace_screen_active_190(44);
+    float map3d_z = map3d_open ? widescreen_get_map3d_zoom() : 1.0f;
+    bool map3d_zooming = map3d_open && fabsf(map3d_z - 1.0f) > 0.002f;
+    bool is_world_hint = isfinite(p[1]) && p[1] > 1000.0f;
+    bool is_169_hint = is_16_9(p[6]) || (ws_ok && shape_reshaped(shape) && is_16_9(p[6] / shape));
+    float fov_user = (cam_pov_190_any_fov_feature_enabled() && is_world_hint && is_169_hint && isfinite(p[2]) && p[2] > 0.01f && p[2] < 3.0f)
+                         ? cam_pov_190_effective_fov_mul(p[2], true, p[1], map3d_open, true)
+                         : 1.0f;
+    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
+    bool reshaped = ws_ok && shape_reshaped(shape);
+    bool do_vert = reshaped && shape_vert_plus(shape);
+    if (!do_vert && !map3d_zooming && !fov_active && atomic_load_explicit(&vert_used, memory_order_acquire)) {
         pthread_mutex_lock(&vert_mu);
         for (int i = 0; i < VERT_SLOTS; i++) {
             if (seen_vert[i].proj == proj) {
@@ -227,6 +276,8 @@ void rt_persp_update(uint64_t proj) {
                 }
                 if ((nf_match || trig_match) && fabsf(p[6] - seen_vert[i].scaled_aspect) < 0.002f) p[6] = 16.0f / 9.0f;
                 seen_vert[i].proj = 0;
+                seen_vert_zoom[i] = 1.0f;
+                seen_vert_fov[i] = 1.0f;
                 if (vert_count > 0) vert_count--;
                 if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
                 break;
@@ -234,7 +285,13 @@ void rt_persp_update(uint64_t proj) {
         }
         pthread_mutex_unlock(&vert_mu);
     }
-    if (!shape_reshaped(shape)) return;
+    if (!reshaped && !map3d_zooming && !fov_active) {
+        if (is_world_hint && is_169_hint && !map3d_open && isfinite(p[2]) && p[2] > 0.30f && p[2] < 1.65f &&
+            isfinite(p[5]) && p[5] > 0.05f && isfinite(p[6]) && p[6] > 0.40f) {
+            cam_pov_190_record_proj(p[5], p[6]);
+        }
+        return;
+    }
     if (ENV("LARECOMP_LOG_ASPECT")) {  // (each projection rebuilt, once: near, far, fovy, aspect)
         bool log_new = false;
         float nz = 0, fz = 0, deg = 0, asp = 0;
@@ -253,51 +310,80 @@ void rt_persp_update(uint64_t proj) {
                 (unsigned long long)renderer_present_count(), (unsigned long long)proj, nz, fz, deg, asp);
         }
     }
-    if (shape_vert_plus(shape)) {
-        float want_aspect = 16.0f / 9.0f * shape;
+    if (do_vert || map3d_zooming || fov_active) {
         bool is169 = is_16_9(p[6]);
+        float want_aspect = (reshaped && is169) ? (16.0f / 9.0f * shape) : p[6];
         pthread_mutex_lock(&vert_mu);
         int idx = -1;
         for (int i = 0; i < VERT_SLOTS; i++) {
             if (seen_vert[i].proj == proj) { idx = i; break; }
         }
+        bool tracked_wide = (idx >= 0) && reshaped &&
+                            (fabsf(p[6] - 16.0f / 9.0f * shape) < 0.002f ||
+                             fabsf(p[6] - seen_vert[idx].scaled_aspect) < 0.002f) &&
+                            (is169 || fabsf(seen_vert[idx].scaled_aspect - 16.0f / 9.0f * shape) < 0.002f);
+        if (tracked_wide) want_aspect = 16.0f / 9.0f * shape;
+        bool uw_already_wide = (idx < 0) && reshaped && is_16_9(p[6] / shape);
+        bool is_target_169 = is169 || tracked_wide || uw_already_wide;
+        bool is_world_proj = p[1] > 1000.0f;
+        float fov_mul = (fov_active && is_target_169 && is_world_proj) ? fov_user : 1.0f;
         float orig_fovy = p[2];
         bool apply = false;
-        if (is169) {
+        float snap_tan = 0.0f, snap_asp = 0.0f;
+        bool snap_proj = false;
+        if (map3d_zooming) {
+            bool same_zoom = (idx >= 0) && fabsf(seen_vert_zoom[idx] - map3d_z) < 0.001f;
+            bool same_fov = (idx >= 0) && fabsf(seen_vert_fov[idx] - 1.0f) < 0.001f;
+            bool trig_ok = (idx >= 0) && same_zoom && same_fov && trig_scaled_match(&seen_vert[idx], p) &&
+                           fabsf(p[2] - seen_vert[idx].orig_fovy) <= 1e-4f &&
+                           fabsf(p[6] - want_aspect) < 0.002f;
+            apply = !trig_ok;
+        } else if (is169 || uw_already_wide) {
             apply = true;
         } else if (idx >= 0) {
+            bool same_zoom = fabsf(seen_vert_zoom[idx] - 1.0f) < 0.001f;
+            bool same_fov = fabsf(seen_vert_fov[idx] - fov_mul) < 0.001f;
             if (fabsf(p[6] - want_aspect) < 0.002f) {
                 bool same_nf = seen_vert[idx].near_z == p[0] && seen_vert[idx].far_z == p[1];
-                bool trig_ok = trig_scaled_match(&seen_vert[idx], p) && fabsf(p[2] - seen_vert[idx].orig_fovy) <= 1e-4f;
-                if (same_nf && !trig_ok) {
-                    apply = true;
-                } else if (trig_ok) {
-                    seen_vert[idx].near_z = p[0];
-                    seen_vert[idx].far_z = p[1];
+                bool trig_ok = same_zoom && same_fov && trig_scaled_match(&seen_vert[idx], p) &&
+                               fabsf(p[2] - seen_vert[idx].orig_fovy) <= 1e-4f;
+                if (trig_ok && same_nf) {
                     seen_vert[idx].last_use = ++vert_tick;
+                    if (is_target_169 && is_world_proj && !map3d_open && orig_fovy > 0.30f && orig_fovy < 1.65f) {
+                        snap_tan = p[5];
+                        snap_asp = p[6];
+                        snap_proj = true;
+                    }
+                } else if (trig_scaled_match(&seen_vert[idx], p) || same_nf) {
+                    apply = true;
                 } else {
-                    // Unscaled stack camera (e.g. native 1:1 / 4:3 matching screen aspect) reused slot with different near/far.
                     seen_vert[idx].proj = 0;
+                    seen_vert_zoom[idx] = 1.0f;
+                    seen_vert_fov[idx] = 1.0f;
                     if (vert_count > 0) vert_count--;
                     if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
                 }
             } else if (fabsf(p[6] - seen_vert[idx].scaled_aspect) < 0.002f) {
                 apply = true;
             } else {
-                // Address reused by a projection with an unrelated aspect (e.g. native 1:1 / 4:3); drop stale entry.
                 seen_vert[idx].proj = 0;
+                seen_vert_zoom[idx] = 1.0f;
+                seen_vert_fov[idx] = 1.0f;
                 if (vert_count > 0) vert_count--;
                 if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
             }
         }
         if (!apply || !isfinite(orig_fovy) || orig_fovy <= 0.01f || orig_fovy >= 3.0f) {
             pthread_mutex_unlock(&vert_mu);
+            if (snap_proj) cam_pov_190_record_proj(snap_tan, snap_asp);
             return;
         }
-        float tan_new = tanf(orig_fovy * 0.5f) / shape;
+        float vert_div = (do_vert && is_target_169) ? shape : 1.0f;
+        float tan_new = (tanf(orig_fovy * 0.5f) * fov_mul) / (vert_div * map3d_z);
         float half_new = atanf(tan_new);
-        if (half_new > 1.49f) {
-            half_new = 1.49f;
+        float half_max = (fov_mul > 1.0f) ? CAMERA_FOV_MAX_HALF : 1.49f;
+        if (half_new > half_max) {
+            half_new = half_max;
             tan_new = tanf(half_new);
         }
         float sin_new = sinf(half_new);
@@ -309,7 +395,12 @@ void rt_persp_update(uint64_t proj) {
         p[4] = cos_new;
         p[5] = tan_new;
         p[6] = want_aspect;
-        atomic_store_explicit(&g_widened, true, memory_order_release);
+        if (is_target_169 && is_world_proj && !map3d_open && orig_fovy > 0.30f && orig_fovy < 1.65f) {
+            snap_tan = tan_new;
+            snap_asp = want_aspect;
+            snap_proj = true;
+        }
+        if (reshaped && is_target_169) atomic_store_explicit(&g_widened, true, memory_order_release);
         if (idx < 0) {
             int free_idx = -1, lru_idx = 0;
             uint64_t lru_tick = UINT64_MAX;
@@ -321,18 +412,24 @@ void rt_persp_update(uint64_t proj) {
             else idx = lru_idx;
         }
         seen_vert[idx] = (VertProj){proj, ++vert_tick, nz, fz, orig_fovy, sin_new, cos_new, tan_new, want_aspect};
+        seen_vert_zoom[idx] = map3d_z;
+        seen_vert_fov[idx] = fov_mul;
         atomic_store_explicit(&vert_used, true, memory_order_release);
         bool do_log = ENV("LARECOMP_LOG_ASPECT") && log_vert_n < 20 && (++log_vert_n, true);
         pthread_mutex_unlock(&vert_mu);
+        if (snap_proj) cam_pov_190_record_proj(snap_tan, snap_asp);
         if (do_log)
             LOG("[widescreen] projection %llx: aspect %.4f fovy %.1f -> %.1f deg (mAngle preserved)\n",
                 (unsigned long long)proj, want_aspect, orig_fovy * 57.29578f, fovy_new * 57.29578f);
         return;
     }
-    if (!is_16_9(p[6])) return;
+    if (!reshaped || !is_16_9(p[6])) return;
     float want = 16.0f / 9.0f * shape;
     p[6] = want;
     atomic_store_explicit(&g_widened, true, memory_order_release);
+    if (p[1] > 1000.0f && !map3d_open && p[2] > 0.30f && p[2] < 1.65f && p[5] > 0.05f) {
+        cam_pov_190_record_proj(p[5], want);
+    }
     if (ENV("LARECOMP_LOG_ASPECT")) {
         pthread_mutex_lock(&vert_mu);
         bool do_log = log_wide_n < 20 && (++log_wide_n, true);
@@ -341,9 +438,6 @@ void rt_persp_update(uint64_t proj) {
     }
 }
 
-// sead::PerspectiveProjection::getAspect (1.8.2: 0x7000da13d8, tools/patches.py): the reshaped aspect for a 16:9 one,
-// also between the game setting 16:9 again and the next rebuild (rt_persp_update), so what asks the projection for its
-// aspect agrees with its matrix. The float's bits.
 uint32_t rt_persp_aspect(uint64_t proj) {
     if (!proj) return 0;
     float a = *(const float *)(uintptr_t)(proj + 0xB0);
@@ -368,13 +462,10 @@ uint32_t rt_persp_aspect(uint64_t proj) {
     return u;
 }
 
-// Effective vertical FOV (radians) matching the reshaped projection matrix (mFovyTan at +0xAC), while leaving
-// stored mAngle (+0xA0) untouched so camera blends reading getFovy() cannot creep. Called after the virtual
-// getFovy() call in the view-frustum builder (1.8.2: 0x7000e7d0b4, 1.9.0: 0x7000f90da4); non-PerspectiveProjection
-// subclasses keep orig_s0.
 uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     float shape = load_shape();
-    if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;
+    bool ws_ok = widescreen_allowed();
+    bool do_vert = ws_ok && shape_vert_plus(shape);
     if (!proj) return orig_s0;
     uintptr_t vt_obj = 0;
     memcpy(&vt_obj, (const void *)(uintptr_t)proj, sizeof vt_obj);
@@ -383,12 +474,29 @@ uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     memcpy(&fovy, &orig_s0, 4);
     if (!isfinite(fovy) || fovy <= 0.01f || fovy >= 3.0f) return orig_s0;
     const float *p = (const float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect
+    extern bool framepace_screen_active_190(int);
+    bool map3d_open = g_game_version >= 190 && framepace_screen_active_190(34) && framepace_screen_active_190(44);
+    bool is_world_proj = isfinite(p[1]) && p[1] > 1000.0f;
+    bool is_169_proj = is_16_9(p[6]) || (ws_ok && shape_reshaped(shape) && is_16_9(p[6] / shape));
+    float fov_user = (cam_pov_190_any_fov_feature_enabled() && is_world_proj && is_169_proj)
+                         ? cam_pov_190_effective_fov_mul(fovy, true, p[1], map3d_open, false)
+                         : 1.0f;
+    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
+    if (!fov_active) {
+        if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;
+    }
+    float eff_shape = ws_ok ? shape : 1.0f;
+    float vert_div = do_vert ? eff_shape : 1.0f;
     if (is_16_9(p[6])) {
-        float half = atanf(tanf(fovy * 0.5f) / shape);
-        if (half > 1.49f) half = 1.49f;
+        float half = atanf((tanf(fovy * 0.5f) * fov_user) / vert_div);
+        float half_max = (fov_user > 1.0f) ? CAMERA_FOV_MAX_HALF : 1.49f;
+        if (half > half_max) half = half_max;
         fovy = 2.0f * half;
-    } else if (is_16_9(p[6] / shape) && isfinite(p[5]) && p[5] > 0.0f && fabsf(p[5] - tanf(fovy * 0.5f)) > 1e-4f) {
-        float eff = 2.0f * atanf(p[5]);
+    } else if (ws_ok && shape_reshaped(eff_shape) && is_16_9(p[6] / eff_shape) &&
+               isfinite(p[5]) && p[5] > 0.0f && fabsf(p[5] - tanf(fovy * 0.5f)) > 1e-4f) {
+        float half = atanf(p[5]);
+        if (fov_user > 1.0f && half > CAMERA_FOV_MAX_HALF) half = CAMERA_FOV_MAX_HALF;
+        float eff = 2.0f * half;
         if (isfinite(eff) && eff > 0.01f && eff < 3.0f) fovy = eff;
     }
     uint32_t u;
@@ -657,10 +765,36 @@ float widescreen_hud_anchor(float x, float y) { return hud_anchor_wide(x, y, -31
 float widescreen_hud_anchor_text(float x, float y) { return hud_anchor_wide(x, y, -290.0f, load_wide()); }
 
 // (row: below this y the prompts' row - a pane's centre or a text's origin, widescreen_hud_shift / _text)
+bool widescreen_is_loading_tip_active(void);
+bool widescreen_is_title_subscreen_active(void);
 static float hud_shift_wide(float x, float y, float row, float wide) {
     extern uint64_t renderer_present_count(void);
     if (g_game_version < 182) return 0;  // (as hud_anchor_wide)
-    if (!ui_centred_wide(wide) || wide < 0.999f || !in_world()) return 0;
+    if (!ui_centred_wide(wide) || wide < 0.999f) return 0;
+    {
+        extern bool framepace_screen_active_190(int), framepace_screen_visible_190(int);
+        float d = 640.0f * (wide - 1.0f);
+        bool load_now = (g_game_version >= 190 && framepace_screen_visible_190(78) && !framepace_screen_active_190(56) &&
+                         !framepace_screen_active_190(55) && (framepace_screen_active_190(84) || !framepace_screen_visible_190(1))) ||
+                        (!in_world() && !widescreen_is_title_active() && widescreen_is_loading_tip_active());
+        if (load_now) {
+            float ax = x < 0 ? -x : x;
+            if (ax >= 40.0f && ax < 639.0f) return x < 0 ? -d : d;
+            return 0;
+        }
+        if (widescreen_is_title_active()) {
+            bool sub = widescreen_is_title_subscreen_active();
+            if (!sub) {
+                if ((x <= -150.0f && x >= -430.0f && y >= -140.0f && y <= 80.0f) || (x <= -150.0f && y >= 150.0f)) return -d;
+                if (x >= 150.0f && x <= 675.0f) return d;
+            } else {
+                if (framepace_screen_active_190(84) && x <= -300.0f && x > -639.0f && y <= -150.0f) return -d;
+                if (x >= 340.0f && x <= 675.0f) return d;
+            }
+            return 0;
+        }
+    }
+    if (!in_world()) return 0;
     uint64_t now = renderer_present_count();
     if (g_game_version >= 190) {
         extern bool framepace_paused(void), framepace_is_movie_state(void), framepace_fade_active_190(void), framepace_hud_active_190(void),
@@ -758,16 +892,19 @@ bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r) {
     if (widescreen_hud_top(515.0f, -245.0f) == 0) return false;
     float rx, ry, rw, rh;
     widescreen_ui_rect(w, h, &rx, &ry, &rw, &rh);
+    float bx = 0.0f, by = 0.0f, bw = w, bh = h;
+    float target_ar = widescreen_target_aspect();
+    if (target_ar > 0.1f) widescreen_fit_box(w, h, target_ar, &bx, &by, &bw, &bh);
     float wide = load_wide();
     bool centred = ui_centred_wide(wide);
     extern bool framepace_screen_active_190(int);
     bool castle = g_game_version >= 190 && framepace_screen_active_190(34);
     float mx0 = castle ? 480.0f : 515.0f, my0 = castle ? 217.0f : 245.0f;
-    float k = rh / 720.0f, lx = mx0 + (centred ? hud_shift_wide(515.0f, -245.0f, -316.5f, wide) : 0),
+    float k = bh / 720.0f, lx = mx0 + (centred ? hud_shift_wide(515.0f, -245.0f, -316.5f, wide) : 0),
           ly = my0 + hud_anchor_wide(515.0f, -245.0f, -316.5f, wide);
     if (centred && isfinite(wide) && wide >= NARROW_MIN && wide < 0.999f)
         k *= wide;  // follow fitted width scaling on narrow screens
-    *x = rx + rw * 0.5f + lx * k, *y = ry + rh * 0.5f - ly * k, *r = 105.0f * k;
+    *x = bx + bw * 0.5f + lx * k, *y = by + bh * 0.5f - ly * k, *r = 105.0f * k;
     return true;
 }
 
@@ -979,40 +1116,15 @@ bool widescreen_cropped(void);
 bool widescreen_center_map(void);
 
 void widescreen_ui_scale(float disp_w, float disp_h, float *kx, float *ky) {
-    float k0 = (disp_w > 0.0f && disp_h > 0.0f) ? fminf(disp_w / 1280.0f, disp_h / 720.0f) : 1.0f;
-    if (k0 < 0.001f) k0 = 1.0f;
     extern bool framepace_screen_active_190(int);
-    if (widescreen_is_map_active() && !(g_game_version >= 190 && framepace_screen_active_190(34)) &&
-        !widescreen_center_map() && widescreen_allowed() && disp_w > 0.0f && disp_h > 0.0f) {
-        float g = (disp_w / disp_h) / (16.0f / 9.0f);
-        if (g < 0.999f) {
-            *kx = *ky = disp_h / 720.0f;
-            return;
-        } else if (g > 1.001f) {
-            *kx = disp_w / 1280.0f;
-            *ky = disp_h / 720.0f;
-            return;
-        }
-    }
-    *kx = *ky = k0;
+    bool castle = g_game_version >= 190 && framepace_screen_active_190(34);
+    aspect_7_5_ui_scale(disp_w, disp_h, widescreen_target_aspect(), widescreen_is_map_active(),
+                        widescreen_center_map(), widescreen_allowed(), castle, kx, ky);
 }
 
 void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh) {
-    float g = (disp_w > 0.0f && disp_h > 0.0f) ? (disp_w / disp_h) / (16.0f / 9.0f) : 1.0f;
-    bool tall_full = widescreen_ui_centred() && widescreen_factor() < 0.999f && !widescreen_cropped();
-    if (g < 0.999f && !tall_full) {
-        *rw = disp_w;
-        *rh = disp_w * (9.0f / 16.0f);
-        *rx = 0.0f;
-        *ry = (disp_h - *rh) * 0.5f;
-    } else if (g > 1.001f && (!widescreen_ui_centred() || widescreen_cropped())) {
-        *rh = disp_h;
-        *rw = disp_h * (16.0f / 9.0f);
-        *rx = (disp_w - *rw) * 0.5f;
-        *ry = 0.0f;
-    } else {
-        *rx = 0.0f; *ry = 0.0f; *rw = disp_w; *rh = disp_h;
-    }
+    aspect_7_5_ui_rect(disp_w, disp_h, widescreen_target_aspect(), widescreen_ui_centred(),
+                       widescreen_factor(), widescreen_cropped(), rx, ry, rw, rh);
 }
 
 // "Center world map at 16:9" on a wide screen (g > 1): the map isn't stretched across the screen, the present crops the
@@ -1047,7 +1159,7 @@ bool widescreen_cropped(void) {
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
-    bool r = scope || framepace_on_title() || (widescreen_center_map() && widescreen_map_open(wide));
+    bool r = (scope && ENV("LARECOMP_FORCE_SCOPE_BARS")) || (widescreen_center_map() && widescreen_map_open(wide));
     log_map_inputs(wide, r);
     return r;
 }

@@ -29,6 +29,7 @@ void audio_ui_sfx_trigger(int kind, int slot);
 bool pouch_equipped(char out[4][64]);
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r);
 bool widescreen_talk(void);
+float widescreen_fov_sens_scale(void);
 uint8_t *fs_romfs_read(const char *path, size_t *size);
 }
 
@@ -420,8 +421,11 @@ static uint64_t g_sprint_zone_enter_ms = 0;
 static bool g_cam_on = false;
 static float g_cam_kx = 0, g_cam_ky = 0;
 static float g_drag_dx = 0, g_drag_dy = 0;
+static float g_drag_vx = 0.0f, g_drag_vy = 0.0f;
 static float g_bow_drag_dx = 0, g_bow_drag_dy = 0;
 static uint64_t g_drag_last_ns = 0;
+static uint64_t g_drag_last_input_ns = 0;
+static bool g_drag_first_motion = false;
 
 static uint64_t g_pulse_until[16];
 static uint64_t g_pulse_start[16];
@@ -2793,6 +2797,10 @@ extern "C" void custom_hud_reset(void) {
     g_sprint_zone_enter_ms = 0;
     g_cam_on = false;
     g_drag_dx = g_drag_dy = 0.0f;
+    g_drag_vx = g_drag_vy = 0.0f;
+    g_drag_last_ns = 0;
+    g_drag_last_input_ns = 0;
+    g_drag_first_motion = false;
     g_bow_drag_dx = g_bow_drag_dy = 0.0f;
     memset(g_pulse_until, 0, sizeof g_pulse_until);
     memset(g_pulse_start, 0, sizeof g_pulse_start);
@@ -3200,6 +3208,9 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
                 g_cam_kx = x;
                 g_cam_ky = y;
                 g_drag_dx = g_drag_dy = 0.0f;
+                g_drag_vx = g_drag_vy = 0.0f;
+                g_drag_last_input_ns = 0;
+                g_drag_first_motion = true;
                 float mmx, mmy, mmr;
                 if (widescreen_minimap_at(disp_w, disp_h, &mmx, &mmy, &mmr) &&
                     (x - mmx) * (x - mmx) + (y - mmy) * (y - mmy) <= mmr * mmr) {
@@ -3391,10 +3402,27 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
             g_stick_ky = y;
             stick_update_locked(disp_w, disp_h, now);
         } else if (g_fingers[f].slot == -3) {
-            g_drag_dx += x - px;
-            g_drag_dy += y - py;
+            float mdx = x - px, mdy = y - py;
+            if (g_drag_first_motion) {
+                g_drag_first_motion = false;
+                float max_step = fmaxf(disp_h * 0.08f, 48.0f);
+                float step = hypotf(mdx, mdy);
+                if (step > max_step && step > 1e-4f) {
+                    float sc = max_step / step;
+                    mdx *= sc;
+                    mdy *= sc;
+                }
+            }
+            g_drag_dx += mdx;
+            g_drag_dy += mdy;
             g_cam_kx = x;
             g_cam_ky = y;
+            if (g_fingers[f].cam && !g_fan_open && g_rune_goal < 0) {
+                float sens = !touch_cam_aiming() ? 1.0f : (g_settings.touch_cam_aim > 0.05f ? g_settings.touch_cam_aim : 1.0f);
+                float k = 360.0f / fmaxf(disp_w, disp_h) * (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * sens *
+                          widescreen_fov_sens_scale();
+                touch_cam_move(mdx * k, -mdy * k * (g_settings.touch_cam_sens_y > 0.05f ? g_settings.touch_cam_sens_y : 1.0f));
+            }
         } else if ((g_fingers[f].is_bow_draw ||
                     (g_fingers[f].is_stance_swap && !g_bow_mode && !g_rune_active_mode &&
                      !g_game.holding_round_bomb && !g_game.holding_cube_bomb && !g_game.is_carrying &&
@@ -3411,7 +3439,8 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
             if (touch_cam_live()) {
                 float aim_sens = g_settings.touch_cam_aim > 0.05f ? g_settings.touch_cam_aim : 1.0f;
                 float k = 360.0f / fmaxf(disp_w, disp_h) *
-                          (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * aim_sens;
+                          (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * aim_sens *
+                          widescreen_fov_sens_scale();
                 touch_cam_move((x - px) * k,
                                -(y - py) * k * (g_settings.touch_cam_sens_y > 0.05f ? g_settings.touch_cam_sens_y : 1.0f));
             }
@@ -3426,12 +3455,6 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
                 g_fingers[f].sx = x;
                 g_fingers[f].sy = y;
             }
-        }
-
-        if (g_fingers[f].slot == -3 && g_fingers[f].cam && !g_fan_open && g_rune_goal < 0) {
-            float sens = !touch_cam_aiming() ? 1.0f : (g_settings.touch_cam_aim > 0.05f ? g_settings.touch_cam_aim : 1.0f);
-            float k = 360.0f / fmaxf(disp_w, disp_h) * (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * sens;
-            touch_cam_move((x - px) * k, -(y - py) * k * (g_settings.touch_cam_sens_y > 0.05f ? g_settings.touch_cam_sens_y : 1.0f));
         }
     } else if ((e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) && f >= 0) {
         bool cancelled = (e->type == SDL_EVENT_FINGER_CANCELED);
@@ -3451,6 +3474,9 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
         } else if (slot == -3) {
             g_cam_on = false;
             g_drag_dx = g_drag_dy = 0.0f;
+            g_drag_vx = g_drag_vy = 0.0f;
+            g_drag_last_input_ns = 0;
+            g_drag_first_motion = false;
             if (!cancelled && !fs_up.minimap_cand &&
                 (now - fs_up.t0 <= TAP_INTERACT_MAX_MS) && (final_dist <= TAP_INTERACT_MAX_PX)) {
                 bool bow_drawing = false, picker_open = (g_fan_open || g_rune_goal >= 0);
@@ -4046,20 +4072,41 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
         g_aiming = true;
     } else {
         g_bow_drag_dx = g_bow_drag_dy = 0.0f;
-        if (g_cam_on && (g_drag_dx != 0.0f || g_drag_dy != 0.0f)) {
-            float sens = g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f;
-            float full = disp_h * 0.8f / sens;
-            float vx = (float)(g_drag_dx / dt) / full;
-            float vy = (float)(-g_drag_dy / dt) / full;
+        if (!g_cam_on) {
             g_drag_dx = g_drag_dy = 0.0f;
-            float m = sqrtf(vx * vx + vy * vy);
-            float out = m < 0.01f ? 0.0f : fminf(1.0f, 0.15f + 0.85f * m);
-            float k = m > 0.0f ? out / m : 0.0f;
-            *rx_inout = (int32_t)(vx * k * 32767.0f);
-            *ry_inout = (int32_t)(vy * k * 32767.0f);
-        } else {
+            g_drag_vx = g_drag_vy = 0.0f;
+            g_drag_last_input_ns = 0;
+            g_drag_first_motion = false;
             *rx_inout = 0;
             *ry_inout = 0;
+        } else {
+            double dt_cam = dt;
+            if (dt_cam < 0.008) dt_cam = 0.008;
+            if (dt_cam > 0.05) dt_cam = 0.05;
+            if (g_drag_dx != 0.0f || g_drag_dy != 0.0f) {
+                float fov_scale = widescreen_fov_sens_scale();
+                float sens = (g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f) * fov_scale;
+                float full = disp_h * 0.8f / sens;
+                float tx = (float)(g_drag_dx / dt_cam) / full;
+                float ty = (float)(-g_drag_dy / dt_cam) / full;
+                g_drag_dx = g_drag_dy = 0.0f;
+                float alpha = 1.0f - expf(-(float)dt_cam / 0.018f);
+                g_drag_vx += (tx - g_drag_vx) * alpha;
+                g_drag_vy += (ty - g_drag_vy) * alpha;
+                g_drag_last_input_ns = now_ns;
+            } else if (g_drag_last_input_ns != 0 && (now_ns - g_drag_last_input_ns) <= 32000000ULL) {
+                // Bridge missed Android touch polls while finger stays down so right-stick velocity doesn't drop to 0 mid-swipe
+                float hold_decay = expf(-(float)dt_cam / 0.028f);
+                g_drag_vx *= hold_decay;
+                g_drag_vy *= hold_decay;
+            } else {
+                g_drag_vx = g_drag_vy = 0.0f;
+            }
+            float m = sqrtf(g_drag_vx * g_drag_vx + g_drag_vy * g_drag_vy);
+            float out = m < 0.01f ? 0.0f : fminf(1.0f, 0.15f + 0.85f * m);
+            float k = m > 0.0f ? out / m : 0.0f;
+            *rx_inout = (int32_t)(g_drag_vx * k * 32767.0f);
+            *ry_inout = (int32_t)(g_drag_vy * k * 32767.0f);
         }
         g_aiming = false;
     }

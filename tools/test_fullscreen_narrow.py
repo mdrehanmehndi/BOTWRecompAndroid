@@ -23,11 +23,14 @@ PRELUDE = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ENV(s) getenv(s)  // (as runtime/hle.h: the value, or NULL)
 #define LOG(...) ((void)(0 && printf(__VA_ARGS__)))
 #define RT_ON_RESET(name) static void name(void)
+#define GUEST_LO 0ull
+#define GUEST_HI 0ull
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
@@ -40,6 +43,17 @@ static uint64_t frame = 100, scene = 100;
 
 bool framepace_on_title(void) { return title; }
 bool framepace_in_menu(void) { return menu; }
+bool framepace_paused(void) { return menu; }
+uint32_t framepace_pause_mask(void) { return menu ? 1u : 0u; }
+bool framepace_is_movie_state(void) { return false; }
+bool framepace_fade_active_190(void) { return false; }
+bool framepace_hud_active_190(void) { return !menu && !title; }
+bool framepace_screen_active_190(int sid) { return sid == 44 && menu; }
+bool framepace_screen_visible_190(int sid) { (void)sid; return false; }
+bool framepace_map_screen_active_190(void) { return false; }
+int framepace_slate_tab_190(void) { return -1; }
+bool framepace_title_has_subscreen(void) { return false; }
+bool framepace_in_event(void) { return false; }
 bool framepace_menu_screens_only(void) { return false; }  // (an item popup: not tested here)
 bool framepace_on(void) { return true; }
 int framepace_target(void) { return 30; }
@@ -48,6 +62,12 @@ uint64_t vk_scene_frame(void) { return scene; }
 uint64_t renderer_present_count(void) { return frame; }
 bool touch_hud_top(void) { return touch; }
 bool vk_low_ram(void) { return low_ram_flag; }
+int dt_native_get_pause_tab(void) { return 1; }
+bool dt_native_album_detail_open(void) { return false; }
+bool native_pause_tab_settled(void) { return true; }
+bool widescreen_is_modal_eui_active(void) { return false; }
+bool widescreen_is_closable_menu_active(void) { return false; }
+int rt_coop_lookat(uint64_t cam, uint64_t dst) { (void)cam; (void)dst; return 0; }
 void rt_coop_persp(uint64_t proj) { (void)proj; }  // (runtime/coop_looks.inc: names over heads)
 
 static float from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -84,6 +104,7 @@ static float vp_sx = 0.9f, vp_sy = 1.0f, vp_ox = 0.0f, vp_oy = 0.0f;
 static float mock_pass_sx = 1.0f, mock_pass_sy = 0.9f;
 static void pass_size(int *pw, int *ph) { *pw = (int)pass_w; *ph = (int)pass_h; }
 static uint64_t g_cur_fs_hash;
+static uint64_t last_hash;
 static bool g_wide_backdrop;
 static bool g_off_layout;
 static bool g_debug_frame;
@@ -117,6 +138,7 @@ EXEC_WRAPPER_MID = r'''
 
 BACKDROP_HEAD = r'''
 static void eval_wide_backdrop(void) {
+    last_hash = g_cur_fs_hash;
 '''
 
 VIEWPORT_HEAD = r'''
@@ -447,27 +469,30 @@ int main(int argc, char **argv) {
     assert(!widescreen_cropped());
     unsetenv("LARECOMP_NO_SCOPE_BARS");
 
-    /* present_crop: vertical letterbox on Title/Scope in 16:10 & 4:3; horizontal pillarbox in 20:9 */
+    /* present_crop: Title & Scope stay fullscreen by default; LARECOMP_FORCE_SCOPE_BARS=1 letterboxes 4:3/16:10 Scope */
     float crop[4]; double vx, vy, vw, vh;
     vx = 0; vy = 0; vw = 2560; vh = 1600;
     assert(!widescreen_cropped());
     widescreen_present_crop(frame, 0.9, crop, &vx, &vy, &vw, &vh);
     eqd(vx, 0); eqd(vy, 0); eqd(vw, 2560); eqd(vh, 1600); eqf(crop[3], 1.0f);
     title = true;
-    assert(widescreen_cropped());
+    assert(!widescreen_cropped());
     widescreen_present_crop(frame, 0.9, crop, &vx, &vy, &vw, &vh);
-    eqf(crop[0], 0.0f); eqf(crop[1], 0.05f); eqf(crop[2], 1.0f); eqf(crop[3], 0.9f);
-    eqd(vy, 80.0); eqd(vh, 1440.0);
-    vx = 0; vy = 0; vw = 3200; vh = 1440;
-    widescreen_present_crop(frame, 1.25, crop, &vx, &vy, &vw, &vh);
-    eqf(crop[0], 0.1f); eqf(crop[2], 0.8f); eqf(crop[3], 1.0f); eqd(vx, 320.0); eqd(vw, 2560.0);
+    eqf(crop[0], 0.0f); eqf(crop[1], 0.0f); eqf(crop[2], 1.0f); eqf(crop[3], 1.0f);
+    eqd(vy, 0.0); eqd(vh, 1600.0);
     title = false;
     menu = true; assert(!widescreen_cropped()); menu = false; frame += 31; scene = frame;
     widescreen_scope_seen();
+    assert(!widescreen_cropped());
+    setenv("LARECOMP_FORCE_SCOPE_BARS", "1", 1);
     assert(widescreen_cropped());
     vx = 0; vy = 0; vw = 2048; vh = 1536;
     widescreen_present_crop(frame, 0.75, crop, &vx, &vy, &vw, &vh);
     eqf(crop[1], 0.125f); eqf(crop[3], 0.75f); eqd(vy, 192.0); eqd(vh, 1152.0);
+    vx = 0; vy = 0; vw = 3200; vh = 1440;
+    widescreen_present_crop(frame, 1.25, crop, &vx, &vy, &vw, &vh);
+    eqf(crop[0], 0.1f); eqf(crop[2], 0.8f); eqf(crop[3], 1.0f); eqd(vx, 320.0); eqd(vw, 2560.0);
+    unsetenv("LARECOMP_FORCE_SCOPE_BARS");
     frame += 4; scene = frame;
 
     /* 4. exec.c extracted narrow / guard-page / map / backdrop / scissor / ultrawide logic */
@@ -871,10 +896,55 @@ int main(int argc, char **argv) {
         boot(0.9f, ASPECT_UNLOCKED);
     }
 
-    puts("PASS: output_scale, device shape, widescreen Vert+/Hor-/20:9/16:9, PROT_NONE guard, map/band/cover/scissor/fovy tests");
+    /* 6. Run 2: 7:5 / Multi-Aspect ratios, Pro Camera POV FOV, stationary Dyn FOV, and FOV sens scaling */
+    {
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_UNLOCKED), 0.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_ORIGINAL), 16.0f / 9.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_4_3), 4.0f / 3.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_7_5), 7.0f / 5.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_3_2), 3.0f / 2.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_16_10), 1.6f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_18_9), 2.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_195_9), 19.5f / 9.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_20_9), 20.0f / 9.0f);
+        eqf(aspect_7_5_target_ratio(CUST_ASPECT_21_9), 21.0f / 9.0f);
+        float fx = 0, fy = 0, fw = 0, fh = 0;
+        aspect_7_5_fit_box(2400.0f, 1080.0f, 7.0f / 5.0f, &fx, &fy, &fw, &fh);
+        eqf(fh, 1080.0f); eqf(fw, 1512.0f); eqf(fx, 444.0f); eqf(fy, 0.0f);
+
+        menu = false; title = false;
+        g_custom_test.camera_fov = 1.0f;
+        g_custom_test.camera_dyn_fov = CAM_DYN_STRONG;
+        eqf(cam_pov_190_effective_fov_mul(orig_fovy, true, 25000.0f, false, true), 1.0f);
+        eqf(widescreen_fov_sens_scale(), 1.0f);
+
+        g_custom_test.camera_fov = 0.75f;
+        g_custom_test.camera_dyn_fov = CAM_DYN_OFF;
+        eqf(cam_pov_190_effective_fov_mul(orig_fovy, true, 25000.0f, false, false), 0.75f);
+        float narrow_scale = widescreen_fov_sens_scale();
+        assert(narrow_scale < 0.85f && narrow_scale >= 0.60f);
+
+        g_custom_test.camera_fov = 1.35f;
+        float wide_scale = widescreen_fov_sens_scale();
+        assert(wide_scale > 1.25f && wide_scale <= 1.40f);
+
+        float dummy_eye[3], dummy_at[3];
+        assert(!widescreen_camera_lookat(0, 0, dummy_eye, dummy_at));
+
+        g_custom_test.camera_fov = 1.0f;
+        g_custom_test.camera_dyn_fov = CAM_DYN_OFF;
+        widescreen_reset();
+    }
+
+    puts("PASS: output_scale, device shape, widescreen Vert+/Hor-/20:9/16:9, PROT_NONE guard, map/band/cover/scissor/fovy + Run2 camera tests");
     return 0;
 }
 '''
+
+def _strip_custom_src(src: str) -> str:
+    src = re.sub(r'^#pragma once\s*$', '', src, flags=re.M)
+    src = re.sub(r'^#include\s*[<"].*[>"]\s*$', '', src, flags=re.M)
+    return src
 
 def main():
     parser = argparse.ArgumentParser()
@@ -891,6 +961,44 @@ def main():
     d_end = dev_src.index('        {\n            static double last_dw, last_dh;', d_start)
     dev_guard = dev_src[d_start:d_end].replace('static bool wt_init;', 'bool wt_init = false;')
     dev_func = f'static void eval_device_shape(double dw, double dh) {{\n{dev_guard}\n}}\n'
+
+    cs_hdr = _strip_custom_src((ROOT / 'custom/include/custom_settings.h').read_text(encoding='utf-8'))
+    ch_hdr = _strip_custom_src((ROOT / 'custom/src/shell/config_hot.h').read_text(encoding='utf-8'))
+    a75_hdr = _strip_custom_src((ROOT / 'custom/src/camera/aspect_7_5_eui.h').read_text(encoding='utf-8'))
+    a75_src = _strip_custom_src((ROOT / 'custom/src/camera/aspect_7_5_eui.c').read_text(encoding='utf-8'))
+    cam_hdr = _strip_custom_src((ROOT / 'custom/src/camera/camera_pov_190.h').read_text(encoding='utf-8'))
+    cam_src = _strip_custom_src((ROOT / 'custom/src/camera/camera_pov_190.c').read_text(encoding='utf-8'))
+
+    custom_stubs = r'''
+static CustomSettings g_custom_test = {
+    .aspect_preset = CUST_ASPECT_UNLOCKED,
+    .camera_preset = CAM_PRESET_VANILLA,
+    .camera_fov = 1.00f,
+    .camera_dist = 1.00f,
+    .camera_bow_fov = CAM_BOW_VANILLA,
+    .camera_dyn_fov = CAM_DYN_OFF,
+    .camera_cutscene_fov = CAM_CUTSCENE_VANILLA,
+    .map_pan_sens = 1.00f,
+    .mods_romfs_enabled = true,
+};
+const CustomSettings *custom_settings_get(void) { return &g_custom_test; }
+CustomSettings *custom_settings_get_mut(void) { return &g_custom_test; }
+
+static WidescreenConfig g_ws_cfg_test = {
+    .map_bottom_bar_y_offset = 0.0f,
+    .map_top_bar_y_offset = 0.0f,
+    .map_backdrop_min_w = 1200.0f,
+    .map_backdrop_min_h = 650.0f,
+    .dimmer_min_w = 1150.0f,
+    .dimmer_min_h = 620.0f,
+    .dimmer_max_center_x = 128.0f,
+    .title_cover_min_w = 1200.0f,
+    .title_cover_min_h = 650.0f,
+    .loading_band_y_thresh = 359.5f,
+    .hud_suppressed_fade_alpha = 0.18f,
+};
+const WidescreenConfig *config_widescreen(void) { return &g_ws_cfg_test; }
+'''
 
     ws_src = (ROOT / 'runtime/hle/widescreen.c').read_text(encoding='utf-8')
     ws_src = re.sub(r'^#include\s+[<"].+[>"]\s*$', '', ws_src, flags=re.M)
@@ -913,13 +1021,20 @@ def main():
     vp_end = ex.index('    }\n    {   // camera-attached effects sized for 16:9', vp_start)
     viewport_block = ex[vp_start:vp_end]
 
-    cb_start = ex.index('        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[1] == 0 && f[2] == 0 &&')
+    cb_start = ex.index('        bool _ui_axis_ok = (f[1] == 0 && f[2] == 0) ||')
     cb_end = ex.index('\n    }\n#ifdef __ANDROID__', cb_start)
     cb_block = ex[cb_start:cb_end]
     cb_block = cb_block.replace('return ubo_span(c, size);', '{ ubo_span(c, size); return true; }')
 
     source = (
         PRELUDE
+        + cs_hdr + '\n'
+        + ch_hdr + '\n'
+        + custom_stubs + '\n'
+        + a75_hdr + '\n'
+        + cam_hdr + '\n'
+        + a75_src + '\n'
+        + cam_src + '\n'
         + out_scale_src + '\n'
         + ws_src + '\n'
         + dev_func + '\n'
@@ -961,13 +1076,13 @@ def main():
         assert old in source
         source = source.replace(old, 'bool top_band = false &&', 1)
     elif args.negative_control == 'crop_title':
-        old = 'scope || framepace_on_title()'
+        old = 'scope && ENV("LARECOMP_FORCE_SCOPE_BARS")'
         assert old in source
-        source = source.replace(old, 'scope', 1)
+        source = source.replace(old, 'false', 1)
     elif args.negative_control == 'oob_guard':
-        old = 'bool is_cover = !cropped && pane && tall_full_cover(f);'
+        old = 'bool is_cover = !title_art_t && !cropped && !widescreen_map_open(g) && pane && (tall_full_cover(f) || sc_vign_t);'
         assert old in source
-        source = source.replace(old, 'bool is_cover = !cropped && tall_full_cover(f);', 1)
+        source = source.replace(old, 'bool is_cover = !title_art_t && !cropped && !widescreen_map_open(g) && (tall_full_cover(f) || sc_vign_t);', 1)
     elif args.negative_control == 'tall_ui':
         old = 'if (!composite && !tall_ui) {'
         assert old in source

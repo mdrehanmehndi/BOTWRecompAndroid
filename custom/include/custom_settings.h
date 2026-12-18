@@ -1,0 +1,84 @@
+#pragma once
+
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    CUST_ASPECT_UNLOCKED = 0,
+    CUST_ASPECT_ORIGINAL = 1,
+    CUST_ASPECT_4_3 = 2,
+    CUST_ASPECT_7_5 = 3,
+    CUST_ASPECT_3_2 = 4,
+    CUST_ASPECT_16_10 = 5,
+    CUST_ASPECT_18_9 = 6,
+    CUST_ASPECT_195_9 = 7,
+    CUST_ASPECT_20_9 = 8,
+    CUST_ASPECT_21_9 = 9,
+    CUST_ASPECT_COUNT = 10
+};
+
+enum {
+    CAM_PRESET_CUSTOM = 0,
+    CAM_PRESET_VANILLA = 1,
+    CAM_PRESET_OTS = 2,
+    CAM_PRESET_CLOSE_CINEMATIC = 3,
+    CAM_PRESET_WIDE_ACTION = 4,
+    CAM_PRESET_ULTRA_EXPLORE = 5,
+    CAM_PRESET_COUNT = 6
+};
+
+enum { CAM_BOW_VANILLA = 0, CAM_BOW_KEEP = 1, CAM_BOW_TIGHTER = 2, CAM_BOW_COUNT = 3 };
+enum { CAM_DYN_OFF = 0, CAM_DYN_SUBTLE = 1, CAM_DYN_STRONG = 2, CAM_DYN_COUNT = 3 };
+enum { CAM_CUTSCENE_VANILLA = 0, CAM_CUTSCENE_CUSTOM = 1, CAM_CUTSCENE_COUNT = 2 };
+
+typedef struct {
+    int aspect_preset;
+
+    // Pro Camera & POV Suite (9 keys)
+    int camera_preset;
+    float camera_fov;
+    float camera_dist;
+    float camera_shoulder;
+    float camera_height;
+    float camera_pitch_offset;
+    int camera_bow_fov;
+    int camera_dyn_fov;
+    int camera_cutscene_fov;
+
+    // Touch & Bundled UI Patches
+    float map_pan_sens;
+    bool mods_romfs_enabled;
+
+    // Reserved fields for Runs 3-4 (ReShade / Graphics Mods)
+    bool gfx_mods_enabled;
+    bool gfx_mods_bypass;
+    int gfx_clarity_stack;
+    bool gfx_ssr_stack;
+    float gfx_ssr_intensity;
+    char gfx_mods_preset[128];
+    bool gfx_depth_reversed;
+    bool gfx_depth_upside_down;
+    float gfx_depth_far;
+    bool gfx_depth_debug;
+} CustomSettings;
+
+const CustomSettings *custom_settings_get(void);
+CustomSettings *custom_settings_get_mut(void);
+const char *custom_settings_file(void);
+
+void custom_settings_load(void);
+void custom_settings_save(void);
+void custom_settings_reset_defaults(void);
+void custom_settings_on_engine_save(void);
+void custom_settings_set_aspect_preset(int preset);
+
+void custom_settings_camera_apply_preset(int preset);
+void custom_settings_camera_sync_preset(void);
+void custom_settings_camera_reset_defaults(void);
+
+#ifdef __cplusplus
+}
+#endif

@@ -102,6 +102,7 @@ bool mods_wiiu_file(const char *rel, const uint8_t *h, size_t n) {
 
 #include "hle.h"
 #include "settings.h"
+#include "custom_settings.h"
 #include "bps_patcher.h"
 
 // mods_off, mods_code: folder names separated by '|'
@@ -300,7 +301,7 @@ static char bnp_err[2][300];
 static void bnp_line(const char *s) { LOG("%s\n", s); }
 
 void mods_bnp_prepare(bool dlc, BnpRead read, void *ud, const char *game_id) {
-    if (!dlc) bps_apply_bundled_ui_patches(read, ud, g_settings.mods_romfs_enabled);
+    if (!dlc) bps_apply_bundled_ui_patches(read, ud, custom_settings_get()->mods_romfs_enabled);
     ModInfo m[MODS_MAX];
     static char bases[MODS_MAX][1024];
     const char *dirs[MODS_MAX];
@@ -389,7 +390,7 @@ void mods_scan(void) {
         }
         if (wiiu_count[i]) LOG("[mods] %s: %d files made for the Wii U (Cemu) left out\n", m[i].name, wiiu_count[i]);
     }
-    if (g_settings.mods_romfs_enabled) {
+    if (custom_settings_get()->mods_romfs_enabled) {
         cur = 0;
         int before = nfiles;
         walk("mods/romfs", "", MODS_MAX + 2);
@@ -400,6 +401,23 @@ void mods_scan(void) {
 }
 
 bool mods_romfs_override(const char *path, char *out, size_t cap) {
+    if (!strcmp(path, "Pack/Title.pack")) {
+        int tier = bps_title_pack_tier();
+        const char *alt = (tier < 0) ? "Pack/Title_tall.pack" : (tier > 0) ? "Pack/Title_wide.pack" : NULL;
+        if (alt) {
+            int lo = 0, hi = nfiles - 1, at = -1;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2, c = strcmp(alt, files[mid].rel);
+                if (c <= 0) { if (!c) at = mid; hi = mid - 1; }
+                else lo = mid + 1;
+            }
+            if (at >= 0) {
+                snprintf(out, cap, "%s", files[at].host);
+                LOG("[mods] %s title redirect: Pack/Title.pack -> %s\n", tier < 0 ? "tall" : "wide", out);
+                return true;
+            }
+        }
+    }
     int lo = 0, hi = nfiles - 1, at = -1;
     while (lo <= hi) {  // (the first entry with this path: the lowest-ranked mod)
         int mid = (lo + hi) / 2, c = strcmp(path, files[mid].rel);
@@ -416,8 +434,19 @@ int mods_file_count(void) { return nfiles; }
 bool mods_file(int i, const char **path, const char **host) {
     if (i < 0 || i >= nfiles) return false;
     bool repeat = i > 0 && !strcmp(files[i].rel, files[i - 1].rel);  // (a later mod's copy: the first one wins)
-    *path = repeat ? NULL : files[i].rel;
+    int tier = bps_title_pack_tier();
     *host = files[i].host;
+    if (!strcmp(files[i].rel, "Pack/Title_tall.pack")) {
+        *path = (!repeat && tier < 0) ? "Pack/Title.pack" : NULL;
+        if (*path) LOG("[mods] universal title (tall): Pack/Title.pack -> %s\n", *host);
+        return true;
+    }
+    if (!strcmp(files[i].rel, "Pack/Title_wide.pack")) {
+        *path = (!repeat && tier > 0) ? "Pack/Title.pack" : NULL;
+        if (*path) LOG("[mods] universal title (wide): Pack/Title.pack -> %s\n", *host);
+        return true;
+    }
+    *path = repeat ? NULL : files[i].rel;
     return true;
 }
 

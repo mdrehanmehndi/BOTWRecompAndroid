@@ -34,9 +34,11 @@
 #include "coop_menu.h"
 #include "i18n.h"
 #include "imgui.h"
+#include "hle.h"
 
 extern "C" {
 #include "config_hot.h"
+#include "custom_settings.h"
 #include "settings.h"
 #include "paths.h"
 #include "touch_cam.h"
@@ -70,6 +72,7 @@ int widescreen_get_map_sensor_state(void);               // hle/widescreen.c
 void widescreen_ui_rect(float w, float h, float *rx, float *ry, float *rw, float *rh);
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r);
 bool widescreen_talk(void);
+float widescreen_fov_sens_scale(void);
 uint8_t *fs_romfs_read_ex(const char *path, size_t *size, int *why);  // services/fs.c
 uint32_t fs_romfs_generation(void);
 }
@@ -1327,7 +1330,17 @@ static void stick_update(int s) {  // (t_lock held)
 // (times touch_drag_sens), a little smoothed (touch events and frames come at different rates), and past the stick's
 // first 15% (the game's dead zone: slow drags would turn nothing).
 static float drag_dx, drag_dy, drag_vx, drag_vy;
-static uint64_t drag_last_ns;
+static uint64_t drag_last_ns, drag_last_input_ns;
+static bool drag_first_motion;
+
+RT_ON_RESET(touch_controls_cam_reset) {
+    pthread_mutex_lock(&t_lock);
+    drag_dx = drag_dy = drag_vx = drag_vy = 0;
+    drag_last_ns = drag_last_input_ns = 0;
+    drag_first_motion = false;
+    pthread_mutex_unlock(&t_lock);
+    custom_hud_reset();
+}
 
 // (the icon layout: always - no right stick drawn, the camera dragged anywhere on the right half)
 static bool drag_camera(void) { return (g_settings.touch_drag_camera || icons_on) && !editing; }
@@ -1394,7 +1407,7 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
         }
         g_touch_rx = 0;
         const UiHudConfig *hc = config_ui_hud();
-        float sens = (g_settings.map_pan_sens > 0.1f ? g_settings.map_pan_sens : 1.0f) *
+        float sens = (custom_settings_get()->map_pan_sens > 0.1f ? custom_settings_get()->map_pan_sens : 1.0f) *
                      (hc->map_pan_gain > 0.1f ? hc->map_pan_gain : 1.0f);
         float dz = hc->map_pan_deadzone_bypass >= 0.0f && hc->map_pan_deadzone_bypass < 0.9f ? hc->map_pan_deadzone_bypass : 0.45f;
         float mag_x = 0.0f, mag_y = 0.0f, mag_d = 9999.0f;
@@ -1471,15 +1484,38 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
         }
         return;
     }
-    if (!drag_camera() || !stick[1].on) { drag_vx = drag_vy = drag_dx = drag_dy = 0; return; }
-    if (drag_dx == 0 && drag_dy == 0) { drag_vx = drag_vy = 0; g_touch_rx = g_touch_ry = 0; return; }
-    if (dt <= 0 || dt > 0.25) dt = 1.0 / 30;
-    float sens = g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f;
-    float full = disp_h * 0.8f / sens;  // (pixels a second for a full tilt)
-    float vx = (float)(drag_dx / dt) / full, vy = (float)(-drag_dy / dt) / full;
-    drag_dx = drag_dy = 0;
-    drag_vx = vx, drag_vy = vy;
-    float m = sqrtf(drag_vx * drag_vx + drag_vy * drag_vy), out = m < 0.01f ? 0 : fminf(1.0f, 0.15f + 0.85f * m);
+    if (!drag_camera() || !stick[1].on) {
+        drag_vx = drag_vy = drag_dx = drag_dy = 0;
+        drag_last_input_ns = 0;
+        drag_first_motion = false;
+        return;
+    }
+    double dt_cam = (dt <= 0.0 || dt > 0.25) ? (1.0 / 60.0) : dt;
+    if (dt_cam < 0.008) dt_cam = 0.008;
+    if (dt_cam > 0.05) dt_cam = 0.05;
+    if (drag_dx != 0 || drag_dy != 0) {
+        float fov_scale = widescreen_fov_sens_scale();
+        float sens = (g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f) * fov_scale;
+        float full = disp_h * 0.8f / sens;  // (pixels a second for a full tilt)
+        float tx = (float)(drag_dx / dt_cam) / full;
+        float ty = (float)(-drag_dy / dt_cam) / full;
+        drag_dx = drag_dy = 0;
+        float alpha = 1.0f - expf(-(float)dt_cam / 0.018f);
+        drag_vx += (tx - drag_vx) * alpha;
+        drag_vy += (ty - drag_vy) * alpha;
+        drag_last_input_ns = now;
+    } else if (drag_last_input_ns != 0 && (now - drag_last_input_ns) <= 32000000ULL) {
+        // Bridge missed Android touch polls while finger stays down so velocity doesn't drop to 0 mid-swipe
+        float hold_decay = expf(-(float)dt_cam / 0.028f);
+        drag_vx *= hold_decay;
+        drag_vy *= hold_decay;
+    } else {
+        drag_vx = drag_vy = 0;
+        g_touch_rx = g_touch_ry = 0;
+        return;
+    }
+    float m = sqrtf(drag_vx * drag_vx + drag_vy * drag_vy);
+    float out = m < 0.01f ? 0 : fminf(1.0f, 0.15f + 0.85f * m);
     float k = m > 0 ? out / m : 0;
     g_touch_rx = (int32_t)(drag_vx * k * 32767), g_touch_ry = (int32_t)(drag_vy * k * 32767);
 }
@@ -1491,13 +1527,14 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
 // whatever else reads the right stick; the cameras don't see it while the finger has them.
 static void cam_drag(float dx, float dy, bool aims) {  // (t_lock held) pixels
     float sens = !aims && !touch_cam_aiming() ? 1.0f : g_settings.touch_cam_aim > 0.05f ? g_settings.touch_cam_aim : 1.0f;
-    float k = 360.0f / fmaxf(disp_w, disp_h) * (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * sens;
+    float k = 360.0f / fmaxf(disp_w, disp_h) * (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * sens *
+              widescreen_fov_sens_scale();
     touch_cam_move(dx * k, -dy * k * (g_settings.touch_cam_sens_y > 0.05f ? g_settings.touch_cam_sens_y : 1.0f));
 }
 
 static void stick_release(int s) {  // (t_lock held)
     stick[s].on = false;
-    if (s) g_touch_rx = 0, g_touch_ry = 0, drag_dx = drag_dy = drag_vx = drag_vy = 0;
+    if (s) g_touch_rx = 0, g_touch_ry = 0, drag_dx = drag_dy = drag_vx = drag_vy = 0, drag_last_input_ns = 0, drag_first_motion = false;
     else g_touch_lx = 0, g_touch_ly = 0;
 }
 
@@ -2191,7 +2228,7 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
         if (!editing && s >= 0) {
             stick[s].on = true;
             stick[s].cx = stick[s].kx = x, stick[s].cy = stick[s].ky = y;
-            if (s == 1 && drag_camera()) drag_dx = drag_dy = drag_vx = drag_vy = 0;
+            if (s == 1 && drag_camera()) drag_dx = drag_dy = drag_vx = drag_vy = 0, drag_last_input_ns = 0, drag_first_motion = true;
             else stick_update(s);
         }
         if (ctl == C_PAD_FALLBACK) {
@@ -2402,13 +2439,24 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
                 }
             }
         }
+        float mdx = x - px, mdy = y - py;
+        if (fingers[f].ctl == C_RSTICK && drag_camera() && !cam_pinch_active && drag_first_motion) {
+            drag_first_motion = false;
+            float max_step = fmaxf(disp_h * 0.08f, 48.0f);
+            float step = hypotf(mdx, mdy);
+            if (step > max_step && step > 1e-4f) {
+                float sc = max_step / step;
+                mdx *= sc;
+                mdy *= sc;
+            }
+        }
         if (fingers[f].cam && !editing && !cam_busy && !cam_pinch_active) {  // (its travel turns the camera: cam_drag)
             bool aims = fingers[f].ctl != C_RSTICK;
             // (motion controls on, or a finger on the camera: those aim)
-            if (!aims || (!g_settings.motion && !stick[1].on)) cam_drag(x - px, y - py, aims);
+            if (!aims || (!g_settings.motion && !stick[1].on)) cam_drag(mdx, mdy, aims);
         }
         if (fingers[f].ctl == C_RSTICK && drag_camera() && !cam_pinch_active) {  // (its travel: drag_frame turns it into the tilt)
-            drag_dx += x - px, drag_dy += y - py;
+            drag_dx += mdx, drag_dy += mdy;
             stick[1].kx = x, stick[1].ky = y;
         } else if (fingers[f].ctl >= C_EDIT2 || (fingers[f].ctl >= 200 && fingers[f].ctl < 200 + K_N)) {
             // (editing) the control follows the finger, kept on the screen

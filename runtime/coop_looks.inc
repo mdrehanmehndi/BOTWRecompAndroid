@@ -46,13 +46,20 @@ static volatile uint64_t world_proj;  // the world camera's projection object (f
 // sead::LookAtCamera::doUpdateMatrix (1.9.0 0x7000eb2d5c, first instruction ldp s1, s2, [x0, #0x38]): x0 = the camera;
 // eye at +0x38, look point at +0x44, up at +0x50. Every camera passes here; of the view cameras (eye off the origin,
 // up near +y) the one nearest our Link is kept each frame.
-void rt_coop_lookat(uint64_t cam) {
-    if (!in_window(cam)) return;
+int rt_coop_lookat(uint64_t cam, uint64_t dst) {
+    extern bool widescreen_camera_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_at[3]);
+    float mod_eye[3], mod_at[3];
+    bool handled = widescreen_camera_lookat(cam, dst, mod_eye, mod_at);
+    if (!in_window(cam)) return handled ? 1 : 0;
     float f[9];
     memcpy(f, (const void *)(uintptr_t)(cam + 0x38), sizeof f);
     for (int i = 0; i < 9; i++)
-        if (!isfinite(f[i])) return;
-    if (!((fabsf(f[0]) + fabsf(f[1]) + fabsf(f[2])) > 1.0f && f[7] > 0.5f)) return;
+        if (!isfinite(f[i])) return handled ? 1 : 0;
+    if (!((fabsf(f[0]) + fabsf(f[1]) + fabsf(f[2])) > 1.0f && f[7] > 0.5f)) return handled ? 1 : 0;
+    if (handled) {
+        memcpy(f, mod_eye, 12);
+        memcpy(f + 3, mod_at, 12);
+    }
     pthread_mutex_lock(&cam_lock);
     uint64_t fr = net_frames;
     if (cam_cur.frame != fr) {
@@ -70,6 +77,7 @@ void rt_coop_lookat(uint64_t cam) {
         cam_cur.frame = fr, cam_cur.score = score;
     }
     pthread_mutex_unlock(&cam_lock);
+    return handled ? 1 : 0;
 }
 
 // sead::PerspectiveProjection's matrix rebuild (1.9.0 0x7000eb4a44; hle/widescreen.c rt_persp_update): x0 = the

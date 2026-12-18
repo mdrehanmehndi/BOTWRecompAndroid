@@ -13,6 +13,7 @@
 
 extern "C" {
 #include "config_hot.h"
+#include "custom_settings.h"
 #include "../input_bind.h"
 #include "../settings.h"
 #include "../touch_cam.h"
@@ -133,8 +134,9 @@ static void touch_layout_draw(void) {
         }
     }
     if (drags && !direct) pct_row("Drag sensitivity", &g_settings.touch_drag_sens, 25, 400, NULL);
-    pct_row("Map pan sensitivity", &g_settings.map_pan_sens, 25, 400,
-            "How fast dragging pans the Sheikah Slate Map.");
+    if (pct_row("Map pan sensitivity", &custom_settings_get_mut()->map_pan_sens, 25, 400,
+                "How fast dragging pans the Sheikah Slate Map."))
+        custom_settings_save();
     if (opt_toggle("Sticks only while touched", &g_settings.touch_sticks_hidden, false,
                    "The sticks are drawn only while a finger holds them, for a cleaner screen."))
         settings_save();

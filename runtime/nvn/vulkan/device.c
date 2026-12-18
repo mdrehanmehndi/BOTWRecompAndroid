@@ -28,6 +28,13 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 
+static _Atomic unsigned int g_vk_surf_w, g_vk_surf_h;
+float vk_swapchain_aspect(void) {
+    unsigned int w = __atomic_load_n(&g_vk_surf_w, __ATOMIC_RELAXED);
+    unsigned int h = __atomic_load_n(&g_vk_surf_h, __ATOMIC_RELAXED);
+    return h > 0 ? (float)w / (float)h : 0.0f;
+}
+
 static size_t g_pcache_loaded_bytes;  // (the pipeline cache file read at start: the autosave's first size to grow from)
 
 VkG g_vk;
@@ -1362,6 +1369,17 @@ static void create_swapchain(void) {
         if (env_on("LARECOMP_PREROTATE_FLIP")) prerot_mode ^= 3;
         prerot_ext = real_ext;
     }
+    {
+        unsigned int sw = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent.width : ext.width;
+        unsigned int sh = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent.height : ext.height;
+        if (sw > 0 && sh > 0 && ((w >= h && sw < sh) || (h > w && sw > sh))) {
+            unsigned int tmp = sw;
+            sw = sh;
+            sh = tmp;
+        }
+        __atomic_store_n(&g_vk_surf_w, sw, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_vk_surf_h, sh, __ATOMIC_RELAXED);
+    }
     LOG("[vk] swapchain: surface %ux%u transform %#x, window %dx%d, present mode %d, images %u-%u\n", caps.currentExtent.width,
         caps.currentExtent.height, caps.currentTransform, w, h, present_mode(), caps.minImageCount, caps.maxImageCount);
 #else
@@ -2128,9 +2146,13 @@ void backend_present(NvnTexture *t) {
             wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
             if (!isfinite(wide_test) || wide_test <= 0 || wide_test > 16.0) wide_test = 0;
         }
-        double eff_shape = wide_test > 0 ? wide_test : (dw > 0 && dh > 0 ? (dw / dh) / (16.0 / 9.0) : 1.0);
+        extern float widescreen_target_aspect(void);
+        double preset_ar = (double)widescreen_target_aspect();
+        double eff_shape = wide_test > 0 ? wide_test
+                         : preset_ar > 0.1 ? (preset_ar / (16.0 / 9.0))
+                         : (dw > 0 && dh > 0 ? (dw / dh) / (16.0 / 9.0) : 1.0);
         bool reshape_shape = isfinite(eff_shape) &&
-                             (eff_shape > 1.005 || (eff_shape < 0.995 && (wide_test > 0 ? eff_shape >= 9.0 / 16.0 : dw >= dh)));
+                             (eff_shape > 1.005 || (eff_shape < 0.995 && ((wide_test > 0 || preset_ar > 0.1) ? eff_shape >= 9.0 / 16.0 : dw >= dh)));
         if (!reshape_shape) eff_shape = 1.0;
         widescreen_set_shape((float)eff_shape);
         {

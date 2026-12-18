@@ -5,15 +5,25 @@ cmake_minimum_required(VERSION 3.22)
 add_library(botw_custom STATIC
     src/shell/bridge_impl.c
     src/shell/config_hot.c
+    src/shell/custom_settings.c
+    src/shell/menu_custom_tabs.mm
     src/shell/bps_patcher.c
     src/shell/botw_font.cpp
+    src/camera/aspect_7_5_eui.c
+    src/camera/camera_pov_190.c
     src/hud/direct_touch_190.c
     src/hud/custom_hud.cpp
+)
+
+set_source_files_properties(src/shell/menu_custom_tabs.mm PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "-xc++"
 )
 
 target_include_directories(botw_custom
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/camera
         ${CMAKE_CURRENT_SOURCE_DIR}/src/hud
         ${CMAKE_CURRENT_SOURCE_DIR}/src/shell
     PRIVATE
