@@ -102,6 +102,8 @@ void custom_hud_reset(void);
 bool custom_hud_rune_fan_open(void);
 // One-shot request consumed on main game thread in direct_touch_190.c to pull equipped Bow into Link's hand cleanly.
 bool custom_hud_take_bow_equip_req(void);
+int custom_hud_wheel_want_rune(void);
+void custom_hud_wheel_mark_synced(int rune);
 // Active header height as fraction of active viewport height.
 float custom_hud_get_header_frac(void);
 // Active in-game DoCommand Flurry Rush prompt state and 1280x720 centered layout coords.

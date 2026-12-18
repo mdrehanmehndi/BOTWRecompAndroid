@@ -2,6 +2,7 @@
 #include "custom_hud.h"
 #include "bps_patcher.h"
 #include "cpu.h"
+#include "hle.h"
 #include "rt.h"
 
 #include <math.h>
