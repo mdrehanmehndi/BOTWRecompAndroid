@@ -10,6 +10,7 @@
 
 #include "custom_settings.h"
 #include "rt.h"
+#include "settings.h"
 
 static UiHudConfig g_ui_cfg;
 static WidescreenConfig g_ws_cfg;
