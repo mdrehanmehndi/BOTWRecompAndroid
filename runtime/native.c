@@ -1999,6 +1999,260 @@ static void sid30_apply_sheikah_bg_walk(uint64_t pane, uint64_t root, int depth,
     }
 }
 
+static bool eui_ascii_icontains(const char *hay, size_t hay_len, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    if (hay_len < nlen) return false;
+    for (size_t i = 0; i <= hay_len - nlen; i++) {
+        size_t j = 0;
+        for (; j < nlen; j++) {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+            if (a != b) break;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static bool eui_is_energy_name(const char *nm) {
+    if (!nm || !nm[0]) return false;
+    size_t len = 0;
+    while (len < 32 && nm[len]) len++;
+    return eui_ascii_icontains(nm, len, "energy") ||
+           eui_ascii_icontains(nm, len, "ganbari") ||
+           eui_ascii_icontains(nm, len, "stamina");
+}
+
+static bool eui_lyt_has_flyt_energy_190(uint64_t lyt) {
+    if (lyt < GUEST_LO || (lyt & 7ull) || lyt + 0x50ull > GUEST_HI) return false;
+    static pthread_mutex_t s_flyt_mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint64_t lyt; bool has_energy; bool used; } s_flyt_cache[16];
+    static int s_flyt_next = 0;
+
+    pthread_mutex_lock(&s_flyt_mu);
+    for (int i = 0; i < 16; i++) {
+        if (s_flyt_cache[i].used && s_flyt_cache[i].lyt == lyt) {
+            bool res = s_flyt_cache[i].has_energy;
+            pthread_mutex_unlock(&s_flyt_mu);
+            return res;
+        }
+    }
+    pthread_mutex_unlock(&s_flyt_mu);
+
+    bool found = false;
+    for (uint64_t off = 0x10; off <= 0x48 && !found; off += 8) {
+        uint64_t p = *(const uint64_t *)(uintptr_t)(lyt + off);
+        if (p < GUEST_LO || (p & 3ull) || p + 0x20ull > GUEST_HI) continue;
+        if (*(const uint32_t *)(uintptr_t)p != 0x54594c46u) continue;  // "FLYT"
+        uint32_t bsz = *(const uint32_t *)(uintptr_t)(p + 0x0cull);
+        if (bsz < 0x20u) continue;
+        if (bsz > 6144u) bsz = 6144u;
+        if (p + (uint64_t)bsz > GUEST_HI) bsz = (uint32_t)(GUEST_HI - p);
+        const char *buf = (const char *)(uintptr_t)p;
+        if (eui_ascii_icontains(buf, bsz, "EnergyGauge") ||
+            eui_ascii_icontains(buf, bsz, "Ganbari") ||
+            eui_ascii_icontains(buf, bsz, "Stamina")) {
+            found = true;
+        }
+    }
+
+    pthread_mutex_lock(&s_flyt_mu);
+    s_flyt_cache[s_flyt_next].lyt = lyt;
+    s_flyt_cache[s_flyt_next].has_energy = found;
+    s_flyt_cache[s_flyt_next].used = true;
+    s_flyt_next = (s_flyt_next + 1) & 15;
+    pthread_mutex_unlock(&s_flyt_mu);
+    return found;
+}
+
+static uint64_t eui_parts_subroot_190(uint64_t pane) {
+    if (pane < GUEST_LO || (pane & 7ull) || pane + 0x130ull > GUEST_HI) return 0;
+    for (uint64_t off = 0xd0; off <= 0x120; off += 8) {
+        uint64_t sub_lyt = *(const uint64_t *)(uintptr_t)(pane + off);
+        if (sub_lyt < GUEST_LO || (sub_lyt & 7ull) || sub_lyt + 0x50ull > GUEST_HI) continue;
+        bool has_flyt = false;
+        for (uint64_t lo = 0x10; lo <= 0x48; lo += 8) {
+            uint64_t f = *(const uint64_t *)(uintptr_t)(sub_lyt + lo);
+            if (f >= GUEST_LO && !(f & 3ull) && f + 0x20ull <= GUEST_HI &&
+                *(const uint32_t *)(uintptr_t)f == 0x54594c46u) {
+                has_flyt = true;
+                break;
+            }
+        }
+        if (!has_flyt) continue;
+        uint64_t sub_root = *(const uint64_t *)(uintptr_t)(sub_lyt + 0x18ull);
+        if (sub_root >= GUEST_LO && !(sub_root & 7ull) && sub_root + 0xb0ull <= GUEST_HI) {
+            return sub_root;
+        }
+    }
+    return 0;
+}
+
+static int eui_collect_subtree_190(uint64_t start_pane, bool allow_parts_subroot,
+                                   uint64_t *out_panes, int max_panes,
+                                   float *cx_out, float *cy_out, float *bw_out, float *bh_out) {
+    int count = 0, head = 0;
+    out_panes[count++] = start_pane;
+    float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+    int vis_count = 0;
+    while (head < count) {
+        uint64_t p = out_panes[head++];
+        if (p < GUEST_LO || (p & 7ull) || p + 0xb0ull > GUEST_HI) continue;
+        uint8_t flag = *(const uint8_t *)(uintptr_t)(p + 0x58ull);
+        uint8_t ga = *(const uint8_t *)(uintptr_t)(p + 0x5aull);
+        float pw = *(const float *)(uintptr_t)(p + 0x50ull);
+        float ph = *(const float *)(uintptr_t)(p + 0x54ull);
+        float ptx = *(const float *)(uintptr_t)(p + 0x7cull);
+        float pty = *(const float *)(uintptr_t)(p + 0x8cull);
+        if ((flag & 1u) && ga > 0u && isfinite(pw) && isfinite(ph) &&
+            isfinite(ptx) && isfinite(pty) && pw > 1.0f && ph > 1.0f && pw < 1000.0f && ph < 700.0f) {
+            float sx = fabsf(*(const float *)(uintptr_t)(p + 0x70ull)) + fabsf(*(const float *)(uintptr_t)(p + 0x74ull));
+            float sy = fabsf(*(const float *)(uintptr_t)(p + 0x80ull)) + fabsf(*(const float *)(uintptr_t)(p + 0x84ull));
+            if (isfinite(sx) && isfinite(sy) && sx > 0.05f && sy > 0.05f) {
+                float hw = pw * sx * 0.5f, hh = ph * sy * 0.5f;
+                if (ptx - hw < min_x) min_x = ptx - hw;
+                if (ptx + hw > max_x) max_x = ptx + hw;
+                if (pty - hh < min_y) min_y = pty - hh;
+                if (pty + hh > max_y) max_y = pty + hh;
+                vis_count++;
+            }
+        }
+        uint64_t sent = p + 0x20ull;
+        uint64_t lk = *(const uint64_t *)(uintptr_t)(sent + 0x08ull);
+        for (int n = 0; n < 48 && lk && lk != sent && count < max_panes; n++) {
+            if (lk < GUEST_LO + 0x10ull || (lk & 7ull) || lk + 0x10ull > GUEST_HI) break;
+            uint64_t ch = lk - 0x08ull;
+            uint64_t nx = *(const uint64_t *)(uintptr_t)(lk + 0x08ull);
+            bool dup = false;
+            for (int k = 0; k < count; k++) {
+                if (out_panes[k] == ch) { dup = true; break; }
+            }
+            if (!dup && ch >= GUEST_LO && !(ch & 7ull) && ch + 0xb0ull <= GUEST_HI) {
+                out_panes[count++] = ch;
+            }
+            lk = nx;
+        }
+        if (allow_parts_subroot && count < max_panes) {
+            uint64_t sub_root = eui_parts_subroot_190(p);
+            if (sub_root) {
+                bool dup = false;
+                for (int k = 0; k < count; k++) {
+                    if (out_panes[k] == sub_root) { dup = true; break; }
+                }
+                if (!dup) out_panes[count++] = sub_root;
+            }
+        }
+    }
+    if (vis_count == 0 || max_x <= min_x || max_y <= min_y) return 0;
+    *cx_out = 0.5f * (min_x + max_x);
+    *cy_out = 0.5f * (min_y + max_y);
+    *bw_out = max_x - min_x;
+    *bh_out = max_y - min_y;
+    return count;
+}
+
+static void eui_apply_stamina_clearance_190(uint64_t scr, uint32_t sid) {
+    extern bool widescreen_stamina_clearance_wanted(void);
+    extern bool widescreen_stamina_clearance(float gauge_lx, float gauge_ly, float *out_dx, float *out_dy);
+    extern bool framepace_paused(void);
+    extern uint64_t renderer_present_count(void);
+    if (framepace_paused() || sid == 4 || sid == 34 || sid == 44) return;
+    if (!widescreen_stamina_clearance_wanted()) return;
+    if (*(const uint8_t *)(uintptr_t)(scr + 0xfeull) != 2u) return;
+
+    uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30ull);
+    if (lyt < GUEST_LO || (lyt & 7ull) || lyt + 0x50ull > GUEST_HI) return;
+    uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18ull);
+    if (root < GUEST_LO || (root & 7ull) || root + 0xb0ull > GUEST_HI) return;
+
+    // Find topmost named EnergyGauge / Ganbari / Stamina pane subtree cleanly (works even inside MainScreen_00).
+    uint64_t bfs[96];
+    int n_bfs = 0, qh = 0;
+    bfs[n_bfs++] = root;
+    uint64_t target_roots[4];
+    int n_targets = 0;
+    while (qh < n_bfs && n_targets < 4) {
+        uint64_t p = bfs[qh++];
+        if (p < GUEST_LO || (p & 7ull) || p + 0xb0ull > GUEST_HI) continue;
+        char pnm[32];
+        eui_find_pane_name(p, pnm);
+        if (eui_is_energy_name(pnm)) {
+            target_roots[n_targets++] = p;
+            continue;  // Do not double-shift descendants of an already matched gauge subtree
+        }
+        uint64_t sent = p + 0x20ull;
+        uint64_t lk = *(const uint64_t *)(uintptr_t)(sent + 0x08ull);
+        for (int n = 0; n < 48 && lk && lk != sent && n_bfs < 96; n++) {
+            if (lk < GUEST_LO + 0x10ull || (lk & 7ull) || lk + 0x10ull > GUEST_HI) break;
+            uint64_t ch = lk - 0x08ull;
+            uint64_t nx = *(const uint64_t *)(uintptr_t)(lk + 0x08ull);
+            bool dup = false;
+            for (int k = 0; k < n_bfs; k++) {
+                if (bfs[k] == ch) { dup = true; break; }
+            }
+            if (!dup) bfs[n_bfs++] = ch;
+            lk = nx;
+        }
+    }
+
+    // Fallback ONLY for standalone EnergyGauge screens (never MainScreen_00 sid 37) matched by FLYT strings.
+    bool standalone_fallback = false;
+    if (n_targets == 0 && sid != 37 && eui_lyt_has_flyt_energy_190(lyt)) {
+        target_roots[n_targets++] = root;
+        standalone_fallback = true;
+    }
+
+    static pthread_mutex_t s_done_mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint64_t pf, scr, root; float sh_cx, sh_cy; bool used; } s_done[8];
+    static int s_done_next = 0;
+    uint64_t pf = renderer_present_count();
+
+    for (int ti = 0; ti < n_targets; ti++) {
+        uint64_t panes[96];
+        float cx = 0.0f, cy = 0.0f, bw = 0.0f, bh = 0.0f;
+        int np = eui_collect_subtree_190(target_roots[ti], !standalone_fallback, panes, 96, &cx, &cy, &bw, &bh);
+        if (np <= 0) continue;
+        if (standalone_fallback && (bw > 360.0f || bh > 360.0f)) continue;
+
+        bool already_shifted = false;
+        pthread_mutex_lock(&s_done_mu);
+        for (int i = 0; i < 8; i++) {
+            if (s_done[i].used && s_done[i].pf == pf && s_done[i].scr == scr &&
+                s_done[i].root == target_roots[ti] &&
+                fabsf(cx - s_done[i].sh_cx) < 0.1f && fabsf(cy - s_done[i].sh_cy) < 0.1f) {
+                already_shifted = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&s_done_mu);
+        if (already_shifted) continue;
+
+        float dx = 0.0f, dy = 0.0f;
+        if (!widescreen_stamina_clearance(cx, cy, &dx, &dy)) continue;
+        for (int pi = 0; pi < np; pi++) {
+            uint64_t qp = panes[pi];
+            float *mtx = (float *)(uintptr_t)(qp + 0x70ull);
+            if (isfinite(mtx[3]) && isfinite(mtx[7])) {
+                mtx[3] += dx;  // mGlobalMatrix.tx (+0x7c)
+                mtx[7] += dy;  // mGlobalMatrix.ty (+0x8c)
+            }
+        }
+
+        pthread_mutex_lock(&s_done_mu);
+        s_done[s_done_next].pf = pf;
+        s_done[s_done_next].scr = scr;
+        s_done[s_done_next].root = target_roots[ti];
+        s_done[s_done_next].sh_cx = cx + dx;
+        s_done[s_done_next].sh_cy = cy + dy;
+        s_done[s_done_next].used = true;
+        s_done_next = (s_done_next + 1) & 7;
+        pthread_mutex_unlock(&s_done_mu);
+    }
+}
+
 static int fix_sc_draw_190(Cpu *c) {
     // Hooked at 0x70013ed3ac (eui::Screen::draw entry) AFTER calc()/.bflan animations
     extern bool custom_hud_rune_fan_open(void), framepace_paused(void), framepace_screen_active_190(int);
@@ -2006,6 +2260,7 @@ static int fix_sc_draw_190(Cpu *c) {
     uint64_t scr = c->x[0];
     if (scr < GUEST_LO || scr + 0x100 >= GUEST_HI) return 0;
     uint32_t sid = *(const uint32_t *)(uintptr_t)(scr + 0xc0);
+    eui_apply_stamina_clearance_190(scr, sid);
     bool want_s30 = native_want_sid30_sheikah_bg_190();
     if (sid == 29) {
         // Never let PauseMenuBG_00 (blurred gameplay) flash over Sheikah background on Runes -> System / Adventure Log
