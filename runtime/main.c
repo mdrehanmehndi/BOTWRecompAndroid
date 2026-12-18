@@ -20,6 +20,7 @@
 
 const char *g_romfs_dir;
 const char *g_romfs_link;
+const char *g_romfs_update_link;
 
 // rtld normally passes these to nn::init::Start: run every module's init/fini arrays.
 static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
@@ -186,24 +187,56 @@ static void teardown(void) {
     LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
 }
 
-static void boot(const char *root) {
+static bool read_link_file(const char *path, char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    size_t n = fread(out, 1, cap - 1, f);
+    fclose(f);
+    out[n] = 0;
+    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
+    return n > 0;
+}
+
+static int probe_exefs_version(const char *exefs_dir) {
+    char p[1024];
+    snprintf(p, sizeof p, "%s/main", exefs_dir);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    uint8_t id[8] = {0};
+    bool ok = fseek(f, 0x40, SEEK_SET) == 0 && fread(id, 1, 8, f) == 8;
+    fclose(f);
+    if (!ok) return 0;
+    extern int game_version_of_build(const uint8_t id[8]);
+    return game_version_of_build(id);
+}
+
+static bool boot(const char *root) {
     char exefs[1024], romfs[1024], npdm_path[1024];
     snprintf(exefs, sizeof exefs, "%s/exefs", root);
     snprintf(romfs, sizeof romfs, "%s/romfs", root);
     snprintf(npdm_path, sizeof npdm_path, "%s/main.npdm", exefs);
-    {   // the game files used in place: romfs.link names the player's own romfs/ (no romfs.bin; the movies from there
-        // too) - or their own romfs.bin, read as ours would be (the movies taken out of it into romfs/ at setup)
-        char link[1024], target[1024] = "";
+    int main_ver = probe_exefs_version(exefs);
+    if (rt_game_version() != 190 || main_ver != 190) {
+        LOG("[main] ERROR: BotW v1.9.0 (game_version == 190) is strictly required to start "
+            "(rt_game_version=%d, exefs/main=%d). Refusing to boot.\n",
+            rt_game_version(), main_ver);
+        return false;
+    }
+    g_romfs_dir = NULL;
+    g_romfs_link = NULL;
+    g_romfs_update_link = NULL;
+    {   // the game files used in place: romfs.link names the player's own romfs/ (or romfs.bin),
+        // and optional romfs.update.link names a layered v1.9.0 update romfs/ folder.
+        char link[1024], ulink[1024], target[1024] = "", utarget[1024] = "";
         snprintf(link, sizeof link, "%s/romfs.link", root);
-        FILE *f = fopen(link, "rb");
-        if (f) {
-            size_t n = fread(target, 1, sizeof target - 1, f);
-            fclose(f);
-            target[n] = 0;
-            while (n && (target[n - 1] == '\n' || target[n - 1] == '\r')) target[--n] = 0;
+        if (read_link_file(link, target, sizeof target)) {
             struct stat st;
-            if (n) g_romfs_link = strdup(target);
-            if (n && !(stat(target, &st) == 0 && S_ISREG(st.st_mode))) g_romfs_dir = g_romfs_link;
+            g_romfs_link = strdup(target);
+            if (!(stat(target, &st) == 0 && S_ISREG(st.st_mode))) g_romfs_dir = g_romfs_link;
+        }
+        snprintf(ulink, sizeof ulink, "%s/romfs.update.link", root);
+        if (read_link_file(ulink, utarget, sizeof utarget)) {
+            g_romfs_update_link = strdup(utarget);
         }
     }
     if (!g_romfs_dir) g_romfs_dir = strdup(romfs);
@@ -212,6 +245,14 @@ static void boot(const char *root) {
     native_begin_boot();  // (Native game code: the game's own code runs, no botwgame.so - runtime/native.c)
     if (!native_on() && !gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
     loader_load(exefs);
+    {
+        extern int g_game_version;
+        if (g_game_version != 190) {
+            LOG("[main] ERROR: Loaded exefs/main has game_version=%d (expected 190). Refusing to start game loop.\n",
+                g_game_version);
+            return false;
+        }
+    }
     { extern void settings_load(void); settings_load(); }
     { extern void benchmark_boot(void); benchmark_boot(); }
     { extern void coop_session_boot(void); coop_session_boot(); }  // (which save the game mounts: coop_session.c)
@@ -240,7 +281,7 @@ static void boot(const char *root) {
         LOG("no nn::init::Start: the older SDK's startup (rtld_start_legacy)\n");
         KThread *t = kernel_create_main_thread(hle_register("<rtld_start_legacy>", rtld_start_legacy), stack_size, prio);
         kernel_run_main(t, 0, t->handle, 0, 0, 0);
-        return;
+        return true;
     }
     uint64_t init_fn = hle_register("<rtld_init_sdk>", rtld_init_sdk);
     uint64_t fini_fn = hle_register("<rtld_init_main>", rtld_init_main);
@@ -248,6 +289,7 @@ static void boot(const char *root) {
     uint64_t fini_main = has_fini ? hle_register("<rtld_fini_main>", rtld_fini_main) : 0;
     LOG("nn::init::Start at %llx (%s)\n", (unsigned long long)start, has_fini ? "init, init, fini" : "init, init");
     kernel_run_main(t, t->handle, 0, init_fn, fini_fn, fini_main);
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -278,7 +320,14 @@ int main(int argc, char **argv) {
 #ifdef __ANDROID__
         { extern void plat_game_running(bool on); plat_game_running(true); }  // (GameKeepAlive: not the start screen)
 #endif
-        boot(root);
+        if (!boot(root)) {
+#ifdef __ANDROID__
+            { extern void plat_game_running(bool on); plat_game_running(false); }
+#endif
+            if (skip_launcher) return 1;
+            title = true;
+            continue;
+        }
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
         teardown();
 #ifdef __ANDROID__

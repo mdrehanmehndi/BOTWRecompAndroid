@@ -11,30 +11,11 @@
 #include "imgui_internal.h"
 #include "ui_theme.h"
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STB_IMAGE_STATIC
-#define STBI_NO_STDIO
-#define STBI_ONLY_JPEG
-#define STBI_ONLY_PNG
-#include "stb_image.h"
-
 extern "C" {
-#include "../config_hot.h"
 #include "../cloud/cloud_auth.h"
 #include "../cloud/cloud_sync.h"
-#include "../cloud/cloud_util.h"
 #include "../platform.h"
-uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
 }
-
-// Decoded background pixel cache (kept across reboots; Vulkan textures re-uploaded per ImGui context)
-static std::vector<uint8_t> g_bg_rgba;
-static std::vector<uint8_t> g_bg_blur_rgba;
-static int g_bg_w = 0, g_bg_h = 0;
-static int g_blur_w = 0, g_blur_h = 0;
-static bool g_bg_decoded = false;
-static uint64_t g_bg_tex = 0;
-static uint64_t g_bg_blur_tex = 0;
 
 static bool g_account_popover_open = false;
 static uint64_t g_copy_flash_ns = 0;
@@ -262,243 +243,36 @@ bool cloud_ui_handle_event(const SDL_Event *e, ImVec2 ds, bool pill_visible,
     return false;
 }
 
-static void kawase_box_pass(const uint8_t *src, uint8_t *dst, int w, int h, int radius) {
-    // Separable fast box blur approximation per Kawase step
-    std::vector<uint8_t> tmp((size_t)w * h * 4);
-    int div = radius * 2 + 1;
-    for (int y = 0; y < h; ++y) {
-        const uint8_t *row = src + (size_t)y * w * 4;
-        uint8_t *trow = tmp.data() + (size_t)y * w * 4;
-        int sr = 0, sg = 0, sb = 0, sa = 0;
-        for (int k = -radius; k <= radius; ++k) {
-            int cx = k < 0 ? 0 : (k >= w ? w - 1 : k);
-            sr += row[cx * 4 + 0];
-            sg += row[cx * 4 + 1];
-            sb += row[cx * 4 + 2];
-            sa += row[cx * 4 + 3];
-        }
-        for (int x = 0; x < w; ++x) {
-            trow[x * 4 + 0] = (uint8_t)(sr / div);
-            trow[x * 4 + 1] = (uint8_t)(sg / div);
-            trow[x * 4 + 2] = (uint8_t)(sb / div);
-            trow[x * 4 + 3] = (uint8_t)(sa / div);
-            int x_add = x + radius + 1; if (x_add >= w) x_add = w - 1;
-            int x_sub = x - radius;     if (x_sub < 0)  x_sub = 0;
-            sr += row[x_add * 4 + 0] - row[x_sub * 4 + 0];
-            sg += row[x_add * 4 + 1] - row[x_sub * 4 + 1];
-            sb += row[x_add * 4 + 2] - row[x_sub * 4 + 2];
-            sa += row[x_add * 4 + 3] - row[x_sub * 4 + 3];
-        }
-    }
-    for (int x = 0; x < w; ++x) {
-        int sr = 0, sg = 0, sb = 0, sa = 0;
-        for (int k = -radius; k <= radius; ++k) {
-            int cy = k < 0 ? 0 : (k >= h ? h - 1 : k);
-            const uint8_t *p = tmp.data() + ((size_t)cy * w + x) * 4;
-            sr += p[0]; sg += p[1]; sb += p[2]; sa += p[3];
-        }
-        for (int y = 0; y < h; ++y) {
-            uint8_t *d = dst + ((size_t)y * w + x) * 4;
-            d[0] = (uint8_t)(sr / div);
-            d[1] = (uint8_t)(sg / div);
-            d[2] = (uint8_t)(sb / div);
-            d[3] = (uint8_t)(sa / div);
-            int y_add = y + radius + 1; if (y_add >= h) y_add = h - 1;
-            int y_sub = y - radius;     if (y_sub < 0)  y_sub = 0;
-            const uint8_t *pa = tmp.data() + ((size_t)y_add * w + x) * 4;
-            const uint8_t *ps = tmp.data() + ((size_t)y_sub * w + x) * 4;
-            sr += pa[0] - ps[0];
-            sg += pa[1] - ps[1];
-            sb += pa[2] - ps[2];
-            sa += pa[3] - ps[3];
-        }
-    }
-}
-
-static void build_kawase_backdrop(const uint8_t *src, int sw, int sh) {
-    int dw = sw / 4; if (dw < 64) dw = 64;
-    int dh = sh / 4; if (dh < 64) dh = 64;
-    g_blur_w = dw;
-    g_blur_h = dh;
-    g_bg_blur_rgba.resize((size_t)dw * dh * 4);
-    for (int y = 0; y < dh; ++y) {
-        int sy = (y * sh) / dh;
-        for (int x = 0; x < dw; ++x) {
-            int sx = (x * sw) / dw;
-            const uint8_t *p = src + ((size_t)sy * sw + sx) * 4;
-            uint8_t *d = g_bg_blur_rgba.data() + ((size_t)y * dw + x) * 4;
-            d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 255;
-        }
-    }
-    std::vector<uint8_t> scratch((size_t)dw * dh * 4);
-    const int passes[] = {2, 4, 6, 9};
-    for (int r : passes) {
-        kawase_box_pass(g_bg_blur_rgba.data(), scratch.data(), dw, dh, r);
-        g_bg_blur_rgba.swap(scratch);
-    }
-}
-
-static void ensure_login_textures(void) {
-    if (!g_bg_decoded) {
-        g_bg_decoded = true;
-        char hot_bg[1100], ui_dir[1100];
-        const char *hub = config_hotfix_dir();
-        snprintf(ui_dir, sizeof ui_dir, "%s/ui_assets", hub);
-        snprintf(hot_bg, sizeof hot_bg, "%s/login_bg.jpg", ui_dir);
-
-        const char *sd_candidates[] = {"/sdcard/Download/l1.jpg", "/storage/emulated/0/Download/l1.jpg"};
-        const char *sd_src = NULL;
-        struct stat st_sd = {};
-        for (const char *c : sd_candidates) {
-            if (stat(c, &st_sd) == 0 && S_ISREG(st_sd.st_mode) && st_sd.st_size > 0) {
-                sd_src = c;
-                break;
-            }
-        }
-        // Keep hotfix ui_assets/login_bg.jpg synced with /sdcard/Download/l1.jpg if updated
-        if (sd_src) {
-            struct stat st_hot = {};
-            bool need_copy = (stat(hot_bg, &st_hot) != 0 || st_hot.st_size != st_sd.st_size || st_sd.st_mtime > st_hot.st_mtime);
-            if (need_copy) {
-                cloud_mkdirs(ui_dir, 0775);
-                size_t rlen = 0;
-                uint8_t *raw = cloud_read_file(sd_src, 16u << 20, &rlen);
-                if (raw) {
-                    if (cloud_write_file_atomic(hot_bg, raw, rlen, 0664)) {
-                        fprintf(stderr, "[cloud-ui] staged %s -> %s (%zu bytes)\n", sd_src, hot_bg, rlen);
-                    }
-                    free(raw);
-                }
-            }
-        }
-
-        char res_bg[1100] = "";
-        if (const char *rdir = getenv("LARECOMP_RES_DIR")) snprintf(res_bg, sizeof res_bg, "%s/ui_assets/login_bg.jpg", rdir);
-        const char *try_paths[] = {hot_bg, res_bg, "/sdcard/Download/l1.jpg", "/storage/emulated/0/Download/l1.jpg"};
-        for (const char *p : try_paths) {
-            size_t flen = 0;
-            uint8_t *fbytes = cloud_read_file(p, 32u << 20, &flen);
-            if (!fbytes) continue;
-            int w = 0, h = 0, comp = 0;
-            uint8_t *px = stbi_load_from_memory(fbytes, (int)flen, &w, &h, &comp, 4);
-            free(fbytes);
-            if (px && w > 0 && h > 0) {
-                g_bg_w = w;
-                g_bg_h = h;
-                g_bg_rgba.assign(px, px + (size_t)w * h * 4);
-                stbi_image_free(px);
-                build_kawase_backdrop(g_bg_rgba.data(), w, h);
-                fprintf(stderr, "[cloud-ui] loaded login background %dx%d from %s\n", w, h, p);
-                break;
-            }
-            if (px) stbi_image_free(px);
-        }
-    }
-
-    if (!g_bg_tex && !g_bg_rgba.empty() && g_bg_w > 0 && g_bg_h > 0) {
-        g_bg_tex = vk_imgui_texture_rgba(g_bg_rgba.data(), g_bg_w, g_bg_h);
-    }
-    if (!g_bg_blur_tex && !g_bg_blur_rgba.empty() && g_blur_w > 0 && g_blur_h > 0) {
-        g_bg_blur_tex = vk_imgui_texture_rgba(g_bg_blur_rgba.data(), g_blur_w, g_blur_h);
-    }
-}
-
 void cloud_ui_shutdown(void) {
-    g_bg_tex = 0;
-    g_bg_blur_tex = 0;
-}
-
-static void compute_aspect_fill_uvs(ImVec2 ds, int iw, int ih, float scale, ImVec2 *uv0, ImVec2 *uv1) {
-    if (iw <= 0 || ih <= 0 || ds.x <= 0 || ds.y <= 0) {
-        *uv0 = ImVec2(0, 0);
-        *uv1 = ImVec2(1, 1);
-        return;
-    }
-    float ia = (float)iw / (float)ih;
-    float wa = ds.x / ds.y;
-    float u_span = 1.0f, v_span = 1.0f;
-    if (wa > ia) v_span = ia / wa;
-    else u_span = wa / ia;
-    u_span /= scale;
-    v_span /= scale;
-    uv0->x = 0.5f - u_span * 0.5f;
-    uv0->y = 0.5f - v_span * 0.5f;
-    uv1->x = 0.5f + u_span * 0.5f;
-    uv1->y = 0.5f + v_span * 0.5f;
-}
-
-static void draw_radial_emerald_bloom(ImDrawList *dl, ImVec2 c, float rx, float ry, float max_alpha) {
-    const int rings = 7;
-    for (int i = rings; i >= 1; --i) {
-        float t = (float)i / (float)rings;
-        float a = max_alpha * (1.0f - t) * (1.0f - t);
-        if (a < 1.0f) continue;
-        dl->AddEllipseFilled(c, ImVec2(rx * t, ry * t), IM_COL32(88, 255, 184, (int)a), 0.0f, 36);
-    }
-}
-
-static void draw_frosted_obsidian_card(ImDrawList *dl, ImVec2 ds, ImVec2 uv0, ImVec2 uv1,
-                                       ImVec2 a, ImVec2 b, float rounding) {
-    // 1. Soft radial emerald ambient bloom behind the glass panel (#58FFB8)
-    draw_radial_emerald_bloom(dl, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f),
-                              (b.x - a.x) * 0.72f, (b.y - a.y) * 0.72f, 24.0f);
-
-    // 2. Soft drop shadow
-    for (int i = 3; i >= 1; --i) {
-        float d = (float)i * 6.0f;
-        dl->AddRectFilled(ImVec2(a.x - d * 0.3f, a.y + d * 0.4f),
-                          ImVec2(b.x + d * 0.3f, b.y + d),
-                          IM_COL32(2, 6, 5, 42 / i), rounding + d * 0.5f);
-    }
-
-    // 3. Real downsampled Kawase blurred backdrop mapped 1:1 to screen UVs behind the card
-    if (g_bg_blur_tex && ds.x > 0 && ds.y > 0) {
-        ImVec2 cuv0(uv0.x + (uv1.x - uv0.x) * (a.x / ds.x),
-                    uv0.y + (uv1.y - uv0.y) * (a.y / ds.y));
-        ImVec2 cuv1(uv0.x + (uv1.x - uv0.x) * (b.x / ds.x),
-                    uv0.y + (uv1.y - uv0.y) * (b.y / ds.y));
-        dl->AddImageRounded((ImTextureID)g_bg_blur_tex, a, b, cuv0, cuv1, IM_COL32_WHITE, rounding);
-    }
-
-    // 4. Translucent dark obsidian glass fill: rgba(10, 18, 16, 0.62)
-    dl->AddRectFilled(a, b, IM_COL32(10, 18, 16, 158), rounding);
-
-    // 5. Subtle emerald corner sheen & top glass specular rim
-    dl->AddRectFilledMultiColor(a, ImVec2(b.x, a.y + (b.y - a.y) * 0.25f),
-                                IM_COL32(88, 255, 184, 14), IM_COL32(88, 255, 184, 6),
-                                IM_COL32(10, 18, 16, 0), IM_COL32(10, 18, 16, 0));
-
-    // 6. Crisp 1px frosted border: rgba(180, 240, 215, 0.28)
-    dl->AddRect(a, b, IM_COL32(180, 240, 215, 72), rounding, 0, 1.0f);
 }
 
 static void draw_github_mark(ImDrawList *dl, ImVec2 c, float r, ImU32 col) {
-    // Clean stylized vector cloud + emblem mark for GitHub Sign-In button
     dl->AddCircleFilled(c, r, col, 24);
     dl->AddCircleFilled(ImVec2(c.x - r * 0.34f, c.y - r * 0.72f), r * 0.22f, col, 10);
     dl->AddCircleFilled(ImVec2(c.x + r * 0.34f, c.y - r * 0.72f), r * 0.22f, col, 10);
-    dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.14f), r * 0.54f, IM_COL32(10, 22, 18, 220), 18);
+    dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.14f), r * 0.54f, IM_COL32(14, 24, 26, 225), 18);
     dl->AddCircleFilled(ImVec2(c.x - r * 0.2f, c.y + r * 0.08f), r * 0.11f, col, 10);
     dl->AddCircleFilled(ImVec2(c.x + r * 0.2f, c.y + r * 0.08f), r * 0.11f, col, 10);
 }
 
-static void draw_emerald_spinner(ImDrawList *dl, ImVec2 c, float r, float t) {
+static void draw_gold_spinner(ImDrawList *dl, ImVec2 c, float r, float t) {
     float a0 = t * 4.5f;
     float a1 = a0 + 3.6f;
-    dl->AddCircle(c, r, IM_COL32(88, 255, 184, 45), 24, 2.2f);
+    dl->AddCircle(c, r, IM_COL32(226, 195, 117, 60), 24, 2.2f);
     dl->PathArcTo(c, r, a0, a1, 20);
-    dl->PathStroke(IM_COL32(88, 255, 184, 245), ImDrawFlags_None, 2.6f);
+    dl->PathStroke(IM_COL32(226, 195, 117, 245), ImDrawFlags_None, 2.6f);
 }
 
 static bool glass_button(const char *id, const char *label, ImVec2 pos, ImVec2 sz, float rounding,
-                         bool primary_emerald, bool disabled, bool github_icon, float k) {
+                         bool primary_gold, bool disabled, bool github_icon, float k) {
     ImGui::SetCursorScreenPos(pos);
     ImGui::BeginDisabled(disabled);
     ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
     bool clicked = ImGui::InvisibleButton(id, sz, ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
-    bool hovered = ImGui::IsItemHovered();
-    bool held = ImGui::IsItemActive();
+    ImGuiID bid = ImGui::GetItemID();
+    bool hovered = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
+    bool held = ImGui::IsItemActive() && !disabled;
     bool focused = ui::nav_focused();
     ImGui::EndDisabled();
 
@@ -506,28 +280,13 @@ static bool glass_button(const char *id, const char *label, ImVec2 pos, ImVec2 s
     ImVec2 b(pos.x + sz.x, pos.y + sz.y);
     float al = disabled ? 0.42f : 1.0f;
 
-    if (primary_emerald) {
-        if (hovered || focused) {
-            draw_radial_emerald_bloom(dl, ImVec2((pos.x + b.x) * 0.5f, (pos.y + b.y) * 0.5f),
-                                      sz.x * 0.58f, sz.y * 0.95f, 34.0f * al);
-        }
-        ImU32 fill_c = held ? IM_COL32(42, 166, 116, (int)(230 * al)) :
-                       hovered ? IM_COL32(76, 232, 168, (int)(240 * al)) :
-                                 IM_COL32(56, 206, 144, (int)(228 * al));
-        dl->AddRectFilled(pos, b, fill_c, rounding);
-        dl->AddRectFilled(ImVec2(pos.x + 1.5f, pos.y + 1.5f),
-                          ImVec2(b.x - 1.5f, pos.y + (b.y - pos.y) * 0.45f),
-                          IM_COL32(255, 255, 255, (int)((hovered ? 42 : 28) * al)), rounding * 0.8f);
-        dl->AddRect(pos, b, IM_COL32(160, 255, 218, (int)(185 * al)), rounding, 0, 1.2f);
-    } else {
-        ImU32 fill = held ? IM_COL32(34, 54, 48, (int)(210 * al)) :
-                     hovered ? IM_COL32(28, 46, 41, (int)(190 * al)) :
-                               IM_COL32(18, 30, 27, (int)(175 * al));
-        dl->AddRectFilled(pos, b, fill, rounding);
-        dl->AddRect(pos, b, IM_COL32(180, 240, 215, (int)((hovered ? 110 : 64) * al)), rounding, 0, 1.0f);
-    }
+    ui::press_ripple_update(bid, held, clicked && !disabled, false, ImGui::GetIO().MousePos);
+    ui::glass_rect(dl, pos, b, rounding, primary_gold ? ui::GLASS_GOLD : ui::GLASS_MIST,
+                   ImVec2(0, 0), ImGui::GetIO().DisplaySize, ui::kDefaultBgFocusX, false);
+    if (hovered && !disabled) dl->AddRectFilled(pos, b, IM_COL32(255, 255, 255, 18), rounding);
+    ui::press_ripple_draw(dl, bid, pos, b, rounding, primary_gold);
 
-    ImU32 txt_col = primary_emerald ? IM_COL32(8, 22, 16, (int)(255 * al)) : IM_COL32(232, 244, 238, (int)(245 * al));
+    ImU32 txt_col = primary_gold ? IM_COL32(255, 252, 242, (int)(255 * al)) : IM_COL32(245, 248, 247, (int)(248 * al));
     ImVec2 tsz = ui::text_size(ui::F_BUTTON, label);
     float icon_w = github_icon ? 24.0f * k : 0.0f;
     float tx = pos.x + (sz.x - tsz.x - icon_w) * 0.5f;
@@ -541,28 +300,6 @@ static bool glass_button(const char *id, const char *label, ImVec2 pos, ImVec2 s
     return clicked && !disabled;
 }
 
-static void draw_background_with_vignette(ImDrawList *dl, ImVec2 ds, ImVec2 *out_uv0, ImVec2 *out_uv1) {
-    float t = (float)ImGui::GetTime();
-    float breath = 1.0125f + 0.0125f * sinf(t * 0.35f);
-    compute_aspect_fill_uvs(ds, g_bg_w, g_bg_h, breath, out_uv0, out_uv1);
-
-    if (g_bg_tex) {
-        dl->AddImage((ImTextureID)g_bg_tex, ImVec2(0, 0), ds, *out_uv0, *out_uv1);
-    } else {
-        dl->AddRectFilledMultiColor(ImVec2(0, 0), ds, IM_COL32(10, 24, 22, 255), IM_COL32(18, 38, 34, 255),
-                                    IM_COL32(6, 14, 13, 255), IM_COL32(4, 10, 9, 255));
-    }
-
-    // Dark atmospheric vignette scrim: rgba(4, 10, 9, 0.35) center -> 0.72 edges
-    dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(4, 10, 9, 89));
-    float ex = ds.x * 0.32f, ey = ds.y * 0.32f;
-    ImU32 edge = IM_COL32(4, 10, 9, 95), clear = IM_COL32(4, 10, 9, 0);
-    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(ds.x, ey), edge, edge, clear, clear);
-    dl->AddRectFilledMultiColor(ImVec2(0, ds.y - ey), ds, clear, clear, edge, edge);
-    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(ex, ds.y), edge, clear, clear, edge);
-    dl->AddRectFilledMultiColor(ImVec2(ds.x - ex, 0), ds, clear, edge, edge, clear);
-}
-
 bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
     (void)s;
     ui::frame_begin(ds.y);
@@ -571,8 +308,6 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
     cloud_clear_pill_rects();
     cloud_clear_modal_rects();
     cloud_clear_login_rects();
-
-    ensure_login_textures();
 
     // Auto-copy device user_code and open verification_uri on UI thread when issued
     char pending_code[32] = {0}, pending_uri[256] = {0};
@@ -590,8 +325,7 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
     }
 
     ImDrawList *bg = ImGui::GetBackgroundDrawList();
-    ImVec2 uv0(0, 0), uv1(1, 1);
-    draw_background_with_vignette(bg, ds, &uv0, &uv1);
+    ui::background(bg, ImVec2(0, 0), ds);
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec4 in = ui::insets();
@@ -600,7 +334,6 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
     float safe_w = fmaxf(200.0f, sx1 - sx0);
     float safe_h = fmaxf(180.0f, sy1 - sy0);
 
-    // Responsive frosted obsidian card sizing across 7:5, 16:9, 21:9
     bool awaiting = (st.state == CLOUD_AUTH_AWAITING_USER || st.state == CLOUD_AUTH_REQUESTING_CODE || st.state == CLOUD_AUTH_VERIFYING);
     float card_h = awaiting ? 392.0f * k : 300.0f * k;
     if (st.error_msg[0]) card_h += 54.0f * k;
@@ -608,52 +341,52 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
     if (card_scale < 0.72f) card_scale = 0.72f;
     k *= card_scale;
     card_h *= card_scale;
-    float card_w = fminf(440.0f * k, safe_w - 36.0f * k);
+    float card_w = fminf(430.0f * k, safe_w - 36.0f * k);
     card_w = fmaxf(card_w, fminf(300.0f * k, safe_w - 16.0f * k));
 
-    // Balanced off-center on wide screens so the artwork subject on the left stays clearly visible
+    // Left-aligned floating card so Link on Epona & mossy spires stay unobstructed on the right
     float ar = ds.y > 0 ? ds.x / ds.y : 1.77f;
-    float center_x = (ar >= 1.65f) ? (sx0 + safe_w * 0.64f) : (sx0 + safe_w * 0.5f);
-    if (center_x + card_w * 0.5f > sx1 - 20.0f * k) center_x = sx1 - 20.0f * k - card_w * 0.5f;
-    if (center_x - card_w * 0.5f < sx0 + 20.0f * k) center_x = sx0 + 20.0f * k + card_w * 0.5f;
+    float left_x = (ar >= 1.25f) ? (sx0 + 36.0f * k) : (sx0 + (safe_w - card_w) * 0.5f);
+    if (left_x + card_w > sx1 - 20.0f * k) left_x = sx1 - 20.0f * k - card_w;
+    if (left_x < sx0 + 20.0f * k) left_x = sx0 + 20.0f * k;
 
-    ImVec2 c0(floorf(center_x - card_w * 0.5f), floorf(sy0 + (safe_h - card_h) * 0.5f));
+    ImVec2 c0(floorf(left_x), floorf(sy0 + (safe_h - card_h) * 0.5f));
     ImVec2 c1(c0.x + card_w, c0.y + card_h);
     float rounding = 20.0f * k;
 
-    draw_frosted_obsidian_card(dl, ds, uv0, uv1, c0, c1, rounding);
+    ui::glass_rect(dl, c0, c1, rounding, ui::GLASS_HERO, ImVec2(0, 0), ds, ui::kDefaultBgFocusX, true);
 
     float pad_x = 28.0f * k;
     float y = c0.y + 24.0f * k;
     float inner_w = card_w - pad_x * 2.0f;
 
-    // Subtle "CLOUD SAVE SYNC" emerald badge
+    // Subtle "CLOUD SAVE SYNC" badge
     {
         ui::SizeOverride so(10);
         const char *badge = "CLOUD SAVE SYNC";
         ImVec2 bts = ui::text_size(ui::F_BADGE, badge, 0, 0, 1.6f);
         float bw = bts.x + 24.0f * k, bh = bts.y + 10.0f * k;
         ImVec2 b0(c0.x + pad_x, y), b1(b0.x + bw, b0.y + bh);
-        dl->AddRectFilled(b0, b1, IM_COL32(88, 255, 184, 24), 999.0f);
-        dl->AddRect(b0, b1, IM_COL32(88, 255, 184, 92), 999.0f, 0, 1.0f);
-        dl->AddCircleFilled(ImVec2(b0.x + 11.0f * k, (b0.y + b1.y) * 0.5f), 3.0f * k, IM_COL32(88, 255, 184, 255), 10);
-        ui::text(dl, ui::F_BADGE, ImVec2(b0.x + 18.0f * k, b0.y + 5.0f * k), IM_COL32(150, 255, 212, 255), badge, 0, 0, 1.6f);
+        dl->AddRectFilled(b0, b1, IM_COL32(226, 195, 117, 28), 999.0f);
+        dl->AddRect(b0, b1, IM_COL32(226, 195, 117, 110), 999.0f, 0, 1.0f);
+        dl->AddCircleFilled(ImVec2(b0.x + 11.0f * k, (b0.y + b1.y) * 0.5f), 3.0f * k, IM_COL32(95, 211, 141, 255), 10);
+        ui::text(dl, ui::F_BADGE, ImVec2(b0.x + 18.0f * k, b0.y + 5.0f * k), IM_COL32(245, 230, 184, 255), badge, 0, 0, 1.6f);
         y += bh + 12.0f * k;
     }
 
     // Header: BREATH OF THE WILD
     {
         ui::SizeOverride so(22);
-        y += ui::text(dl, ui::F_HEADER, ImVec2(c0.x + pad_x, y), IM_COL32(242, 248, 245, 255), "BREATH OF THE WILD", inner_w, 1.15f);
+        y += ui::text(dl, ui::F_HEADER, ImVec2(c0.x + pad_x, y), IM_COL32(245, 248, 247, 255), "BREATH OF THE WILD", inner_w, 1.15f);
         y += 6.0f * k;
     }
 
     if (st.state == CLOUD_AUTH_REQUESTING_CODE || st.state == CLOUD_AUTH_VERIFYING) {
         const char *msg = (st.state == CLOUD_AUTH_REQUESTING_CODE) ? "Connecting to GitHub..." : "Verifying GitHub account...";
         ui::SizeOverride so(14);
-        ui::text(dl, ui::F_HELP, ImVec2(c0.x + pad_x, y), IM_COL32(180, 206, 196, 235), msg, inner_w);
+        ui::text(dl, ui::F_HELP, ImVec2(c0.x + pad_x, y), IM_COL32(200, 212, 210, 240), msg, inner_w);
         y += 42.0f * k;
-        draw_emerald_spinner(dl, ImVec2(c0.x + card_w * 0.5f, y + 24.0f * k), 18.0f * k, (float)ImGui::GetTime());
+        draw_gold_spinner(dl, ImVec2(c0.x + card_w * 0.5f, y + 24.0f * k), 18.0f * k, (float)ImGui::GetTime());
         ImVec2 bp(c0.x + pad_x, c1.y - 68.0f * k), bs(inner_w, 44.0f * k);
         cloud_set_rect(CLOUD_HIT_LOGIN_CANCEL, bp, ImVec2(bp.x + bs.x, bp.y + bs.y));
         if (glass_button("##cancel_auth", "Cancel", bp, bs, 12.0f * k, false, false, false, k)) {
@@ -665,33 +398,31 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
     if (st.state == CLOUD_AUTH_AWAITING_USER) {
         {
             ui::SizeOverride so(13.5f);
-            y += ui::text(dl, ui::F_HELP, ImVec2(c0.x + pad_x, y), IM_COL32(186, 214, 204, 235),
+            y += ui::text(dl, ui::F_HELP, ImVec2(c0.x + pad_x, y), IM_COL32(200, 212, 210, 240),
                           "Code copied! Paste it on the GitHub page and tap Authorize.", inner_w, 1.35f);
             y += 12.0f * k;
         }
 
-        // Large crisp 8-character device code well
         ImVec2 w0(c0.x + pad_x, y), w1(c0.x + pad_x + inner_w, y + 64.0f * k);
-        dl->AddRectFilled(w0, w1, IM_COL32(6, 14, 12, 215), 14.0f * k);
-        dl->AddRect(w0, w1, IM_COL32(88, 255, 184, 135), 14.0f * k, 0, 1.4f);
+        dl->AddRectFilled(w0, w1, IM_COL32(10, 18, 20, 195), 14.0f * k);
+        dl->AddRect(w0, w1, IM_COL32(226, 195, 117, 145), 14.0f * k, 0, 1.4f);
         {
             ui::SizeOverride so(30);
             ImVec2 cts = ui::text_size(ui::F_HEADER, st.user_code, 0, 0, 3.0f);
             ui::text(dl, ui::F_HEADER,
                      ImVec2(w0.x + (inner_w - cts.x) * 0.5f, w0.y + (64.0f * k - cts.y) * 0.5f),
-                     IM_COL32(115, 255, 198, 255), st.user_code, 0, 0, 3.0f);
+                     IM_COL32(245, 230, 184, 255), st.user_code, 0, 0, 3.0f);
         }
         y = w1.y + 12.0f * k;
 
-        // Live emerald waiting spinner + countdown
-        draw_emerald_spinner(dl, ImVec2(c0.x + pad_x + 10.0f * k, y + 10.0f * k), 8.0f * k, (float)ImGui::GetTime());
+        draw_gold_spinner(dl, ImVec2(c0.x + pad_x + 10.0f * k, y + 10.0f * k), 8.0f * k, (float)ImGui::GetTime());
         char poll_line[96];
         snprintf(poll_line, sizeof poll_line, "Waiting for GitHub... (%d:%02d)",
                  st.seconds_left / 60, st.seconds_left % 60);
         {
             ui::SizeOverride so(13);
             ui::text(dl, ui::F_SESSION, ImVec2(c0.x + pad_x + 28.0f * k, y + 2.0f * k),
-                     IM_COL32(170, 210, 194, 240), poll_line);
+                     IM_COL32(200, 212, 210, 240), poll_line);
         }
         y += 32.0f * k;
 
@@ -717,17 +448,17 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
     // Default signed-out / error view
     {
         ui::SizeOverride so(13.5f);
-        y += ui::text(dl, ui::F_HELP, ImVec2(c0.x + pad_x, y), IM_COL32(180, 206, 196, 228),
+        y += ui::text(dl, ui::F_HELP, ImVec2(c0.x + pad_x, y), IM_COL32(200, 212, 210, 238),
                       "Automatic cloud saves across devices", inner_w, 1.35f);
         y += 18.0f * k;
     }
 
     if (st.error_msg[0]) {
         ImVec2 e0(c0.x + pad_x, y), e1(c0.x + pad_x + inner_w, y + 42.0f * k);
-        dl->AddRectFilled(e0, e1, IM_COL32(150, 44, 38, 65), 10.0f * k);
-        dl->AddRect(e0, e1, IM_COL32(240, 110, 96, 130), 10.0f * k, 0, 1.0f);
+        dl->AddRectFilled(e0, e1, IM_COL32(184, 78, 70, 68), 10.0f * k);
+        dl->AddRect(e0, e1, IM_COL32(232, 122, 112, 130), 10.0f * k, 0, 1.0f);
         ui::SizeOverride so(12);
-        ui::text(dl, ui::F_HELP, ImVec2(e0.x + 12.0f * k, e0.y + 8.0f * k), IM_COL32(255, 190, 180, 255),
+        ui::text(dl, ui::F_HELP, ImVec2(e0.x + 12.0f * k, e0.y + 8.0f * k), IM_COL32(255, 198, 190, 255),
                  st.error_msg, inner_w - 24.0f * k, 1.25f);
         y = e1.y + 12.0f * k;
     }
@@ -755,7 +486,7 @@ bool cloud_ui_draw_login_screen(ImVec2 ds, float s) {
         const char *off = "Play Offline";
         ImVec2 ots = ui::text_size(ui::F_BUTTON, off);
         ui::text(dl, ui::F_BUTTON, ImVec2(c0.x + (card_w - ots.x) * 0.5f, fy + 5.0f * k),
-                 ImGui::IsItemHovered() ? IM_COL32(220, 245, 235, 245) : IM_COL32(150, 178, 168, 210), off);
+                 ImGui::IsItemHovered() ? IM_COL32(245, 248, 247, 255) : IM_COL32(200, 212, 210, 225), off);
     }
 
     return false;
@@ -772,36 +503,36 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
     cloud_sync_get_status(&sst);
 
     char pill_label[128];
-    ImU32 dot_col = IM_COL32(160, 178, 170, 220);
+    ImU32 dot_col = IM_COL32(200, 212, 210, 220);
     if (ast.state != CLOUD_AUTH_SIGNED_IN) {
         snprintf(pill_label, sizeof pill_label, "Cloud Saves Off");
-        dot_col = IM_COL32(230, 180, 95, 235);
+        dot_col = IM_COL32(242, 184, 75, 255);  // warm amber #F2B84B
     } else if (sst.busy) {
         snprintf(pill_label, sizeof pill_label, "@%s · Syncing saves...", ast.username);
         float p = 0.45f + 0.55f * (0.5f + 0.5f * cosf((float)ImGui::GetTime() * 6.0f));
-        dot_col = IM_COL32(88, 255, 184, (int)(255 * p));
+        dot_col = IM_COL32(226, 195, 117, (int)(255 * p));
     } else if (sst.state == CLOUD_SYNC_OFFLINE_QUEUED) {
         snprintf(pill_label, sizeof pill_label, "@%s · Offline", ast.username);
-        dot_col = IM_COL32(245, 185, 78, 255);
+        dot_col = IM_COL32(242, 184, 75, 255);
     } else if (sst.state == CLOUD_SYNC_ERROR) {
         snprintf(pill_label, sizeof pill_label, "@%s · Sync paused", ast.username);
-        dot_col = IM_COL32(245, 108, 96, 255);
+        dot_col = IM_COL32(232, 122, 112, 255);
     } else if (sst.state == CLOUD_SYNC_CONFLICT) {
         snprintf(pill_label, sizeof pill_label, "@%s · Choose save", ast.username);
-        dot_col = IM_COL32(245, 185, 78, 255);
+        dot_col = IM_COL32(242, 184, 75, 255);
     } else {
         snprintf(pill_label, sizeof pill_label, "@%s · Cloud Saves On", ast.username);
-        dot_col = IM_COL32(88, 255, 184, 255);
+        dot_col = IM_COL32(95, 211, 141, 255);  // meadow green #5FD38D
     }
 
     ImVec4 in = ui::insets();
     float clamped_right = fminf(right_x, ds.x - in.z - 8.0f * k);
     float clamped_top = fmaxf(top_y, in.y + 6.0f * k);
 
-    ui::SizeOverride so(12);
+    ui::SizeOverride so(11.5f);
     ImVec2 ts = ui::text_size(ui::F_BADGE, pill_label);
     float pw = fminf(ts.x + 34.0f * k, fmaxf(140.0f * k, clamped_right - in.x - 16.0f * k));
-    float ph = ts.y + 14.0f * k;
+    float ph = ts.y + 13.0f * k;
     ImVec2 p0(clamped_right - pw, clamped_top);
     ImVec2 p1(clamped_right, clamped_top + ph);
     cloud_set_rect(CLOUD_HIT_PILL, p0, p1);
@@ -811,7 +542,6 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
     ImVec2 m0(clamped_right - pop_w, p1.y + 8.0f * k);
     ImVec2 m1(clamped_right, m0.y + pop_h);
 
-    // Own top-level floating overlay window so ##home_body child NEVER intercepts taps!
     ImVec2 ov_p0 = g_account_popover_open ? ImVec2(fminf(p0.x, m0.x), p0.y) : p0;
     ImVec2 ov_p1 = g_account_popover_open ? ImVec2(fmaxf(p1.x, m1.x), m1.y) : p1;
     ImGui::SetNextWindowPos(ov_p0);
@@ -837,15 +567,16 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
     ImGui::PopStyleColor();
     bool hov = ImGui::IsItemHovered();
 
-    dl->AddRectFilled(p0, p1, hov ? IM_COL32(18, 34, 30, 224) : IM_COL32(10, 18, 16, 188), 999.0f);
-    dl->AddRect(p0, p1, IM_COL32(180, 240, 215, hov ? 125 : 74), 999.0f, 0, 1.0f);
+    ui::glass_backdrop(dl, p0, p1, 999.0f, ImVec2(0, 0), ds, ui::kDefaultBgFocusX);
+    dl->AddRectFilled(p0, p1, hov ? IM_COL32(20, 32, 34, 210) : IM_COL32(10, 18, 20, 168), 999.0f);
+    dl->AddRect(p0, p1, IM_COL32(255, 255, 255, hov ? 105 : 62), 999.0f, 0, 1.0f);
     dl->AddCircleFilled(ImVec2(p0.x + 13.0f * k, (p0.y + p1.y) * 0.5f), 3.6f * k, dot_col, 12);
-    ui::text(dl, ui::F_BADGE, ImVec2(p0.x + 22.0f * k, p0.y + 7.0f * k), IM_COL32(232, 244, 238, 255), pill_label);
+    ui::text(dl, ui::F_BADGE, ImVec2(p0.x + 22.0f * k, (p0.y + p1.y - ui::size(ui::F_BADGE)) * 0.5f),
+             IM_COL32(245, 248, 247, 255), pill_label);
 
     if (g_account_popover_open) {
         cloud_set_rect(CLOUD_HIT_POP_PANEL, m0, m1);
-        dl->AddRectFilled(m0, m1, IM_COL32(10, 18, 16, 242), 14.0f * k);
-        dl->AddRect(m0, m1, IM_COL32(180, 240, 215, 92), 14.0f * k, 0, 1.0f);
+        ui::glass_rect(dl, m0, m1, 16.0f * k, ui::GLASS_MODAL, ImVec2(0, 0), ds, ui::kDefaultBgFocusX, true);
 
         float py = m0.y + 16.0f * k;
         float px = m0.x + 16.0f * k;
@@ -854,7 +585,7 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
         if (ast.state == CLOUD_AUTH_SIGNED_IN) {
             char acct_line[160];
             snprintf(acct_line, sizeof acct_line, "Cloud Saves On · @%s", ast.username);
-            ui::text(dl, ui::F_SESSION, ImVec2(px, py), IM_COL32(150, 255, 212, 255), acct_line, iw);
+            ui::text(dl, ui::F_SESSION, ImVec2(px, py), IM_COL32(245, 230, 184, 255), acct_line, iw);
             py += 22.0f * k;
             char friendly_st[160];
             if (sst.busy) {
@@ -871,7 +602,7 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
             } else {
                 snprintf(friendly_st, sizeof friendly_st, "%s", sst.status_text[0] ? sst.status_text : "Cloud Saves On");
             }
-            ui::text(dl, ui::F_HELP, ImVec2(px, py), IM_COL32(185, 206, 198, 235), friendly_st, iw);
+            ui::text(dl, ui::F_HELP, ImVec2(px, py), IM_COL32(200, 212, 210, 235), friendly_st, iw);
             py += 38.0f * k;
 
             ImVec2 sy_p(px, py), sy_s(iw, 38.0f * k);
@@ -890,7 +621,7 @@ void cloud_ui_draw_account_pill(ImVec2 ds, float k, float top_y, float right_x, 
                 if (out_open_login) *out_open_login = true;
             }
         } else {
-            ui::text(dl, ui::F_HELP, ImVec2(px, py), IM_COL32(185, 206, 198, 235),
+            ui::text(dl, ui::F_HELP, ImVec2(px, py), IM_COL32(200, 212, 210, 235),
                      "Sign in to automatically back up and sync saves across devices.", iw, 1.3f);
             py += 50.0f * k;
             ImVec2 si_p(px, py), si_s(iw, 42.0f * k);
@@ -930,16 +661,15 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
                      ImGuiWindowFlags_NoSavedSettings);
         ImDrawList *dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(2, 8, 7, 195));
-        dl->AddRectFilled(a, b, IM_COL32(12, 22, 20, 245), 18.0f * k);
-        dl->AddRect(a, b, IM_COL32(180, 240, 215, 92), 18.0f * k, 0, 1.2f);
+        dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(4, 10, 12, 184));
+        ui::glass_rect(dl, a, b, 20.0f * k, ui::GLASS_MODAL, ImVec2(0, 0), ds, ui::kDefaultBgFocusX, true);
 
         float px = a.x + 26.0f * k, y = a.y + 24.0f * k, iw = mw - 52.0f * k;
-        ui::text(dl, ui::F_MODAL_TITLE, ImVec2(px, y), IM_COL32(240, 248, 244, 255), "Choose Your Save");
+        ui::text(dl, ui::F_MODAL_TITLE, ImVec2(px, y), IM_COL32(245, 248, 247, 255), "Choose Your Save");
         y += 34.0f * k;
         {
             ui::SizeOverride so(13.5f);
-            y += ui::text(dl, ui::F_HELP, ImVec2(px, y), IM_COL32(180, 206, 196, 235),
+            y += ui::text(dl, ui::F_HELP, ImVec2(px, y), IM_COL32(200, 212, 210, 235),
                           "Your save on this device is different from your Cloud Save. Pick which one to keep (a safety backup is saved first):",
                           iw, 1.35f);
             y += 16.0f * k;
@@ -948,24 +678,24 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
         float col_w = (iw - 14.0f * k) * 0.5f;
         ImVec2 la(px, y), lb(px + col_w, y + 106.0f * k);
         ImVec2 ra(lb.x + 14.0f * k, y), rb(ra.x + col_w, y + 106.0f * k);
-        dl->AddRectFilled(la, lb, IM_COL32(16, 28, 25, 220), 12.0f * k);
-        dl->AddRect(la, lb, IM_COL32(180, 240, 215, 58), 12.0f * k, 0, 1.0f);
-        dl->AddRectFilled(ra, rb, IM_COL32(14, 34, 28, 220), 12.0f * k);
-        dl->AddRect(ra, rb, IM_COL32(88, 255, 184, 96), 12.0f * k, 0, 1.0f);
+        dl->AddRectFilled(la, lb, IM_COL32(255, 255, 255, 16), 12.0f * k);
+        dl->AddRect(la, lb, IM_COL32(255, 255, 255, 48), 12.0f * k, 0, 1.0f);
+        dl->AddRectFilled(ra, rb, IM_COL32(226, 195, 117, 28), 12.0f * k);
+        dl->AddRect(ra, rb, IM_COL32(226, 195, 117, 96), 12.0f * k, 0, 1.0f);
 
         {
             ui::SizeOverride so(12);
-            ui::text(dl, ui::F_SECTION, ImVec2(la.x + 14.0f * k, la.y + 12.0f * k), IM_COL32(210, 224, 216, 255), "THIS DEVICE");
-            ui::text(dl, ui::F_HELP, ImVec2(la.x + 14.0f * k, la.y + 34.0f * k), IM_COL32(236, 244, 240, 255), sst.conflict.local_timestamp, col_w - 28.0f * k);
-            ui::text(dl, ui::F_HELP, ImVec2(la.x + 14.0f * k, la.y + 56.0f * k), IM_COL32(165, 188, 178, 230), sst.conflict.local_device, col_w - 28.0f * k);
+            ui::text(dl, ui::F_SECTION, ImVec2(la.x + 14.0f * k, la.y + 12.0f * k), IM_COL32(245, 248, 247, 255), "THIS DEVICE");
+            ui::text(dl, ui::F_HELP, ImVec2(la.x + 14.0f * k, la.y + 34.0f * k), IM_COL32(245, 248, 247, 255), sst.conflict.local_timestamp, col_w - 28.0f * k);
+            ui::text(dl, ui::F_HELP, ImVec2(la.x + 14.0f * k, la.y + 56.0f * k), IM_COL32(200, 212, 210, 230), sst.conflict.local_device, col_w - 28.0f * k);
             char lmeta[64]; snprintf(lmeta, sizeof lmeta, "%d files · %.1f KB", sst.conflict.local_file_count, sst.conflict.local_bytes / 1024.0);
-            ui::text(dl, ui::F_BADGE, ImVec2(la.x + 14.0f * k, la.y + 78.0f * k), IM_COL32(145, 175, 165, 215), lmeta);
+            ui::text(dl, ui::F_BADGE, ImVec2(la.x + 14.0f * k, la.y + 78.0f * k), IM_COL32(200, 212, 210, 215), lmeta);
 
-            ui::text(dl, ui::F_SECTION, ImVec2(ra.x + 14.0f * k, ra.y + 12.0f * k), IM_COL32(115, 255, 198, 255), "CLOUD SAVE");
-            ui::text(dl, ui::F_HELP, ImVec2(ra.x + 14.0f * k, ra.y + 34.0f * k), IM_COL32(236, 244, 240, 255), sst.conflict.cloud_timestamp, col_w - 28.0f * k);
-            ui::text(dl, ui::F_HELP, ImVec2(ra.x + 14.0f * k, ra.y + 56.0f * k), IM_COL32(165, 200, 185, 230), sst.conflict.cloud_device, col_w - 28.0f * k);
+            ui::text(dl, ui::F_SECTION, ImVec2(ra.x + 14.0f * k, ra.y + 12.0f * k), IM_COL32(245, 230, 184, 255), "CLOUD SAVE");
+            ui::text(dl, ui::F_HELP, ImVec2(ra.x + 14.0f * k, ra.y + 34.0f * k), IM_COL32(245, 248, 247, 255), sst.conflict.cloud_timestamp, col_w - 28.0f * k);
+            ui::text(dl, ui::F_HELP, ImVec2(ra.x + 14.0f * k, ra.y + 56.0f * k), IM_COL32(200, 212, 210, 230), sst.conflict.cloud_device, col_w - 28.0f * k);
             char cmeta[64]; snprintf(cmeta, sizeof cmeta, "%d files · %.1f KB", sst.conflict.cloud_file_count, sst.conflict.cloud_bytes / 1024.0);
-            ui::text(dl, ui::F_BADGE, ImVec2(ra.x + 14.0f * k, ra.y + 78.0f * k), IM_COL32(145, 195, 175, 215), cmeta);
+            ui::text(dl, ui::F_BADGE, ImVec2(ra.x + 14.0f * k, ra.y + 78.0f * k), IM_COL32(226, 195, 117, 215), cmeta);
         }
 
         float by = b.y - 68.0f * k;
@@ -1000,11 +730,10 @@ bool cloud_ui_draw_modals(ImVec2 ds, float k, bool wants_play, bool *out_proceed
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground |
                      ImGuiWindowFlags_NoSavedSettings);
         ImDrawList *dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(2, 8, 7, 180));
-        dl->AddRectFilled(a, b, IM_COL32(12, 22, 20, 240), 16.0f * k);
-        dl->AddRect(a, b, IM_COL32(180, 240, 215, 86), 16.0f * k, 0, 1.0f);
-        draw_emerald_spinner(dl, ImVec2(a.x + 36.0f * k, a.y + 48.0f * k), 12.0f * k, (float)ImGui::GetTime());
-        ui::text(dl, ui::F_MODAL_OPTION, ImVec2(a.x + 62.0f * k, a.y + 36.0f * k), IM_COL32(236, 246, 242, 255), sst.status_text);
+        dl->AddRectFilled(ImVec2(0, 0), ds, IM_COL32(4, 10, 12, 175));
+        ui::glass_rect(dl, a, b, 18.0f * k, ui::GLASS_MODAL, ImVec2(0, 0), ds, ui::kDefaultBgFocusX, true);
+        draw_gold_spinner(dl, ImVec2(a.x + 36.0f * k, a.y + 48.0f * k), 12.0f * k, (float)ImGui::GetTime());
+        ui::text(dl, ui::F_MODAL_OPTION, ImVec2(a.x + 62.0f * k, a.y + 36.0f * k), IM_COL32(245, 248, 247, 255), sst.status_text);
 
         ImVec2 sk_p(a.x + 24.0f * k, b.y - 62.0f * k), sk_s(mw - 48.0f * k, 42.0f * k);
         cloud_set_rect(CLOUD_HIT_MODAL_SKIP_SYNC, sk_p, ImVec2(sk_p.x + sk_s.x, sk_p.y + sk_s.y));

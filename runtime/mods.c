@@ -66,7 +66,11 @@ bool mods_wiiu_file(const char *rel, const uint8_t *h, size_t n) {
 #include <time.h>
 
 #include "hle.h"
+#include "paths.h"
 #include "settings.h"
+
+extern int g_game_version;
+static bool g_bundled_bps_ok;
 
 // mods_off, mods_code: folder names separated by '|'
 static bool in_list(const char *list, const char *name) {
@@ -336,19 +340,27 @@ static void bps_mkdirs(const char *path) {
 }
 
 static void mods_apply_bundled_bps(BnpRead read, void *ud) {
+    g_bundled_bps_ok = false;
+    if (rt_game_version() != 190 || (g_game_version != 0 && g_game_version != 190)) {
+        LOG("[mods] skipping bundled .bps patches (requires game_version == 190; rt=%d, loaded=%d)\n",
+            rt_game_version(), g_game_version);
+        return;
+    }
     if (!read || !g_settings.mods_romfs_enabled) return;
     const char *res_dir = getenv("LARECOMP_RES_DIR");
     if (!res_dir || !*res_dir) return;
+    // Order: apply RSTB.bps FIRST so no other patch or Title_wide/Title_tall redirect activates if RSTB.bps fails.
     static const struct { const char *vrel; const char *mrel; const char *bps; } pairs[] = {
+        {"System/Resource/ResourceSizeTable.product.srsizetable", "System/Resource/ResourceSizeTable.product.srsizetable", "RSTB.bps"},
         {"Font/Font_US.sbfarc", "Font/Font_US.sbfarc", "Font_US.sbfarc.bps"},
         {"Pack/Bootup.pack", "Pack/Bootup.pack", "Bootup.pack.bps"},
         {"Pack/Bootup_USen.pack", "Pack/Bootup_USen.pack", "Bootup_USen.pack.bps"},
         {"Pack/Title.pack", "Pack/Title_tall.pack", "Title_tall.pack.bps"},
         {"Pack/Title.pack", "Pack/Title_wide.pack", "Title_wide.pack.bps"},
-        {"System/Resource/ResourceSizeTable.product.srsizetable", "System/Resource/ResourceSizeTable.product.srsizetable", "RSTB.bps"},
     };
+    enum { N_PAIRS = sizeof(pairs) / sizeof(pairs[0]) };
     uint64_t sig = 0;
-    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+    for (size_t i = 0; i < N_PAIRS; i++) {
         char pp[1024];
         struct stat sb;
         snprintf(pp, sizeof pp, "%s/patches/%s", res_dir, pairs[i].bps);
@@ -362,20 +374,28 @@ static void mods_apply_bundled_bps(BnpRead read, void *ud) {
         size_t n = fread(cur_stamp, 1, sizeof(cur_stamp) - 1, sf);
         fclose(sf);
         cur_stamp[n] = 0;
-        if (!strcmp(cur_stamp, want_stamp)) return;  // already patched
+        struct stat rstb_sb;
+        if (!strcmp(cur_stamp, want_stamp) &&
+            stat("mods/romfs/System/Resource/ResourceSizeTable.product.srsizetable", &rstb_sb) == 0 &&
+            rstb_sb.st_size > 0) {
+            g_bundled_bps_ok = true;
+            return;  // already patched
+        }
     }
+    uint8_t *outs[N_PAIRS] = {0};
+    size_t out_lens[N_PAIRS] = {0};
     int ok_cnt = 0;
-    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
-        char pp[1024], outp[1024];
+    for (size_t i = 0; i < N_PAIRS; i++) {
+        char pp[1024];
         snprintf(pp, sizeof pp, "%s/patches/%s", res_dir, pairs[i].bps);
         FILE *pf = fopen(pp, "rb");
-        if (!pf) continue;
+        if (!pf) break;
         fseek(pf, 0, SEEK_END);
         long plen = ftell(pf);
         fseek(pf, 0, SEEK_SET);
-        if (plen <= 0) { fclose(pf); continue; }
+        if (plen <= 0) { fclose(pf); break; }
         uint8_t *pat = (uint8_t *)malloc((size_t)plen);
-        if (!pat) { fclose(pf); continue; }
+        if (!pat) { fclose(pf); break; }
         size_t pr = fread(pat, 1, (size_t)plen, pf);
         fclose(pf);
         size_t slen = 0, dlen = 0;
@@ -384,25 +404,34 @@ static void mods_apply_bundled_bps(BnpRead read, void *ud) {
         free(pat);
         free(src);
         if (!dst) {
-            LOG("[mods] bundled bps failed: %s\n", pairs[i].bps);
-            continue;
+            LOG("[mods] bundled bps failed: %s (aborting bundled patch batch)\n", pairs[i].bps);
+            break;
         }
-        snprintf(outp, sizeof outp, "mods/romfs/%s", pairs[i].mrel);
-        bps_mkdirs(outp);
-        FILE *of = fopen(outp, "wb");
-        if (of) {
-            fwrite(dst, 1, dlen, of);
-            fclose(of);
-            ok_cnt++;
+        outs[i] = dst;
+        out_lens[i] = dlen;
+        ok_cnt++;
+    }
+    if (ok_cnt == N_PAIRS) {
+        int written = 0;
+        for (size_t i = 0; i < N_PAIRS; i++) {
+            char outp[1024];
+            snprintf(outp, sizeof outp, "mods/romfs/%s", pairs[i].mrel);
+            bps_mkdirs(outp);
+            FILE *of = fopen(outp, "wb");
+            if (of) {
+                if (fwrite(outs[i], 1, out_lens[i], of) == out_lens[i]) written++;
+                fclose(of);
+            }
         }
-        free(dst);
+        if (written == N_PAIRS) {
+            bps_mkdirs("mods/romfs/.bps_stamp");
+            sf = fopen("mods/romfs/.bps_stamp", "wb");
+            if (sf) { fputs(want_stamp, sf); fclose(sf); }
+            g_bundled_bps_ok = true;
+            LOG("[mods] bundled .bps patches applied (%d files -> mods/romfs/)\n", written);
+        }
     }
-    if (ok_cnt == (int)(sizeof(pairs) / sizeof(pairs[0]))) {
-        bps_mkdirs("mods/romfs/.bps_stamp");
-        sf = fopen("mods/romfs/.bps_stamp", "wb");
-        if (sf) { fputs(want_stamp, sf); fclose(sf); }
-        LOG("[mods] bundled .bps patches applied (%d files -> mods/romfs/)\n", ok_cnt);
-    }
+    for (size_t i = 0; i < N_PAIRS; i++) free(outs[i]);
 }
 
 void mods_bnp_prepare(bool dlc, BnpRead read, void *ud, const char *game_id) {
@@ -522,7 +551,8 @@ void mods_scan(void) {
 static int mods_title_tier(void);
 
 bool mods_romfs_override(const char *path, char *out, size_t cap) {
-    if (!strcmp(path, "Pack/Title.pack")) {
+    bool allow_title_redirect = (rt_game_version() == 190 && g_game_version == 190 && g_bundled_bps_ok);
+    if (allow_title_redirect && !strcmp(path, "Pack/Title.pack")) {
         int tier = mods_title_tier();
         const char *alt = (tier < 0) ? "Pack/Title_tall.pack" : (tier > 0) ? "Pack/Title_wide.pack" : NULL;
         if (alt) {
@@ -569,9 +599,10 @@ static int mods_title_tier(void) {
 bool mods_file(int i, const char **path, const char **host) {
     if (i < 0 || i >= nfiles) return false;
     bool repeat = i > 0 && !strcmp(files[i].rel, files[i - 1].rel);  // (a later mod's copy: the first one wins)
+    bool allow_title_redirect = (rt_game_version() == 190 && g_game_version == 190 && g_bundled_bps_ok);
     *host = files[i].host;
     if (!strcmp(files[i].rel, "Pack/Title_tall.pack")) {
-        if (!repeat && mods_title_tier() < 0) {
+        if (allow_title_redirect && !repeat && mods_title_tier() < 0) {
             *path = "Pack/Title.pack";
             LOG("[mods] universal title (tall): Pack/Title.pack -> %s\n", *host);
         } else {
@@ -580,7 +611,7 @@ bool mods_file(int i, const char **path, const char **host) {
         return true;
     }
     if (!strcmp(files[i].rel, "Pack/Title_wide.pack")) {
-        if (!repeat && mods_title_tier() > 0) {
+        if (allow_title_redirect && !repeat && mods_title_tier() > 0) {
             *path = "Pack/Title.pack";
             LOG("[mods] universal title (wide): Pack/Title.pack -> %s\n", *host);
         } else {

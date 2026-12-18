@@ -84,17 +84,57 @@ static int g_version = 100;  // whose folder the data root is
 
 #define VERSION_FILE "game_version.txt"
 
-// The one the start screen chose (game_version.txt in the main root; none = 1.0.0)
+// Returns true if version v has an existing exefs/main (and optionally full data) in main_root.
+static bool version_has_exefs_190(const char *main_root) {
+    char p[1100];
+    snprintf(p, sizeof p, "%s" SEP "v190" SEP "extracted" SEP "exefs" SEP "main", main_root);
+    FILE *f = fopen(p, "rb");
+    if (!f) return false;
+    uint8_t id[8] = {0};
+    bool ok = fseek(f, 0x40, SEEK_SET) == 0 && fread(id, 1, 8, f) == 8;
+    fclose(f);
+    if (!ok) return false;
+    static const uint8_t k_id_190[8] = {0xcd, 0x57, 0xb2, 0x3f, 0xa4, 0xbb, 0xad, 0x65};
+    if (memcmp(id, k_id_190, 8) != 0) return false;
+    char bin[1100], lnk[1100];
+    snprintf(bin, sizeof bin, "%s" SEP "v190" SEP "extracted" SEP "romfs.bin", main_root);
+    snprintf(lnk, sizeof lnk, "%s" SEP "v190" SEP "extracted" SEP "romfs.link", main_root);
+    return exists(bin) || exists(lnk);
+}
+
+static bool version_has_any_exefs(const char *main_root, int v) {
+    char p[1100];
+    if (v == 100) snprintf(p, sizeof p, "%s" SEP "extracted" SEP "exefs" SEP "main", main_root);
+    else snprintf(p, sizeof p, "%s" SEP "v%d" SEP "extracted" SEP "exefs" SEP "main", main_root, v);
+    return exists(p);
+}
+
+// The one the start screen chose (game_version.txt in the main root).
+// v1.9.0 is mandatory: if v190 is already installed, always auto-select 190 on startup;
+// otherwise preserve an existing older install (100/160/182) so the launcher can report it and offer
+// Add v1.9.0 Update Folder, or default fresh installs to 190.
 static int selected_version(const char *main_root) {
+    if (version_has_exefs_190(main_root)) {
+        char vp[1100];
+        snprintf(vp, sizeof vp, "%s" SEP VERSION_FILE, main_root);
+        FILE *wf = fopen(vp, "wb");
+        if (wf) { fprintf(wf, "190\n"); fclose(wf); }
+        return 190;
+    }
     char p[1100];
     snprintf(p, sizeof p, "%s" SEP VERSION_FILE, main_root);
     FILE *f = fopen(p, "rb");
-    int v = 100;
+    int v = 0;
     if (f) {
-        if (fscanf(f, "%d", &v) != 1) v = 100;
+        if (fscanf(f, "%d", &v) != 1) v = 0;
         fclose(f);
     }
-    return v == 160 || v == 182 || v == 190 ? v : 100;
+    if ((v == 100 || v == 160 || v == 182) && version_has_any_exefs(main_root, v)) return v;
+    if (v == 190) return 190;
+    static const int older[] = {182, 160, 100};
+    for (int i = 0; i < 3; i++)
+        if (version_has_any_exefs(main_root, older[i])) return older[i];
+    return 190;
 }
 
 static bool copy_file(const char *from, const char *to) {
@@ -256,7 +296,7 @@ bool rt_resource(const char *name, const char *dev_rel, char *out, size_t n) {
 // What the setup (runtime/ui/launcher.mm) creates in extracted/, plus what older versions' extraction and manual
 // extractions left there (never read at run time).
 // (romfs.link: the files used in place - the note of where the player's romfs/ is; only the note goes, never that folder)
-static const char *const GAME_FILES[] = {"exefs", "romfs", "romfs.bin", "romfs.link", GAMELIB_NAME, GAMELIB_NAME ".id",
+static const char *const GAME_FILES[] = {"exefs", "romfs", "romfs.bin", "romfs.link", "romfs.update.link", GAMELIB_NAME, GAMELIB_NAME ".id",
                                          ".gamebuild", ".extract", "extract.log", "xci_secure", "nso_raw", "update_pfs",
                                          ".DS_Store"};
 

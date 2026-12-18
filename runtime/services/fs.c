@@ -675,6 +675,25 @@ uint8_t *fs_romfs_original(const char *path, size_t *size) {
     struct stat sb;
     bool link = g_romfs_link != NULL, link_dir = link && stat(g_romfs_link, &sb) == 0 && S_ISDIR(sb.st_mode);
     RomFind f = {.path = path};
+    if (link_dir && g_romfs_update_link && *g_romfs_update_link) {
+        snprintf(p, sizeof p, "%s/%s", g_romfs_update_link, path);
+        int ufd = open(p, O_RDONLY);
+        if (ufd >= 0) {
+            if (fstat(ufd, &sb) == 0 && S_ISREG(sb.st_mode) && (uint64_t)sb.st_size < (1u << 30)) {
+                uint8_t *ud = malloc(sb.st_size ? (size_t)sb.st_size : 1);
+                if (ud) {
+                    uint64_t got = 0;
+                    while (got < (uint64_t)sb.st_size) {
+                        ssize_t k = pread(ufd, ud + got, (uint64_t)sb.st_size - got, (off_t)got);
+                        if (k <= 0) { free(ud); ud = NULL; break; }
+                        got += (uint64_t)k;
+                    }
+                    if (ud) { close(ufd); *size = (size_t)sb.st_size; return ud; }
+                }
+            }
+            close(ufd);
+        }
+    }
     if (link_dir) snprintf(p, sizeof p, "%s/%s", g_romfs_link, path);  // (the player's own romfs/ folder, in place)
     else if (link) snprintf(p, sizeof p, "%s", g_romfs_link);
     else snprintf(p, sizeof p, "%s.bin", g_romfs_dir ? g_romfs_dir : "extracted/romfs");
@@ -739,11 +758,14 @@ static Service *open_romfs_storage(void) {
         if (!romfs_virt) {
             uint64_t t0 = plat_now_ns();
             char why[256];
-            romfs_virt = romfs_virtual_open(g_romfs_link, why, sizeof why);
+            romfs_virt = (g_romfs_update_link && *g_romfs_update_link)
+                             ? romfs_virtual_open_layered(g_romfs_link, g_romfs_update_link, why, sizeof why)
+                             : romfs_virtual_open(g_romfs_link, why, sizeof why);
             if (!romfs_virt)
                 FATAL("The game files folder can't be read: %s. If it was moved or deleted, set up the game files again "
                       "(Settings > Files > Set up game files).\n", why);
-            LOG("[fs] game data from %s in place: %.1f GB, its index made in %llu ms\n", g_romfs_link,
+            LOG("[fs] game data from %s%s%s in place: %.1f GB, its index made in %llu ms\n", g_romfs_link,
+                g_romfs_update_link ? " + " : "", g_romfs_update_link ? g_romfs_update_link : "",
                 romfs_virtual_size(romfs_virt) / 1e9, (unsigned long long)((plat_now_ns() - t0) / 1000000));
         }
         romfs_fd = VIRT_FD;

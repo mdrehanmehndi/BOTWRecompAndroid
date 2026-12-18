@@ -204,6 +204,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeImportDone(int result);
     private static native void nativeImportDetail(String what);  // (a failure's cause, shown under it)
     private native String nativeBuildRomfs(String[] paths, long[] sizes);
+    private static native String nativeFindBaseForV190();
+    private static native boolean nativeCheckLayeredDirs(int version, String baseDir, String updDir);
+    private static native boolean nativeCheckMergedRomfs(int version, String basePath, String[] updPaths, String versionTxt);
+    private native String nativeMergeRomfs(String basePath, String[] updPaths, long[] updSizes);
     private static native boolean nativeCheckRomfs(int version, String[] paths, String versionTxt);
     private static native boolean nativeCheckRomfsImage(int version, int fd);  // (fd: closed by the native side)
     private static native String nativeImageLoose(int fd);
@@ -217,7 +221,8 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeSaveDone(int result, String detail);
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
-            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50, REQ_HOTFIX_SO = 0x4c51, REQ_GFX_MOD = 0x4c52;
+            REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50, REQ_HOTFIX_SO = 0x4c51, REQ_GFX_MOD = 0x4c52,
+            REQ_GAME_UPDATE = 0x4c53;
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private static native void nativeHotfixImported(int result, String detail);
     private static native String nativeReshadeDir();
@@ -903,10 +908,19 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         });
     }
 
-    // Game files used in place (Game Files > Game files: Use them in place): the native side reads the picked romfs/ by
-    // its path (runtime/services/fs.c, romfs.link), which Android allows only with the access to all files. Without it,
-    // the system's page for it opens and the setup waits for the folder to be chosen again.
-    public static void pickGameFolderInPlace() {
+    public static void pickGameUpdateFolder() {
+        importInPlace = false;
+        self.runOnUiThread(() -> {
+            try {
+                self.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_GAME_UPDATE);
+            } catch (Exception e) {
+                Log.e(TAG, "update folder picker: " + e);
+                nativeImportDone(1);
+            }
+        });
+    }
+
+    public static void requestAllFilesAccess() {
         if (android.os.Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
             self.runOnUiThread(() -> {
                 try {
@@ -916,11 +930,31 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                     self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
                 }
             });
+        }
+    }
+
+    // Game files used in place (Game Files > Game files: Use them in place): the native side reads the picked romfs/ by
+    // its path (runtime/services/fs.c, romfs.link), which Android allows only with the access to all files. Without it,
+    // the system's page for it opens and the setup waits for the folder to be chosen again.
+    public static void pickGameFolderInPlace() {
+        if (android.os.Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
+            requestAllFilesAccess();
             nativeImportDetail("Allow BOTWRecompAndroid to access all files (the page Android just opened), then choose the folder again");
             nativeImportDone(5);
             return;
         }
         pickGameFolder();
+        importInPlace = true;
+    }
+
+    public static void pickGameUpdateFolderInPlace() {
+        if (android.os.Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
+            requestAllFilesAccess();
+            nativeImportDetail("Allow BOTWRecompAndroid to access all files (the page Android just opened), then choose the folder again");
+            nativeImportDone(5);
+            return;
+        }
+        pickGameUpdateFolder();
         importInPlace = true;
     }
 
@@ -1004,6 +1038,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri tree = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (tree == null) nativeImportDone(1);
             else new Thread(() -> importGame(tree), "import").start();
+            return;
+        }
+        if (req == REQ_GAME_UPDATE) {
+            Uri tree = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (tree == null) nativeImportDone(1);
+            else new Thread(() -> importGameUpdate(tree), "import-update").start();
             return;
         }
         if (req == REQ_MOD) {
@@ -1717,7 +1757,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         if (anyRomfs || dir == exefs) return;
         for (Doc k : kids) {
             String n = k.name == null ? "" : k.name.toLowerCase();
-            if (n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nca") || n.endsWith(".nsz") || n.endsWith(".xcz")) packages = true;
+            if (n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nca") || n.endsWith(".nsz") || n.endsWith(".xcz") ||
+                n.endsWith(".zip") || n.equals("prod.keys") || n.endsWith(".keys"))
+                packages = true;
             if (k.dir && !"Pack".equals(k.name)) find(tree, k, depth + 1);
         }
     }
@@ -1920,6 +1962,171 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             result = 0;
         } catch (Exception e) {
             Log.e(TAG, "game files: " + e);
+            nativeImportDetail(e.getClass().getSimpleName() + (e.getMessage() != null ? ": " + e.getMessage() : ""));
+            result = 5;
+        }
+        nativeImportDone(result);
+    }
+
+    // Apply/layer an extracted BotW v1.9.0 update folder (exefs + romfs) on top of an installed Base (v1.0.0/v1.6.0/v1.8.2)
+    // into v190/extracted (merging into romfs.bin, or using dual-layer romfs.link + romfs.update.link when in-place).
+    private void importGameUpdate(Uri tree) {
+        int result;
+        nativeImportLooking();
+        try {
+            exefs = romfs = romfsImage = romfsImageDir = null;
+            preLib = preId = preGame = null;
+            listedTwice = 0;
+            searched = 0;
+            packages = false;
+            Doc root = new Doc();
+            root.id = DocumentsContract.getTreeDocumentId(tree);
+            root.dir = true;
+            find(tree, root, 0);
+            if (exefs == null || (romfs == null && romfsImage == null)) {
+                nativeImportDone(packages ? 3 : 2);
+                return;
+            }
+            Doc main = named(children(tree, exefs.id), "main");
+            byte[] head = new byte[0x48];
+            try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, main.id))) {
+                int got = 0;
+                for (int r; got < head.length && (r = in.read(head, got, head.length - got)) > 0; ) got += r;
+            }
+            int version = nativeGameVersion(head);
+            if (version != 190) {
+                String vs = version == 100 ? "v1.0.0" : version == 160 ? "v1.6.0" : version == 182 ? "v1.8.2" : "unknown version";
+                nativeImportDetail("Selected folder is BotW " + vs + ", not an extracted v1.9.0 update.");
+                nativeImportDone(7);
+                return;
+            }
+            if (romfs == null && romfsImage != null) {
+                // If user picked a full merged romfs.bin through this button, install it cleanly as full v1.9.0
+                importImage(tree, 190);
+                return;
+            }
+            romfsTree = tree;
+            romfsFiles.clear();
+            romfsPaths.clear();
+            listFiles(tree, romfs, "");
+            if (listedTwice > 0) Log.w(TAG, "the file provider listed " + listedTwice + " entries twice: once each kept");
+            int vt = romfsPaths.indexOf("System/Version.txt");
+            String versionTxt = vt >= 0 ? readText(tree, romfsFiles.get(vt)) : "";
+            String basePath = nativeFindBaseForV190();
+            if (basePath == null || basePath.isEmpty()) {
+                // If no Base exists yet, allow if this folder is actually a complete merged v1.9.0 dump
+                if (!nativeCheckRomfs(190, romfsPaths.toArray(new String[0]), versionTxt)) {
+                    romfsFiles.clear();
+                    romfsPaths.clear();
+                    nativeImportDetail("No Base game (v1.0.0, v1.6.0, or v1.8.2) found — select your Base game folder first, or select a fully merged v1.9.0 dump.");
+                    nativeImportDone(8);
+                    return;
+                }
+                long romfsBytes = 0;
+                for (Doc d : romfsFiles) romfsBytes = Math.addExact(romfsBytes, d.size);
+                String name = DocumentsContract.getTreeDocumentId(tree);
+                File games = new File(nativeImportBegin(name.substring(name.lastIndexOf(':') + 1), 190));
+                copied = reported = 0;
+                total = Math.addExact(romfsBytes, treeBytes(tree, exefs));
+                copyTree(tree, exefs, new File(games, "exefs"));
+                nativeImportProgress(copied, total);
+                if (importInPlace) {
+                    String at = documentPath(romfs.id);
+                    romfsFiles.clear();
+                    romfsPaths.clear();
+                    if (at == null || !new File(at, "System/Version.txt").canRead()) {
+                        nativeImportDetail("this folder can't be used in place (" + (at == null ? romfs.id : at) +
+                                "): choose Copy them, or a folder on the phone's storage");
+                        nativeImportDone(5);
+                        return;
+                    }
+                    try (OutputStream o = new FileOutputStream(new File(games, "romfs.link"))) {
+                        o.write((at + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    nativeImportDone(0);
+                    return;
+                }
+                long[] sizes = new long[romfsFiles.size()];
+                for (int i = 0; i < sizes.length; i++) sizes[i] = romfsFiles.get(i).size;
+                romfsOpenError = null;
+                String failed;
+                try {
+                    failed = nativeBuildRomfs(romfsPaths.toArray(new String[0]), sizes);
+                } finally {
+                    closeRomfsClient();
+                }
+                romfsFiles.clear();
+                romfsPaths.clear();
+                if (failed != null) {
+                    if (romfsOpenError != null) nativeImportDetail(failed + " - " + romfsOpenError);
+                    nativeImportDone(5);
+                    return;
+                }
+                nativeImportDone(0);
+                return;
+            }
+            String updAt = importInPlace ? documentPath(romfs.id) : null;
+            boolean layeredInPlace = importInPlace && new File(basePath).isDirectory() && updAt != null &&
+                                     new File(updAt).isDirectory() && new File(updAt, "Pack").isDirectory();
+            if (layeredInPlace) {
+                if (!nativeCheckLayeredDirs(190, basePath, updAt)) {
+                    romfsFiles.clear();
+                    romfsPaths.clear();
+                    nativeImportDone(6);
+                    return;
+                }
+                String name = DocumentsContract.getTreeDocumentId(tree);
+                File games = new File(nativeImportBegin(name.substring(name.lastIndexOf(':') + 1), 190));
+                copied = reported = 0;
+                total = treeBytes(tree, exefs);
+                copyTree(tree, exefs, new File(games, "exefs"));
+                nativeImportProgress(copied, total);
+                try (OutputStream o = new FileOutputStream(new File(games, "romfs.link"))) {
+                    o.write((basePath + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                try (OutputStream o = new FileOutputStream(new File(games, "romfs.update.link"))) {
+                    o.write((updAt + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                romfsFiles.clear();
+                romfsPaths.clear();
+                Log.i(TAG, "game data layered in place: base=" + basePath + " update=" + updAt);
+                nativeImportDone(0);
+                return;
+            }
+            if (!nativeCheckMergedRomfs(190, basePath, romfsPaths.toArray(new String[0]), versionTxt)) {
+                romfsFiles.clear();
+                romfsPaths.clear();
+                nativeImportDone(6);
+                return;
+            }
+            long updBytes = 0;
+            for (Doc d : romfsFiles) updBytes = Math.addExact(updBytes, d.size);
+            String name = DocumentsContract.getTreeDocumentId(tree);
+            File games = new File(nativeImportBegin(name.substring(name.lastIndexOf(':') + 1), 190));
+            copied = reported = 0;
+            total = Math.addExact(updBytes, treeBytes(tree, exefs));
+            copyTree(tree, exefs, new File(games, "exefs"));
+            nativeImportProgress(copied, total);
+            long[] sizes = new long[romfsFiles.size()];
+            for (int i = 0; i < sizes.length; i++) sizes[i] = romfsFiles.get(i).size;
+            romfsOpenError = null;
+            String failed;
+            try {
+                failed = nativeMergeRomfs(basePath, romfsPaths.toArray(new String[0]), sizes);
+            } finally {
+                closeRomfsClient();
+            }
+            romfsFiles.clear();
+            romfsPaths.clear();
+            if (failed != null) {
+                if (romfsOpenError != null) nativeImportDetail(failed + " - " + romfsOpenError);
+                Log.e(TAG, "merged v1.9.0 image: " + failed);
+                nativeImportDone(5);
+                return;
+            }
+            result = 0;
+        } catch (Exception e) {
+            Log.e(TAG, "v1.9.0 update files: " + e);
             nativeImportDetail(e.getClass().getSimpleName() + (e.getMessage() != null ? ": " + e.getMessage() : ""));
             result = 5;
         }
