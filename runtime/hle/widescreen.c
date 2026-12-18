@@ -141,6 +141,7 @@ static pthread_mutex_t vert_mu = PTHREAD_MUTEX_INITIALIZER;
 static VertProj seen_vert[VERT_SLOTS];
 static float seen_vert_zoom[VERT_SLOTS];
 static float seen_vert_fov[VERT_SLOTS];
+static bool seen_vert_is_169[VERT_SLOTS];
 static uint64_t vert_tick;
 static int vert_count;
 static _Atomic bool vert_used;
@@ -198,6 +199,7 @@ RT_ON_RESET(widescreen_reset) {
     for (int i = 0; i < VERT_SLOTS; i++) {
         seen_vert_zoom[i] = 1.0f;
         seen_vert_fov[i] = 1.0f;
+        seen_vert_is_169[i] = false;
     }
     vert_tick = 0;
     vert_count = 0;
@@ -278,6 +280,7 @@ void rt_persp_update(uint64_t proj) {
                 seen_vert[i].proj = 0;
                 seen_vert_zoom[i] = 1.0f;
                 seen_vert_fov[i] = 1.0f;
+                seen_vert_is_169[i] = false;
                 if (vert_count > 0) vert_count--;
                 if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
                 break;
@@ -320,8 +323,7 @@ void rt_persp_update(uint64_t proj) {
         }
         bool tracked_wide = (idx >= 0) && reshaped &&
                             (fabsf(p[6] - 16.0f / 9.0f * shape) < 0.002f ||
-                             fabsf(p[6] - seen_vert[idx].scaled_aspect) < 0.002f) &&
-                            (is169 || fabsf(seen_vert[idx].scaled_aspect - 16.0f / 9.0f * shape) < 0.002f);
+                             (seen_vert_is_169[idx] && fabsf(p[6] - seen_vert[idx].scaled_aspect) < 0.002f));
         if (tracked_wide) want_aspect = 16.0f / 9.0f * shape;
         bool uw_already_wide = (idx < 0) && reshaped && is_16_9(p[6] / shape);
         bool is_target_169 = is169 || tracked_wide || uw_already_wide;
@@ -360,6 +362,7 @@ void rt_persp_update(uint64_t proj) {
                     seen_vert[idx].proj = 0;
                     seen_vert_zoom[idx] = 1.0f;
                     seen_vert_fov[idx] = 1.0f;
+                    seen_vert_is_169[idx] = false;
                     if (vert_count > 0) vert_count--;
                     if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
                 }
@@ -369,6 +372,7 @@ void rt_persp_update(uint64_t proj) {
                 seen_vert[idx].proj = 0;
                 seen_vert_zoom[idx] = 1.0f;
                 seen_vert_fov[idx] = 1.0f;
+                seen_vert_is_169[idx] = false;
                 if (vert_count > 0) vert_count--;
                 if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
             }
@@ -414,6 +418,7 @@ void rt_persp_update(uint64_t proj) {
         seen_vert[idx] = (VertProj){proj, ++vert_tick, nz, fz, orig_fovy, sin_new, cos_new, tan_new, want_aspect};
         seen_vert_zoom[idx] = map3d_z;
         seen_vert_fov[idx] = fov_mul;
+        seen_vert_is_169[idx] = is_target_169;
         atomic_store_explicit(&vert_used, true, memory_order_release);
         bool do_log = ENV("LARECOMP_LOG_ASPECT") && log_vert_n < 20 && (++log_vert_n, true);
         pthread_mutex_unlock(&vert_mu);

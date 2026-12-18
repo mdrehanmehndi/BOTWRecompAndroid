@@ -72,12 +72,14 @@ int rt_coop_lookat(uint64_t cam, uint64_t dst) { (void)cam; (void)dst; return 0;
 void rt_coop_persp(uint64_t proj) { (void)proj; }  // (runtime/coop_looks.inc: names over heads)
 
 static float from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
-static void eqf(float a, float b) {
-    if (!(fabsf(a - b) < 0.0005f)) { fprintf(stderr, "eqf fail: %.6f != %.6f\n", a, b); assert(0); }
+static void eqf_at(int line, float a, float b) {
+    if (!(fabsf(a - b) < 0.0005f)) { fprintf(stderr, "eqf fail at line %d: %.6f != %.6f\n", line, a, b); assert(0); }
 }
-static void eqd(double a, double b) {
-    if (!(fabs(a - b) < 0.0005)) { fprintf(stderr, "eqd fail: %.6f != %.6f\n", a, b); assert(0); }
+#define eqf(a, b) eqf_at(__LINE__, (a), (b))
+static void eqd_at(int line, double a, double b) {
+    if (!(fabs(a - b) < 0.0005)) { fprintf(stderr, "eqd fail at line %d: %.6f != %.6f\n", line, a, b); assert(0); }
 }
+#define eqd(a, b) eqd_at(__LINE__, (a), (b))
 '''
 
 UI_STUBS = r'''
