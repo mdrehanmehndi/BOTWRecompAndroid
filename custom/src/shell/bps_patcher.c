@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "paths.h"
 #include "rt.h"
 
 extern int g_game_version;
