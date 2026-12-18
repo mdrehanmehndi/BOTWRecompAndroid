@@ -612,6 +612,25 @@ static void tab_display(void) {
     if (g_settings.aspect != ASPECT_ORIGINAL)
         opt_toggle("Center world map at 16:9", &g_settings.center_world_map, false,
                    "Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.");
+    {
+        int fov_pct = (int)roundf(g_settings.camera_fov * 100.0f);
+        if (fov_pct < 85) fov_pct = 85;
+        if (fov_pct > 135) fov_pct = 135;
+        fov_pct = ((fov_pct + 2) / 5) * 5;
+        if (opt_int("Camera FOV", &fov_pct, 85, 135, 5, 100, "%d%%",
+                    "Scales the in-game 3D camera Field of View (85% to 135%; 100% is the game's default). "
+                    "Lower values zoom in slightly; higher values widen your view. HUD, menus, and maps stay untouched. Applies at once."))
+            g_settings.camera_fov = (float)fov_pct / 100.0f;
+        if (fov_pct != 100) {
+            opt_indent(1);
+            if (opt_action("Reset Camera FOV", "100% (Default)",
+                           "Restores Camera FOV back to the vanilla 100% default.")) {
+                g_settings.camera_fov = 1.0f;
+                settings_save();
+            }
+            opt_indent(-1);
+        }
+    }
 #ifndef __ANDROID__  // (Android: always the whole screen)
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {

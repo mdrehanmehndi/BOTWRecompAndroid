@@ -154,6 +154,28 @@ typedef struct {
 static pthread_mutex_t vert_mu = PTHREAD_MUTEX_INITIALIZER;
 static VertProj seen_vert[VERT_SLOTS];
 static float seen_vert_zoom[VERT_SLOTS];
+static float seen_vert_fov[VERT_SLOTS];
+#define CAMERA_FOV_MAX_HALF 1.04719755f  // 60 deg half = 120 deg max vertical FOV when user Camera FOV is active
+
+static float camera_fov_setting(void) {
+    float f = g_settings.camera_fov;
+    if (!isfinite(f) || f <= 0.0f) return 1.0f;
+    if (f < 0.85f) f = 0.85f;
+    if (f > 1.35f) f = 1.35f;
+    return fabsf(f - 1.0f) <= 0.002f ? 1.0f : f;
+}
+
+static bool fov_scene_active(bool map3d_open) {
+    if (map3d_open) return false;
+    extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+    extern uint32_t framepace_pause_mask(void);
+    extern bool framepace_on_title(void);
+    if (framepace_on_title()) return false;
+    uint32_t pmask = framepace_pause_mask();
+    if (pmask != 0u && pmask != 4u) return false;
+    uint64_t seen = vk_scene_frame(), now = renderer_present_count();
+    return seen && (now <= seen || now - seen < 20);
+}
 static _Atomic float g_map3d_zoom = 1.0f;
 void widescreen_set_map3d_zoom(float z) {
     if (!isfinite(z) || z < 0.70f) z = 0.70f;
@@ -197,6 +219,10 @@ RT_ON_RESET(widescreen_reset) {
     atomic_store_explicit(&pause_inv_frame, 0, memory_order_release);
     pthread_mutex_lock(&vert_mu);
     memset(seen_vert, 0, sizeof seen_vert);
+    for (int i = 0; i < VERT_SLOTS; i++) {
+        seen_vert_zoom[i] = 1.0f;
+        seen_vert_fov[i] = 1.0f;
+    }
     vert_tick = 0;
     vert_count = 0;
     memset(log_seen, 0, sizeof log_seen);
@@ -251,11 +277,13 @@ void rt_persp_update(uint64_t proj) {
     if (!isfinite(map3d_z) || map3d_z < 0.70f) map3d_z = 0.70f;
     if (map3d_z > map3d_max) map3d_z = map3d_max;
     bool map3d_zooming = fabsf(map3d_z - 1.0f) > 0.002f;
+    float fov_user = fov_scene_active(map3d_open) ? camera_fov_setting() : 1.0f;
+    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
     bool do_vert = ws_ok && shape_vert_plus(shape);
     bool reshaped = ws_ok && shape_reshaped(shape);
     float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)
 
-    if (!do_vert && !map3d_zooming && atomic_load_explicit(&vert_used, memory_order_acquire)) {
+    if (!do_vert && !map3d_zooming && !fov_active && atomic_load_explicit(&vert_used, memory_order_acquire)) {
         pthread_mutex_lock(&vert_mu);
         for (int i = 0; i < VERT_SLOTS; i++) {
             if (seen_vert[i].proj == proj) {
@@ -273,6 +301,7 @@ void rt_persp_update(uint64_t proj) {
                     p[6] = 16.0f / 9.0f;
                 seen_vert[i].proj = 0;
                 seen_vert_zoom[i] = 1.0f;
+                seen_vert_fov[i] = 1.0f;
                 if (vert_count > 0) vert_count--;
                 if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
                 break;
@@ -280,7 +309,7 @@ void rt_persp_update(uint64_t proj) {
         }
         pthread_mutex_unlock(&vert_mu);
     }
-    if (!reshaped && !map3d_zooming) return;
+    if (!reshaped && !map3d_zooming && !fov_active) return;
     if (ENV("LARECOMP_LOG_ASPECT")) {  // (each projection rebuilt, once: near, far, fovy, aspect)
         bool log_new = false;
         float nz = 0, fz = 0, deg = 0, asp = 0;
@@ -299,7 +328,7 @@ void rt_persp_update(uint64_t proj) {
                 (unsigned long long)renderer_present_count(), (unsigned long long)proj, nz, fz, deg, asp);
         }
     }
-    if (do_vert || map3d_zooming) {
+    if (do_vert || map3d_zooming || fov_active) {
         bool is169 = is_16_9(p[6]);
         float want_aspect = (reshaped && is169) ? (16.0f / 9.0f * shape) : p[6];
         pthread_mutex_lock(&vert_mu);
@@ -312,21 +341,27 @@ void rt_persp_update(uint64_t proj) {
                              fabsf(p[6] - seen_vert[idx].scaled_aspect) < 0.002f) &&
                             (is169 || fabsf(seen_vert[idx].scaled_aspect - 16.0f / 9.0f * shape) < 0.002f);
         if (tracked_wide) want_aspect = 16.0f / 9.0f * shape;
+        bool uw_already_wide = (idx < 0) && reshaped && shape > 1.001f && is_16_9(p[6] / shape);
+        bool is_target_169 = is169 || tracked_wide || uw_already_wide;
+        float fov_mul = (fov_active && is_target_169) ? fov_user : 1.0f;
         float orig_fovy = p[2];
         bool apply = false;
         if (map3d_zooming) {
             bool same_zoom = (idx >= 0) && fabsf(seen_vert_zoom[idx] - map3d_z) < 0.001f;
-            bool trig_ok = (idx >= 0) && same_zoom && trig_scaled_match(&seen_vert[idx], p) &&
+            bool same_fov = (idx >= 0) && fabsf(seen_vert_fov[idx] - 1.0f) < 0.001f;
+            bool trig_ok = (idx >= 0) && same_zoom && same_fov && trig_scaled_match(&seen_vert[idx], p) &&
                            fabsf(p[2] - seen_vert[idx].orig_fovy) <= 1e-4f &&
                            fabsf(p[6] - want_aspect) < 0.002f;
             apply = !trig_ok;
-        } else if (is169) {
+        } else if (is169 || uw_already_wide) {
             apply = true;
         } else if (idx >= 0) {
             bool same_zoom = fabsf(seen_vert_zoom[idx] - 1.0f) < 0.001f;
+            bool same_fov = fabsf(seen_vert_fov[idx] - fov_mul) < 0.001f;
             if (fabsf(p[6] - want_aspect) < 0.002f) {
                 bool same_nf = seen_vert[idx].near_z == p[0] && seen_vert[idx].far_z == p[1];
-                bool trig_ok = same_zoom && trig_scaled_match(&seen_vert[idx], p) && fabsf(p[2] - seen_vert[idx].orig_fovy) <= 1e-4f;
+                bool trig_ok = same_zoom && same_fov && trig_scaled_match(&seen_vert[idx], p) &&
+                               fabsf(p[2] - seen_vert[idx].orig_fovy) <= 1e-4f;
                 if (same_nf && !trig_ok) {
                     apply = true;
                 } else if (trig_ok) {
@@ -336,6 +371,7 @@ void rt_persp_update(uint64_t proj) {
                 } else {
                     seen_vert[idx].proj = 0;
                     seen_vert_zoom[idx] = 1.0f;
+                    seen_vert_fov[idx] = 1.0f;
                     if (vert_count > 0) vert_count--;
                     if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
                 }
@@ -344,6 +380,7 @@ void rt_persp_update(uint64_t proj) {
             } else {
                 seen_vert[idx].proj = 0;
                 seen_vert_zoom[idx] = 1.0f;
+                seen_vert_fov[idx] = 1.0f;
                 if (vert_count > 0) vert_count--;
                 if (vert_count == 0) atomic_store_explicit(&vert_used, false, memory_order_release);
             }
@@ -353,10 +390,11 @@ void rt_persp_update(uint64_t proj) {
             return;
         }
         float vert_div = (do_vert && (is169 || tracked_wide)) ? shape : 1.0f;
-        float tan_new = tanf(orig_fovy * 0.5f) / (vert_div * map3d_z);
+        float tan_new = (tanf(orig_fovy * 0.5f) * fov_mul) / (vert_div * map3d_z);
         float half_new = atanf(tan_new);
-        if (half_new > 1.49f) {
-            half_new = 1.49f;
+        float half_max = (fov_mul > 1.0f) ? CAMERA_FOV_MAX_HALF : 1.49f;
+        if (half_new > half_max) {
+            half_new = half_max;
             tan_new = tanf(half_new);
         }
         float sin_new = sinf(half_new);
@@ -368,7 +406,7 @@ void rt_persp_update(uint64_t proj) {
         p[4] = cos_new;
         p[5] = tan_new;
         p[6] = want_aspect;
-        if (reshaped && (is169 || tracked_wide)) atomic_store_explicit(&g_widened, true, memory_order_release);
+        if (reshaped && is_target_169) atomic_store_explicit(&g_widened, true, memory_order_release);
         if (idx < 0) {
             int free_idx = -1, lru_idx = 0;
             uint64_t lru_tick = UINT64_MAX;
@@ -381,6 +419,7 @@ void rt_persp_update(uint64_t proj) {
         }
         seen_vert[idx] = (VertProj){proj, ++vert_tick, nz, fz, orig_fovy, sin_new, cos_new, tan_new, want_aspect};
         seen_vert_zoom[idx] = map3d_z;
+        seen_vert_fov[idx] = fov_mul;
         atomic_store_explicit(&vert_used, true, memory_order_release);
         bool do_log = ENV("LARECOMP_LOG_ASPECT") && log_vert_n < 20 && (++log_vert_n, true);
         pthread_mutex_unlock(&vert_mu);
@@ -434,7 +473,15 @@ uint32_t rt_persp_aspect(uint64_t proj) {
 // subclasses keep orig_s0.
 uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     float shape = load_shape();
-    if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;
+    bool ws_ok = widescreen_allowed();
+    bool do_vert = ws_ok && shape_vert_plus(shape);
+    extern bool framepace_screen_active_190(int);
+    bool map3d_open = g_game_version >= 190 && framepace_screen_active_190(34) && framepace_screen_active_190(44);
+    float fov_user = fov_scene_active(map3d_open) ? camera_fov_setting() : 1.0f;
+    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
+    if (!fov_active) {
+        if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;
+    }
     if (!proj) return orig_s0;
     uintptr_t vt_obj = 0;
     memcpy(&vt_obj, (const void *)(uintptr_t)proj, sizeof vt_obj);
@@ -443,12 +490,18 @@ uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     memcpy(&fovy, &orig_s0, 4);
     if (!isfinite(fovy) || fovy <= 0.01f || fovy >= 3.0f) return orig_s0;
     const float *p = (const float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect
+    float eff_shape = ws_ok ? shape : 1.0f;
+    float vert_div = do_vert ? eff_shape : 1.0f;
     if (is_16_9(p[6])) {
-        float half = atanf(tanf(fovy * 0.5f) / shape);
-        if (half > 1.49f) half = 1.49f;
+        float half = atanf((tanf(fovy * 0.5f) * fov_user) / vert_div);
+        float half_max = (fov_user > 1.0f) ? CAMERA_FOV_MAX_HALF : 1.49f;
+        if (half > half_max) half = half_max;
         fovy = 2.0f * half;
-    } else if (is_16_9(p[6] / shape) && isfinite(p[5]) && p[5] > 0.0f && fabsf(p[5] - tanf(fovy * 0.5f)) > 1e-4f) {
-        float eff = 2.0f * atanf(p[5]);
+    } else if (ws_ok && shape_reshaped(eff_shape) && is_16_9(p[6] / eff_shape) &&
+               isfinite(p[5]) && p[5] > 0.0f && fabsf(p[5] - tanf(fovy * 0.5f)) > 1e-4f) {
+        float half = atanf(p[5]);
+        if (fov_user > 1.0f && half > CAMERA_FOV_MAX_HALF) half = CAMERA_FOV_MAX_HALF;
+        float eff = 2.0f * half;
         if (isfinite(eff) && eff > 0.01f && eff < 3.0f) fovy = eff;
     }
     uint32_t u;

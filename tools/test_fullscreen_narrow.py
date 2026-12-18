@@ -33,13 +33,14 @@ enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
 enum { OUT_AUTO = 0 };
 
-static struct { int aspect, res_mode, out_lines; bool center_world_map; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false};
+static struct { int aspect, res_mode, out_lines; bool center_world_map; float camera_fov; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false, 1.0f};
 static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
 static uint64_t frame = 100, scene = 100;
 
 bool framepace_on_title(void) { return title; }
 bool framepace_in_menu(void) { return menu; }
+uint32_t framepace_pause_mask(void) { return 0; }
 bool framepace_on(void) { return true; }
 int framepace_target(void) { return 30; }
 int fps_mode_now(void) { return 1; }

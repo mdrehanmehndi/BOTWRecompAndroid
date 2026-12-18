@@ -42,6 +42,7 @@ typedef struct {
                          // screens, Android's default) - nvn/output_scale.c
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
+    float camera_fov;    // Video > Display: 3D camera FOV multiplier (0.85..1.35; 1.00 = vanilla)
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)
     float volume;        // master volume, 1 = 100%

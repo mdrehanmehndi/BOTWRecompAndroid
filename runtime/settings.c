@@ -35,6 +35,7 @@ Settings g_settings = {
     .center_world_map = false,
     .fullscreen = false,
     .color_saturation = 1.0f, .color_contrast = 1.0f, .color_brightness = 1.0f,
+    .camera_fov = 1.0f,
     .volume = 1.0f,
     .music_volume = 100,
     .effects_volume = 100,
@@ -251,6 +252,7 @@ void settings_reset_defaults(void) {
     g_settings.color_saturation = d->color_saturation;
     g_settings.color_contrast = d->color_contrast;
     g_settings.color_brightness = d->color_brightness;
+    g_settings.camera_fov = d->camera_fov;
     g_settings.shadows = d->shadows;
     g_settings.volume = d->volume;
     g_settings.music_volume = d->music_volume;
@@ -321,6 +323,7 @@ void settings_load(void) {
         else if (!strcmp(key, "color_saturation")) g_settings.color_saturation = (float)atof(val);
         else if (!strcmp(key, "color_contrast")) g_settings.color_contrast = (float)atof(val);
         else if (!strcmp(key, "color_brightness")) g_settings.color_brightness = (float)atof(val);
+        else if (!strcmp(key, "camera_fov")) g_settings.camera_fov = (float)atof(val);
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "music_volume")) g_settings.music_volume = atoi(val);
         else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = atoi(val);
@@ -470,6 +473,7 @@ void settings_load(void) {
     g_settings.color_saturation = CLAMPF(g_settings.color_saturation, 0.5f, 1.5f);
     g_settings.color_contrast = CLAMPF(g_settings.color_contrast, 0.8f, 1.3f);
     g_settings.color_brightness = CLAMPF(g_settings.color_brightness, 0.8f, 1.2f);
+    g_settings.camera_fov = CLAMPF(g_settings.camera_fov, 0.85f, 1.35f);
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
     g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
@@ -557,6 +561,7 @@ static void settings_save_locked(void) {
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
     fprintf(f, "color_saturation = %.2f\ncolor_contrast = %.2f\ncolor_brightness = %.2f\n", g_settings.color_saturation, g_settings.color_contrast, g_settings.color_brightness);
+    fprintf(f, "camera_fov = %.2f\n", g_settings.camera_fov);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
