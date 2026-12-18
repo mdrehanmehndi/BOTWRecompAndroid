@@ -17,6 +17,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Run widescreen & camera host unit tests
+        run: python3 tools/test_fullscreen_narrow.py
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -50,9 +53,6 @@ jobs:
           if [ ! -f android/deps/out/gen/zig/libzig.so ] || [ ! -f android/deps/out/gen/lib/libpymain.so ]; then
             bash android/deps/build_gen_deps.sh
           fi
-
-      - name: Run widescreen & camera host unit tests
-        run: python3 tools/test_fullscreen_narrow.py
 
       - name: Decode persistent release keystore
         run: |

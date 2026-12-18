@@ -29,8 +29,9 @@ PRELUDE = r'''
 #define ENV(s) getenv(s)  // (as runtime/hle.h: the value, or NULL)
 #define LOG(...) ((void)(0 && printf(__VA_ARGS__)))
 #define RT_ON_RESET(name) static void name(void)
-#define GUEST_LO 0ull
-#define GUEST_HI 0ull
+static uint64_t g_guest_lo = 0ull, g_guest_hi = 0ull;
+#define GUEST_LO g_guest_lo
+#define GUEST_HI g_guest_hi
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
@@ -153,6 +154,8 @@ static VkRect2D run_scissor_blocks(void) {
     int w = (int)pass_w, h = (int)pass_h;
     int x = st.scissor[0][0], y = st.scissor[0][1], sw = st.scissor[0][2], sh = st.scissor[0][3];
     float sx = vp_sx, sy = vp_sy, ox = vp_ox, oy = vp_oy;
+    bool has_orig_l = false;
+    float orig_lx = 0.0f, orig_ly = 0.0f;
 '''
 
 MAIN = r'''
