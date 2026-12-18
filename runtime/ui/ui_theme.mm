@@ -19,6 +19,7 @@
 
 #include "i18n.h"
 #include "botw_font.h"
+#include "option_rows.h"
 #include "../paths.h"
 
 #ifdef __ANDROID__
@@ -707,8 +708,7 @@ bool button(const char *label, ButtonKind kind, Icon ic, bool icon_after, bool d
     bool foc = nav_focused(), held = ImGui::IsItemActive() && !disabled;
     bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse && !disabled;
     ImGui::EndDisabled();
-    extern bool opt_touch_scroll_active(void);
-    bool scroll_cancel = opt_touch_scroll_active();
+    bool scroll_cancel = ::opt_touch_scroll_active();
     if (scroll_cancel) clicked = false;
     press_ripple_update(bid, held, clicked, scroll_cancel, ImGui::GetIO().MousePos);
 
