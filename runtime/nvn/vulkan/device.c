@@ -28,7 +28,7 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 
-static _Atomic unsigned int g_vk_surf_w, g_vk_surf_h;
+static unsigned int g_vk_surf_w, g_vk_surf_h;
 float vk_swapchain_aspect(void) {
     unsigned int w = __atomic_load_n(&g_vk_surf_w, __ATOMIC_RELAXED);
     unsigned int h = __atomic_load_n(&g_vk_surf_h, __ATOMIC_RELAXED);

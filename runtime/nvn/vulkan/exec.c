@@ -3327,7 +3327,7 @@ static VkRect2D scissor_rect(void) {
         // never shows (a black box right of the inventory's item description, the pages sliding in and out). The panes
         // as wide as the layout (the bars across the top and bottom) and the pictures of the world reach past it
         // (g_off_layout, draw_)
-        extern bool widescreen_ui_centred(void), widescreen_in_menu(void);
+        extern bool widescreen_ui_centred(void), widescreen_in_menu(void), widescreen_cropped(void);
         extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void), widescreen_is_inventory_tab(void);
         extern bool framepace_paused(void), framepace_screen_visible_190(int), framepace_screen_active_190(int), native_pause_tab_settled(void);
         extern int dt_native_get_pause_tab(void);
