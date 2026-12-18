@@ -2646,7 +2646,11 @@ static bool setup_modal_draw(const std::string &status, bool busy, bool *out_sta
                      "%s", tr("Step 1: Select your Base folder (v1.0.0-v1.8.2). Step 2: Add your extracted v1.9.0 Update folder."));
 
         ImFont *sf = font(F_SESSION);
-        float fsz = 12.0f * EM * k;
+        float fsz;
+        {
+            SizeOverride so(12.0f);
+            fsz = size(F_SESSION);
+        }
         ImVec2 sp = ImGui::GetCursorScreenPos();
         ImGui::PushFont(sf);
         ImGui::SetWindowFontScale(fsz / (sf->FontSize * ImGui::GetIO().FontGlobalScale));
@@ -2938,7 +2942,11 @@ static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *pag
     float pill_h = 28 * k;
     float warn_h = 0;
     ImFont *note_font = font(F_SESSION);
-    float note_fsz = 12.5f * EM * k;
+    float note_fsz;
+    {
+        SizeOverride so(12.5f);
+        note_fsz = size(F_SESSION);
+    }
     if (!warn_note.empty()) {
         warn_h = note_font->CalcTextSizeA(note_fsz, FLT_MAX, inner_w - 4 * k, warn_note.c_str()).y + 10 * k;
     }
