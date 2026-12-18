@@ -4,7 +4,9 @@
 #include <stddef.h>
 
 #include "custom_settings.h"
+extern "C" {
 #include "settings.h"
+}
 #include "ui/option_rows.h"
 
 void custom_menu_draw_aspect_controls(void) {
