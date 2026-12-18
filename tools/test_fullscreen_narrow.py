@@ -40,6 +40,7 @@ enum { OUT_AUTO = 0 };
 static struct { int aspect, res_mode, out_lines; bool center_world_map; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false};
 static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
+static bool mock_hud_on = true, mock_talk = false;
 static uint64_t frame = 100, scene = 100;
 
 bool framepace_on_title(void) { return title; }
@@ -48,8 +49,8 @@ bool framepace_paused(void) { return menu; }
 uint32_t framepace_pause_mask(void) { return menu ? 1u : 0u; }
 bool framepace_is_movie_state(void) { return false; }
 bool framepace_fade_active_190(void) { return false; }
-bool framepace_hud_active_190(void) { return !menu && !title; }
-bool framepace_screen_active_190(int sid) { return sid == 44 && menu; }
+bool framepace_hud_active_190(void) { return mock_hud_on && !menu && !title; }
+bool framepace_screen_active_190(int sid) { return (sid == 44 && menu) || (sid == 17 && mock_talk); }
 bool framepace_screen_visible_190(int sid) { (void)sid; return false; }
 bool framepace_map_screen_active_190(void) { return false; }
 int framepace_slate_tab_190(void) { return -1; }
@@ -462,10 +463,10 @@ int main(int argc, char **argv) {
     eqf(mx, 2310.0f); eqf(my, 230.0f); eqf(mr, 210.0f);
     touch = false;
 
-    /* Suppress anchors during scope, band, talk, menu */
-    widescreen_scope_seen(); eqf(widescreen_hud_anchor(-574, 320), 0.0f); frame += 4;
-    widescreen_band_seen();  eqf(widescreen_hud_anchor(-574, 320), 0.0f); frame += 4;
-    widescreen_talk_seen();  eqf(widescreen_hud_anchor(-574, 320), 0.0f); frame += 4;
+    /* v1.9.0 fullscreen scope anchors perimeter top edge; band, talk (SID 17), and menu suppress anchors */
+    widescreen_scope_seen(); eqf(widescreen_hud_anchor(-574, 320), 40.0f); eqf(widescreen_hud_anchor(-574, 100), 0.0f); frame += 4;
+    mock_hud_on = false; widescreen_band_seen(); eqf(widescreen_hud_anchor(-574, 320), 0.0f); mock_hud_on = true; frame += 4;
+    mock_talk = true; widescreen_talk_seen(); eqf(widescreen_hud_anchor(-574, 320), 0.0f); mock_talk = false; frame += 4;
     menu = true; eqf(widescreen_hud_anchor(-574, 320), 0.0f); menu = false; frame += 31; scene = frame;
 
     /* LARECOMP_NO_SCOPE_BARS=1 keeps widescreen_cropped() false during scope */
