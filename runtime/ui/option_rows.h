@@ -17,6 +17,8 @@ void opt_begin(const char *id, float scale);
 void opt_page(const char *title, const char *subtitle, const char *tag = NULL);
 // A section: its title in small gold capitals, then a panel its rows go in (until the next section or opt_end)
 void opt_section(const char *title);
+// Same as opt_section, with a muted subtitle line directly under the section title
+void opt_section_sub(const char *title, const char *subtitle);
 // Closes the panel the rows were going in (before free content: notices, buttons, room lists)
 void opt_group_end(void);
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc);

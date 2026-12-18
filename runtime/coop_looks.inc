@@ -47,6 +47,8 @@ static volatile uint64_t world_proj;  // the world camera's projection object (f
 // eye at +0x38, look point at +0x44, up at +0x50. Every camera passes here; of the view cameras (eye off the origin,
 // up near +y) the one nearest our Link is kept each frame.
 void rt_coop_lookat(uint64_t cam) {
+    extern void widescreen_camera_lookat(uint64_t cam);
+    widescreen_camera_lookat(cam);
     if (!in_window(cam)) return;
     float f[9];
     memcpy(f, (const void *)(uintptr_t)(cam + 0x38), sizeof f);

@@ -22,6 +22,18 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
 enum { AA_OFF = 0, AA_SMAA = 1, AA_FXAA = 2 };
+enum {
+    CAM_PRESET_CUSTOM = 0,
+    CAM_PRESET_VANILLA = 1,
+    CAM_PRESET_OTS = 2,
+    CAM_PRESET_CLOSE_CINEMATIC = 3,
+    CAM_PRESET_WIDE_ACTION = 4,
+    CAM_PRESET_ULTRA_EXPLORE = 5,
+    CAM_PRESET_COUNT = 6
+};
+enum { CAM_BOW_VANILLA = 0, CAM_BOW_KEEP = 1, CAM_BOW_TIGHTER = 2, CAM_BOW_COUNT = 3 };
+enum { CAM_DYN_OFF = 0, CAM_DYN_SUBTLE = 1, CAM_DYN_STRONG = 2, CAM_DYN_COUNT = 3 };
+enum { CAM_CUTSCENE_VANILLA = 0, CAM_CUTSCENE_CUSTOM = 1, CAM_CUTSCENE_COUNT = 2 };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
 // host locale ($LC_ALL / $LC_MESSAGES / $LANG); the rest are the codes of the languages the game has text for.
@@ -42,7 +54,14 @@ typedef struct {
                          // screens, Android's default) - nvn/output_scale.c
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
-    float camera_fov;    // Video > Display: 3D camera FOV multiplier (0.85..1.35; 1.00 = vanilla)
+    int camera_preset;     // Video > Camera & POV: CAM_PRESET_* (0=Custom, 1=Vanilla, 2=OTS, 3=Close, 4=Wide, 5=Ultra)
+    float camera_fov;      // 3D camera FOV multiplier (0.75..1.55; 1.00 = vanilla)
+    float camera_dist;     // third-person camera distance multiplier (0.45..1.60; 1.00 = vanilla)
+    float camera_shoulder; // third-person horizontal right-vector offset (-1.00..+1.00; 0.00 = centered)
+    float camera_height;   // third-person vertical framing offset (-0.30..+0.40; 0.00 = vanilla)
+    int camera_bow_fov;    // CAM_BOW_*: 0=Vanilla Zoom, 1=Keep Custom FOV, 2=Tighter Zoom
+    int camera_dyn_fov;    // CAM_DYN_*: 0=Off, 1=Subtle (+6%), 2=Strong (+14%)
+    int camera_cutscene_fov;  // CAM_CUTSCENE_*: 0=Vanilla (Recommended), 1=Apply Custom FOV
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)
     float volume;        // master volume, 1 = 100%
@@ -173,6 +192,10 @@ void settings_set_pad_gyro_axes(int val);
 // The menu's RESTORE DEFAULTS: the Video and Audio options back to the defaults (the language, the controls, the touch
 // layout, mods and the one-time questions stay)
 void settings_reset_defaults(void);
+// Camera & POV preset/sync/reset helpers (runtime/settings.c)
+void settings_camera_apply_preset(int preset);
+void settings_camera_sync_preset(void);
+void settings_camera_reset_defaults(void);
 // The language code to serve the game ("es", "en-US", ...): the setting, or the host locale for LANG_AUTO
 const char *settings_language(void);
 // That code's name for the menu ("Spanish")

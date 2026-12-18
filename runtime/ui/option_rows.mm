@@ -262,15 +262,25 @@ void opt_page(const char *title, const char *subtitle, const char *tag) {
     g_page_has_title = true;
 }
 
-void opt_section(const char *title) {
+void opt_section_sub(const char *title, const char *subtitle) {
     opt_group_end();
     if (!g_first_section) ImGui::Dummy(ImVec2(0, 25 * k));
     g_first_section = false;
     std::string up = ui_upper(tr(title));
+    ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
-    float h = text(ImGui::GetWindowDrawList(), F_SECTION, p, col::gold_text, up.c_str(), ImGui::GetContentRegionAvail().x, 0, 2);
+    float w = ImGui::GetContentRegionAvail().x;
+    float h = text(dl, F_SECTION, p, col::gold_text, up.c_str(), w, 0, 2);
+    if (subtitle && *subtitle) {
+        float sh = text(dl, F_HELP, ImVec2(p.x, p.y + h + 4 * k), col::page_sub, tr(subtitle), w);
+        h += 4 * k + sh;
+    }
     ImGui::Dummy(ImVec2(0, h + 10 * k));
     group_open();
+}
+
+void opt_section(const char *title) {
+    opt_section_sub(title, NULL);
 }
 
 void ui_sheikah_heading(const char *title, float scale) {

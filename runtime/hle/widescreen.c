@@ -24,6 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 #include "../config_hot.h"
 #include "../framepace.h"
@@ -160,21 +161,429 @@ static float seen_vert_fov[VERT_SLOTS];
 static float camera_fov_setting(void) {
     float f = g_settings.camera_fov;
     if (!isfinite(f) || f <= 0.0f) return 1.0f;
-    if (f < 0.85f) f = 0.85f;
-    if (f > 1.35f) f = 1.35f;
+    if (f < 0.75f) f = 0.75f;
+    if (f > 1.55f) f = 1.55f;
     return fabsf(f - 1.0f) <= 0.002f ? 1.0f : f;
 }
 
-static bool fov_scene_active(bool map3d_open) {
+static float camera_dist_setting(void) {
+    float d = g_settings.camera_dist;
+    if (!isfinite(d) || d <= 0.0f) return 1.0f;
+    if (d < 0.45f) d = 0.45f;
+    if (d > 1.60f) d = 1.60f;
+    return fabsf(d - 1.0f) <= 0.002f ? 1.0f : d;
+}
+
+static float camera_shoulder_setting(void) {
+    float s = g_settings.camera_shoulder;
+    if (!isfinite(s)) return 0.0f;
+    if (s < -1.00f) s = -1.00f;
+    if (s > 1.00f) s = 1.00f;
+    return fabsf(s) <= 0.002f ? 0.0f : s;
+}
+
+static float camera_height_setting(void) {
+    float h = g_settings.camera_height;
+    if (!isfinite(h)) return 0.0f;
+    if (h < -0.30f) h = -0.30f;
+    if (h > 0.40f) h = 0.40f;
+    return fabsf(h) <= 0.002f ? 0.0f : h;
+}
+
+static int camera_bow_setting(void) {
+    int b = g_settings.camera_bow_fov;
+    return (b >= 0 && b < CAM_BOW_COUNT) ? b : CAM_BOW_VANILLA;
+}
+
+static int camera_dyn_setting(void) {
+    int d = g_settings.camera_dyn_fov;
+    return (d >= 0 && d < CAM_DYN_COUNT) ? d : CAM_DYN_OFF;
+}
+
+static int camera_cutscene_setting(void) {
+    int c = g_settings.camera_cutscene_fov;
+    return (c >= 0 && c < CAM_CUTSCENE_COUNT) ? c : CAM_CUTSCENE_VANILLA;
+}
+
+static float cam_smoothstep(float lo, float hi, float x) {
+    if (x <= lo) return 0.0f;
+    if (x >= hi) return 1.0f;
+    float t = (x - lo) / (hi - lo);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static double cam_now_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static bool cam_read_player_pos(float out[3]) {
+    if (g_game_version != 190 || !GUEST_LO) return false;
+    uint64_t slot = (uint64_t)(0x7001e13ed0ull - 0x7000000000ull + GUEST_LO);
+    if (slot + 8 >= GUEST_HI) return false;
+    uint64_t pinfo = *(const uint64_t *)(uintptr_t)slot;
+    if (pinfo < GUEST_LO || (pinfo & 7) || pinfo + 0x98 >= GUEST_HI) return false;
+    float p[3];
+    memcpy(p, (const void *)(uintptr_t)(pinfo + 0x88), sizeof p);
+    if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) return false;
+    if (p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f) return false;
+    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+    return true;
+}
+
+bool widescreen_in_cutscene(void);
+bool widescreen_is_scope_active(void);
+bool widescreen_is_pause_menu_active(void);
+bool widescreen_is_map_active(void);
+bool widescreen_is_title_active(void);
+bool widescreen_talk(void);
+
+// Active 3D scene gate (world gameplay / optionally cutscenes; never title, HUD/UI, menus, map, or Scope/Camera Rune).
+static bool fov_scene_active(bool map3d_open, bool *out_cutscene) {
+    if (out_cutscene) *out_cutscene = false;
     if (map3d_open) return false;
     extern uint64_t vk_scene_frame(void), renderer_present_count(void);
     extern uint32_t framepace_pause_mask(void);
-    extern bool framepace_on_title(void);
-    if (framepace_on_title()) return false;
+    extern bool framepace_on_title(void), framepace_is_movie_state(void);
+    if (framepace_on_title() || widescreen_is_title_active() || framepace_is_movie_state()) return false;
     uint32_t pmask = framepace_pause_mask();
-    if (pmask != 0u && pmask != 4u) return false;
+    if ((pmask != 0u && pmask != 4u) || widescreen_is_map_active() || widescreen_is_pause_menu_active()) return false;
+    if (g_game_version >= 190) {
+        extern bool framepace_screen_active_190(int);
+        if (framepace_screen_active_190(44) || framepace_screen_active_190(4)) return false;
+    }
+    if (widescreen_is_scope_active()) return false;
     uint64_t seen = vk_scene_frame(), now = renderer_present_count();
-    return seen && (now <= seen || now - seen < 20);
+    if (!(seen && (now <= seen || now - seen < 20))) return false;
+    bool in_cut = widescreen_in_cutscene();
+    if (out_cutscene) *out_cutscene = in_cut;
+    if (in_cut && camera_cutscene_setting() != CAM_CUTSCENE_CUSTOM) return false;
+    return true;
+}
+
+static bool camera_third_person_active(void) {
+    bool in_cut = false;
+    extern bool framepace_screen_active_190(int);
+    bool map3d_open = g_game_version >= 190 && framepace_screen_active_190(34) && framepace_screen_active_190(44);
+    if (!fov_scene_active(map3d_open, &in_cut)) return false;
+    return !in_cut && !widescreen_talk();
+}
+
+// Smooth per-frame state for Dynamic Motion FOV, Bow Aiming blend & OTS ZL lock-on attenuation.
+static pthread_mutex_t g_cam_state_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    bool pos_valid;
+    float prev_pos[3];
+    bool cam_at_valid;
+    float cam_at[3];
+    double last_sec;
+    uint64_t last_frame;
+    float speed_smooth;
+    float dyn_boost;
+    float bow_blend;
+    float shoulder_blend;
+    float shoulder_target;
+    float last_main_fovy;
+} g_cam_state = { .shoulder_blend = 1.0f, .shoulder_target = 1.0f, .last_main_fovy = 0.87266f };
+
+static void camera_state_reset_locked(void) {
+    g_cam_state.pos_valid = false;
+    g_cam_state.cam_at_valid = false;
+    g_cam_state.last_sec = 0.0;
+    g_cam_state.last_frame = 0;
+    g_cam_state.speed_smooth = 0.0f;
+    g_cam_state.dyn_boost = 0.0f;
+    g_cam_state.bow_blend = 0.0f;
+    g_cam_state.shoulder_blend = 1.0f;
+    g_cam_state.shoulder_target = 1.0f;
+    g_cam_state.last_main_fovy = 0.87266f;
+}
+
+static void camera_state_tick(bool active_3p, float main_fovy_opt) {
+    extern uint64_t renderer_present_count(void);
+    uint64_t pf = renderer_present_count();
+    double now = cam_now_sec();
+    pthread_mutex_lock(&g_cam_state_mu);
+    if (main_fovy_opt > 0.01f && main_fovy_opt < 3.0f) g_cam_state.last_main_fovy = main_fovy_opt;
+    bool new_tick = (pf != g_cam_state.last_frame) || (g_cam_state.last_sec <= 0.0) || (now - g_cam_state.last_sec >= 0.010);
+    if (new_tick) {
+        double dt = (g_cam_state.last_sec > 0.0 && now > g_cam_state.last_sec) ? (now - g_cam_state.last_sec) : (1.0 / 60.0);
+        if (dt < 0.001) dt = 0.001;
+        if (dt > 0.08) dt = 0.08;
+        g_cam_state.last_sec = now;
+        g_cam_state.last_frame = pf;
+
+        float bow_raw = active_3p ? cam_smoothstep(0.76f, 0.62f, g_cam_state.last_main_fovy) : 0.0f;
+        if (bow_raw == 0.0f && !active_3p) {
+            g_cam_state.bow_blend = 0.0f;
+        } else {
+            g_cam_state.bow_blend += (bow_raw - g_cam_state.bow_blend) * (1.0f - expf(-(float)dt * 18.0f));
+            if (bow_raw == 0.0f && fabsf(g_cam_state.bow_blend) < 0.001f) g_cam_state.bow_blend = 0.0f;
+        }
+
+        float stgt = active_3p ? g_cam_state.shoulder_target : 0.0f;
+        g_cam_state.shoulder_blend += (stgt - g_cam_state.shoulder_blend) * (1.0f - expf(-(float)dt * 12.0f));
+
+        int dyn_mode = camera_dyn_setting();
+        if (dyn_mode == CAM_DYN_OFF || !active_3p) {
+            g_cam_state.pos_valid = false;
+            g_cam_state.speed_smooth = 0.0f;
+            if (dyn_mode == CAM_DYN_OFF) {
+                g_cam_state.dyn_boost = 0.0f;
+            } else {
+                g_cam_state.dyn_boost += (0.0f - g_cam_state.dyn_boost) * (1.0f - expf(-(float)dt * 2.5f));
+                if (fabsf(g_cam_state.dyn_boost) < 0.0005f) g_cam_state.dyn_boost = 0.0f;
+            }
+        } else {
+            float pos[3];
+            bool have_pos = cam_read_player_pos(pos);
+            if (!have_pos && g_cam_state.cam_at_valid) {
+                pos[0] = g_cam_state.cam_at[0];
+                pos[1] = g_cam_state.cam_at[1];
+                pos[2] = g_cam_state.cam_at[2];
+                have_pos = true;
+            }
+            float inst_speed = 0.0f;
+            if (have_pos) {
+                if (g_cam_state.pos_valid) {
+                    float dx = pos[0] - g_cam_state.prev_pos[0];
+                    float dy = pos[1] - g_cam_state.prev_pos[1];
+                    float dz = pos[2] - g_cam_state.prev_pos[2];
+                    float disp = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (disp < 6.0f) {
+                        inst_speed = disp / (float)dt;
+                    } else {
+                        g_cam_state.speed_smooth = 0.0f;
+                    }
+                }
+                g_cam_state.prev_pos[0] = pos[0];
+                g_cam_state.prev_pos[1] = pos[1];
+                g_cam_state.prev_pos[2] = pos[2];
+                g_cam_state.pos_valid = true;
+            } else {
+                g_cam_state.pos_valid = false;
+            }
+            g_cam_state.speed_smooth += (inst_speed - g_cam_state.speed_smooth) * (1.0f - expf(-(float)dt * 8.0f));
+            float max_boost = (dyn_mode == CAM_DYN_SUBTLE) ? 0.06f : 0.14f;
+            float target_boost = (g_cam_state.bow_blend > 0.45f)
+                                     ? 0.0f
+                                     : max_boost * cam_smoothstep(6.5f, 15.5f, g_cam_state.speed_smooth);
+            float rate = (target_boost > g_cam_state.dyn_boost) ? 3.5f : 2.5f;
+            g_cam_state.dyn_boost += (target_boost - g_cam_state.dyn_boost) * (1.0f - expf(-(float)dt * rate));
+            if (target_boost == 0.0f && fabsf(g_cam_state.dyn_boost) < 0.0005f) g_cam_state.dyn_boost = 0.0f;
+        }
+    }
+    pthread_mutex_unlock(&g_cam_state_mu);
+}
+
+static float camera_effective_fov_mul(float orig_fovy, bool is_169_proj, float far_z, bool map3d_open, bool advance_tick) {
+    bool in_cut = false;
+    bool active = fov_scene_active(map3d_open, &in_cut);
+    float base_fov = camera_fov_setting();
+    bool is_main_world = far_z > 1000.0f || far_z <= 0.0f;
+    if (advance_tick && is_main_world) camera_state_tick(active && !in_cut, orig_fovy);
+    if (!active || !is_169_proj) return 1.0f;
+    if (in_cut) return camera_cutscene_setting() == CAM_CUTSCENE_CUSTOM ? base_fov : 1.0f;
+
+    pthread_mutex_lock(&g_cam_state_mu);
+    float dyn_boost = g_cam_state.dyn_boost;
+    float bow_t = g_cam_state.bow_blend;
+    pthread_mutex_unlock(&g_cam_state_mu);
+
+    float explore_mul = base_fov * (1.0f + dyn_boost);
+    if (explore_mul < 0.75f) explore_mul = 0.75f;
+    int bow_mode = camera_bow_setting();
+    float aim_mul = (bow_mode == CAM_BOW_VANILLA) ? 1.0f : (bow_mode == CAM_BOW_KEEP) ? base_fov : 0.85f;
+    return explore_mul * (1.0f - bow_t) + aim_mul * bow_t;
+}
+
+static bool camera_any_fov_feature_enabled(void) {
+    return fabsf(camera_fov_setting() - 1.0f) > 0.002f ||
+           camera_bow_setting() != CAM_BOW_VANILLA ||
+           camera_dyn_setting() != CAM_DYN_OFF;
+}
+
+static bool camera_any_pose_feature_enabled(void) {
+    return fabsf(camera_dist_setting() - 1.0f) > 0.002f ||
+           fabsf(camera_shoulder_setting()) > 0.002f ||
+           fabsf(camera_height_setting()) > 0.002f;
+}
+
+// ---- Non-destructive third-person LookAtCamera pullback, OTS shoulder shift & height offset
+enum { CAM_SLOTS = 32 };
+typedef struct {
+    uint64_t cam, last_use;
+    float orig_eye[3], orig_at[3];
+    float applied_eye[3], applied_at[3];
+    bool modified;
+} SeenCam;
+static pthread_mutex_t g_cam_look_mu = PTHREAD_MUTEX_INITIALIZER;
+static SeenCam g_seen_cams[CAM_SLOTS];
+static uint64_t g_cam_tick;
+static int g_cam_mod_count;
+static _Atomic bool g_cam_used;
+
+static bool cam_vec3_near(const float a[3], const float b[3], float eps) {
+    return fabsf(a[0] - b[0]) < eps && fabsf(a[1] - b[1]) < eps && fabsf(a[2] - b[2]) < eps;
+}
+
+void widescreen_camera_lookat(uint64_t cam) {
+    if (!cam) return;
+    if (g_game_version >= 182 && GUEST_LO && (cam < GUEST_LO || cam + 0x5c > GUEST_HI)) return;
+    float f[9];
+    memcpy(f, (const void *)(uintptr_t)(cam + 0x38), sizeof f);
+    for (int i = 0; i < 9; i++) {
+        if (!isfinite(f[i])) return;
+    }
+    float orig_eye[3] = {f[0], f[1], f[2]};
+    float orig_at[3] = {f[3], f[4], f[5]};
+    float dx0 = orig_eye[0] - orig_at[0], dy0 = orig_eye[1] - orig_at[1], dz0 = orig_eye[2] - orig_at[2];
+    float d0 = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+
+    bool user_wants_offset = camera_any_pose_feature_enabled();
+    if (!user_wants_offset && !atomic_load_explicit(&g_cam_used, memory_order_acquire)) {
+        if ((fabsf(f[0]) + fabsf(f[1]) + fabsf(f[2])) > 1.0f && f[7] > 0.35f && d0 >= 0.85f && d0 <= 30.0f) {
+            pthread_mutex_lock(&g_cam_state_mu);
+            g_cam_state.cam_at[0] = orig_at[0];
+            g_cam_state.cam_at[1] = orig_at[1];
+            g_cam_state.cam_at[2] = orig_at[2];
+            g_cam_state.cam_at_valid = true;
+            pthread_mutex_unlock(&g_cam_state_mu);
+        }
+        return;
+    }
+
+    float dist_mul = camera_dist_setting();
+    float shoulder_off = camera_shoulder_setting();
+    float height_off = camera_height_setting();
+
+    pthread_mutex_lock(&g_cam_look_mu);
+    int idx = -1, free_idx = -1, lru_idx = 0;
+    uint64_t lru = UINT64_MAX;
+    for (int i = 0; i < CAM_SLOTS; i++) {
+        if (g_seen_cams[i].cam == cam) { idx = i; break; }
+        if (!g_seen_cams[i].cam && free_idx < 0) free_idx = i;
+        if (g_seen_cams[i].cam && g_seen_cams[i].last_use < lru) lru = g_seen_cams[i].last_use, lru_idx = i;
+    }
+    if (idx >= 0 && g_seen_cams[idx].modified &&
+        cam_vec3_near(orig_eye, g_seen_cams[idx].applied_eye, 2e-4f) &&
+        cam_vec3_near(orig_at, g_seen_cams[idx].applied_at, 2e-4f)) {
+        memcpy(orig_eye, g_seen_cams[idx].orig_eye, sizeof orig_eye);
+        memcpy(orig_at, g_seen_cams[idx].orig_at, sizeof orig_at);
+    }
+
+    float dx = orig_eye[0] - orig_at[0], dy = orig_eye[1] - orig_at[1], dz = orig_eye[2] - orig_at[2];
+    float orig_dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    bool is_world_cam = (fabsf(orig_eye[0]) + fabsf(orig_eye[1]) + fabsf(orig_eye[2])) > 1.0f &&
+                        f[7] > 0.35f && orig_dist >= 0.85f && orig_dist <= 30.0f;
+    if (is_world_cam) {
+        pthread_mutex_lock(&g_cam_state_mu);
+        g_cam_state.cam_at[0] = orig_at[0];
+        g_cam_state.cam_at[1] = orig_at[1];
+        g_cam_state.cam_at[2] = orig_at[2];
+        g_cam_state.cam_at_valid = true;
+        pthread_mutex_unlock(&g_cam_state_mu);
+    }
+
+    float link_pos[3];
+    bool have_link = cam_read_player_pos(link_pos);
+    bool link_near = !have_link;
+    float hz_at_link = 0.0f;
+    if (have_link) {
+        float ax = orig_at[0] - link_pos[0], ay = orig_at[1] - link_pos[1], az = orig_at[2] - link_pos[2];
+        float ex = orig_eye[0] - link_pos[0], ey = orig_eye[1] - link_pos[1], ez = orig_eye[2] - link_pos[2];
+        hz_at_link = hypotf(ax, az);
+        link_near = (ax * ax + ay * ay + az * az) <= (7.5f * 7.5f) &&
+                    (ex * ex + ey * ey + ez * ez) <= (35.0f * 35.0f);
+    }
+
+    bool should_apply = user_wants_offset && is_world_cam && link_near && camera_third_person_active();
+    if (!should_apply) {
+        if (idx >= 0 && g_seen_cams[idx].modified) {
+            float restore[6] = {orig_eye[0], orig_eye[1], orig_eye[2], orig_at[0], orig_at[1], orig_at[2]};
+            memcpy((void *)(uintptr_t)(cam + 0x38), restore, sizeof restore);
+            g_seen_cams[idx].modified = false;
+            g_seen_cams[idx].last_use = ++g_cam_tick;
+            if (g_cam_mod_count > 0) g_cam_mod_count--;
+            if (g_cam_mod_count == 0) atomic_store_explicit(&g_cam_used, false, memory_order_release);
+        }
+        pthread_mutex_unlock(&g_cam_look_mu);
+        return;
+    }
+
+    // Smoothly taper OTS shoulder offset during ZL lock-on (at shifts toward target), tight walls, and bow aiming.
+    float lock_t = have_link ? (1.0f - cam_smoothstep(1.25f, 2.50f, hz_at_link)) : 1.0f;
+    float sh_wall_t = cam_smoothstep(1.35f, 3.20f, orig_dist);
+    pthread_mutex_lock(&g_cam_state_mu);
+    g_cam_state.shoulder_target = lock_t * sh_wall_t;
+    float bow_t = g_cam_state.bow_blend;
+    float sh_scale = g_cam_state.shoulder_blend;
+    pthread_mutex_unlock(&g_cam_state_mu);
+
+    float eff_shoulder = shoulder_off * sh_scale * (1.0f - 0.50f * bow_t);
+
+    // Local camera right vector: forward = normalize(at - eye), right = normalize(cross(forward, up)).
+    // Positive shoulder shifts camera right -> frames Link on the left side of the screen (OTS).
+    float inv_d = (orig_dist > 1e-4f) ? (1.0f / orig_dist) : 0.0f;
+    float fx = -dx * inv_d, fy = -dy * inv_d, fz = -dz * inv_d;
+    float ux = f[6], uy = f[7], uz = f[8];
+    float ulen = sqrtf(ux * ux + uy * uy + uz * uz);
+    if (ulen > 1e-4f) { ux /= ulen; uy /= ulen; uz /= ulen; }
+    else { ux = 0.0f; uy = 1.0f; uz = 0.0f; }
+    float rx = fy * uz - fz * uy;
+    float ry = fz * ux - fx * uz;
+    float rz = fx * uy - fy * ux;
+    float rlen = sqrtf(rx * rx + ry * ry + rz * rz);
+    if (rlen > 1e-4f) { rx /= rlen; ry /= rlen; rz /= rlen; }
+    else { rx = ry = rz = 0.0f; }
+
+    float new_dist = orig_dist;
+    if (dist_mul >= 1.0f) {
+        // Wall / indoor / shrine clearance taper: keeps pullback inside geometry when BotW pulls camera close.
+        float wall_t = cam_smoothstep(1.35f, 3.60f, orig_dist);
+        float aim_atten = 1.0f - bow_t * 0.65f;
+        float extra = orig_dist * (dist_mul - 1.0f) * wall_t * aim_atten;
+        float max_extra = fmaxf(0.0f, (orig_dist - 1.25f) * 0.85f);
+        new_dist = orig_dist + fminf(extra, max_extra);
+    } else {
+        // Safe head clearance: OTS shoulder shift avoids Link's head so closer 0.85m zoom stays clip-free.
+        float ots_clear = 0.20f * fminf(1.0f, fabsf(eff_shoulder) / 0.35f);
+        float safe_min = fminf(orig_dist, 1.05f - ots_clear);
+        new_dist = fmaxf(safe_min, orig_dist * dist_mul);
+    }
+
+    float ceil_t = cam_smoothstep(1.20f, 3.00f, orig_dist);
+    float max_h = orig_dist * 0.18f;
+    float eff_h = height_off * ceil_t;
+    if (eff_h > max_h) eff_h = max_h;
+    if (eff_h < -max_h) eff_h = -max_h;
+
+    float s = orig_dist > 1e-4f ? (new_dist / orig_dist) : 1.0f;
+    float new_at[3] = {
+        orig_at[0] + rx * eff_shoulder,
+        orig_at[1] + ry * eff_shoulder + eff_h,
+        orig_at[2] + rz * eff_shoulder
+    };
+    float new_eye[3] = {
+        new_at[0] + dx * s,
+        new_at[1] + dy * s,
+        new_at[2] + dz * s
+    };
+    float out[6] = {new_eye[0], new_eye[1], new_eye[2], new_at[0], new_at[1], new_at[2]};
+    memcpy((void *)(uintptr_t)(cam + 0x38), out, sizeof out);
+
+    if (idx < 0) idx = (free_idx >= 0) ? free_idx : lru_idx;
+    if (!g_seen_cams[idx].modified) g_cam_mod_count++;
+    g_seen_cams[idx].cam = cam;
+    g_seen_cams[idx].last_use = ++g_cam_tick;
+    memcpy(g_seen_cams[idx].orig_eye, orig_eye, sizeof orig_eye);
+    memcpy(g_seen_cams[idx].orig_at, orig_at, sizeof orig_at);
+    memcpy(g_seen_cams[idx].applied_eye, new_eye, sizeof new_eye);
+    memcpy(g_seen_cams[idx].applied_at, new_at, sizeof new_at);
+    g_seen_cams[idx].modified = true;
+    atomic_store_explicit(&g_cam_used, true, memory_order_release);
+    pthread_mutex_unlock(&g_cam_look_mu);
 }
 static _Atomic float g_map3d_zoom = 1.0f;
 void widescreen_set_map3d_zoom(float z) {
@@ -229,6 +638,15 @@ RT_ON_RESET(widescreen_reset) {
     log_nseen = log_vert_n = log_wide_n = 0;
     atomic_store_explicit(&vert_used, false, memory_order_release);
     pthread_mutex_unlock(&vert_mu);
+    pthread_mutex_lock(&g_cam_look_mu);
+    memset(g_seen_cams, 0, sizeof g_seen_cams);
+    g_cam_tick = 0;
+    g_cam_mod_count = 0;
+    atomic_store_explicit(&g_cam_used, false, memory_order_release);
+    pthread_mutex_unlock(&g_cam_look_mu);
+    pthread_mutex_lock(&g_cam_state_mu);
+    camera_state_reset_locked();
+    pthread_mutex_unlock(&g_cam_state_mu);
 }
 
 static bool trig_scaled_match(const VertProj *e, const float *p) {
@@ -277,11 +695,13 @@ void rt_persp_update(uint64_t proj) {
     if (!isfinite(map3d_z) || map3d_z < 0.70f) map3d_z = 0.70f;
     if (map3d_z > map3d_max) map3d_z = map3d_max;
     bool map3d_zooming = fabsf(map3d_z - 1.0f) > 0.002f;
-    float fov_user = fov_scene_active(map3d_open) ? camera_fov_setting() : 1.0f;
-    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
+    float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)
     bool do_vert = ws_ok && shape_vert_plus(shape);
     bool reshaped = ws_ok && shape_reshaped(shape);
-    float *p = (float *)(uintptr_t)(proj + 0x98);  // near, far, fovy, sin, cos, tan, aspect (+0xB0)
+    bool want_cam_state = camera_any_fov_feature_enabled() || camera_any_pose_feature_enabled();
+    bool is_169_proj = is_16_9(p[6]) || (reshaped && (is_16_9(p[6] / shape) || fabsf(p[6] - 16.0f / 9.0f * shape) < 0.002f));
+    float fov_user = want_cam_state ? camera_effective_fov_mul(p[2], is_169_proj, p[1], map3d_open, true) : 1.0f;
+    bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
 
     if (!do_vert && !map3d_zooming && !fov_active && atomic_load_explicit(&vert_used, memory_order_acquire)) {
         pthread_mutex_lock(&vert_mu);
@@ -477,7 +897,11 @@ uint32_t rt_persp_fovy(uint64_t proj, uint32_t orig_s0) {
     bool do_vert = ws_ok && shape_vert_plus(shape);
     extern bool framepace_screen_active_190(int);
     bool map3d_open = g_game_version >= 190 && framepace_screen_active_190(34) && framepace_screen_active_190(44);
-    float fov_user = fov_scene_active(map3d_open) ? camera_fov_setting() : 1.0f;
+    float orig_fovy_bits = 0.0f;
+    memcpy(&orig_fovy_bits, &orig_s0, 4);
+    float fov_user = camera_any_fov_feature_enabled()
+                         ? camera_effective_fov_mul(orig_fovy_bits, true, 25000.0f, map3d_open, false)
+                         : 1.0f;
     bool fov_active = fabsf(fov_user - 1.0f) > 0.002f;
     if (!fov_active) {
         if (!widescreen_allowed() || !shape_vert_plus(shape)) return orig_s0;

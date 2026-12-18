@@ -35,7 +35,14 @@ Settings g_settings = {
     .center_world_map = false,
     .fullscreen = false,
     .color_saturation = 1.0f, .color_contrast = 1.0f, .color_brightness = 1.0f,
+    .camera_preset = CAM_PRESET_VANILLA,
     .camera_fov = 1.0f,
+    .camera_dist = 1.0f,
+    .camera_shoulder = 0.0f,
+    .camera_height = 0.0f,
+    .camera_bow_fov = CAM_BOW_VANILLA,
+    .camera_dyn_fov = CAM_DYN_OFF,
+    .camera_cutscene_fov = CAM_CUTSCENE_VANILLA,
     .volume = 1.0f,
     .music_volume = 100,
     .effects_volume = 100,
@@ -235,6 +242,57 @@ static pthread_mutex_t g_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 static Settings g_defaults;  // (the defaults above, kept before the file overrides them: settings_reset_defaults)
 static bool g_have_defaults;
 
+typedef struct {
+    int id;
+    float fov, dist, shoulder, height;
+    int bow, dyn;
+} CamPresetDef;
+
+static const CamPresetDef k_cam_presets[] = {
+    {CAM_PRESET_VANILLA,         1.00f, 1.00f, 0.00f, 0.00f, CAM_BOW_VANILLA, CAM_DYN_OFF},
+    {CAM_PRESET_OTS,             0.95f, 0.60f, 0.45f, 0.10f, CAM_BOW_KEEP,    CAM_DYN_OFF},
+    {CAM_PRESET_CLOSE_CINEMATIC, 0.92f, 0.72f, 0.00f, 0.05f, CAM_BOW_VANILLA, CAM_DYN_OFF},
+    {CAM_PRESET_WIDE_ACTION,     1.15f, 1.15f, 0.00f, 0.10f, CAM_BOW_VANILLA, CAM_DYN_SUBTLE},
+    {CAM_PRESET_ULTRA_EXPLORE,   1.30f, 1.30f, 0.00f, 0.15f, CAM_BOW_VANILLA, CAM_DYN_STRONG},
+};
+
+void settings_camera_apply_preset(int preset) {
+    for (size_t i = 0; i < sizeof k_cam_presets / sizeof k_cam_presets[0]; i++) {
+        if (k_cam_presets[i].id == preset) {
+            g_settings.camera_preset = preset;
+            g_settings.camera_fov = k_cam_presets[i].fov;
+            g_settings.camera_dist = k_cam_presets[i].dist;
+            g_settings.camera_shoulder = k_cam_presets[i].shoulder;
+            g_settings.camera_height = k_cam_presets[i].height;
+            g_settings.camera_bow_fov = k_cam_presets[i].bow;
+            g_settings.camera_dyn_fov = k_cam_presets[i].dyn;
+            return;
+        }
+    }
+    g_settings.camera_preset = CAM_PRESET_CUSTOM;
+}
+
+void settings_camera_sync_preset(void) {
+    for (size_t i = 0; i < sizeof k_cam_presets / sizeof k_cam_presets[0]; i++) {
+        const CamPresetDef *p = &k_cam_presets[i];
+        if (fabsf(g_settings.camera_fov - p->fov) < 0.003f &&
+            fabsf(g_settings.camera_dist - p->dist) < 0.003f &&
+            fabsf(g_settings.camera_shoulder - p->shoulder) < 0.003f &&
+            fabsf(g_settings.camera_height - p->height) < 0.003f &&
+            g_settings.camera_bow_fov == p->bow &&
+            g_settings.camera_dyn_fov == p->dyn) {
+            g_settings.camera_preset = p->id;
+            return;
+        }
+    }
+    g_settings.camera_preset = CAM_PRESET_CUSTOM;
+}
+
+void settings_camera_reset_defaults(void) {
+    settings_camera_apply_preset(CAM_PRESET_VANILLA);
+    g_settings.camera_cutscene_fov = CAM_CUTSCENE_VANILLA;
+}
+
 void settings_reset_defaults(void) {
     pthread_mutex_lock(&g_settings_lock);
     if (!g_have_defaults) {
@@ -252,7 +310,14 @@ void settings_reset_defaults(void) {
     g_settings.color_saturation = d->color_saturation;
     g_settings.color_contrast = d->color_contrast;
     g_settings.color_brightness = d->color_brightness;
+    g_settings.camera_preset = d->camera_preset;
     g_settings.camera_fov = d->camera_fov;
+    g_settings.camera_dist = d->camera_dist;
+    g_settings.camera_shoulder = d->camera_shoulder;
+    g_settings.camera_height = d->camera_height;
+    g_settings.camera_bow_fov = d->camera_bow_fov;
+    g_settings.camera_dyn_fov = d->camera_dyn_fov;
+    g_settings.camera_cutscene_fov = d->camera_cutscene_fov;
     g_settings.shadows = d->shadows;
     g_settings.volume = d->volume;
     g_settings.music_volume = d->music_volume;
@@ -323,7 +388,14 @@ void settings_load(void) {
         else if (!strcmp(key, "color_saturation")) g_settings.color_saturation = (float)atof(val);
         else if (!strcmp(key, "color_contrast")) g_settings.color_contrast = (float)atof(val);
         else if (!strcmp(key, "color_brightness")) g_settings.color_brightness = (float)atof(val);
+        else if (!strcmp(key, "camera_preset")) g_settings.camera_preset = atoi(val);
         else if (!strcmp(key, "camera_fov")) g_settings.camera_fov = (float)atof(val);
+        else if (!strcmp(key, "camera_dist")) g_settings.camera_dist = (float)atof(val);
+        else if (!strcmp(key, "camera_shoulder")) g_settings.camera_shoulder = (float)atof(val);
+        else if (!strcmp(key, "camera_height")) g_settings.camera_height = (float)atof(val);
+        else if (!strcmp(key, "camera_bow_fov")) g_settings.camera_bow_fov = atoi(val);
+        else if (!strcmp(key, "camera_dyn_fov")) g_settings.camera_dyn_fov = atoi(val);
+        else if (!strcmp(key, "camera_cutscene_fov")) g_settings.camera_cutscene_fov = atoi(val);
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
         else if (!strcmp(key, "music_volume")) g_settings.music_volume = atoi(val);
         else if (!strcmp(key, "effects_volume")) g_settings.effects_volume = atoi(val);
@@ -473,7 +545,21 @@ void settings_load(void) {
     g_settings.color_saturation = CLAMPF(g_settings.color_saturation, 0.5f, 1.5f);
     g_settings.color_contrast = CLAMPF(g_settings.color_contrast, 0.8f, 1.3f);
     g_settings.color_brightness = CLAMPF(g_settings.color_brightness, 0.8f, 1.2f);
-    g_settings.camera_fov = CLAMPF(g_settings.camera_fov, 0.85f, 1.35f);
+    g_settings.camera_fov = CLAMPF(g_settings.camera_fov, 0.75f, 1.55f);
+    g_settings.camera_dist = CLAMPF(g_settings.camera_dist, 0.45f, 1.60f);
+    if (!isfinite(g_settings.camera_shoulder)) g_settings.camera_shoulder = 0.0f;
+    if (g_settings.camera_shoulder < -1.00f) g_settings.camera_shoulder = -1.00f;
+    if (g_settings.camera_shoulder > 1.00f) g_settings.camera_shoulder = 1.00f;
+    if (fabsf(g_settings.camera_shoulder) < 0.003f) g_settings.camera_shoulder = 0.0f;
+    if (!isfinite(g_settings.camera_height)) g_settings.camera_height = 0.0f;
+    if (g_settings.camera_height < -0.30f) g_settings.camera_height = -0.30f;
+    if (g_settings.camera_height > 0.40f) g_settings.camera_height = 0.40f;
+    if (fabsf(g_settings.camera_height) < 0.003f) g_settings.camera_height = 0.0f;
+    if (g_settings.camera_bow_fov < 0 || g_settings.camera_bow_fov >= CAM_BOW_COUNT) g_settings.camera_bow_fov = CAM_BOW_VANILLA;
+    if (g_settings.camera_dyn_fov < 0 || g_settings.camera_dyn_fov >= CAM_DYN_COUNT) g_settings.camera_dyn_fov = CAM_DYN_OFF;
+    if (g_settings.camera_cutscene_fov < 0 || g_settings.camera_cutscene_fov >= CAM_CUTSCENE_COUNT)
+        g_settings.camera_cutscene_fov = CAM_CUTSCENE_VANILLA;
+    settings_camera_sync_preset();
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
     g_settings.music_volume = g_settings.music_volume < 0 ? 0 : g_settings.music_volume > 100 ? 100 : g_settings.music_volume;
@@ -561,7 +647,11 @@ static void settings_save_locked(void) {
     if (g_settings.out_lines > 0) fprintf(f, "output = %d\n", g_settings.out_lines);
     else fprintf(f, "output = %s\n", g_settings.out_lines == OUT_AUTO ? "auto" : "screen");
     fprintf(f, "color_saturation = %.2f\ncolor_contrast = %.2f\ncolor_brightness = %.2f\n", g_settings.color_saturation, g_settings.color_contrast, g_settings.color_brightness);
-    fprintf(f, "camera_fov = %.2f\n", g_settings.camera_fov);
+    fprintf(f, "camera_preset = %d\ncamera_fov = %.2f\ncamera_dist = %.2f\ncamera_shoulder = %.2f\ncamera_height = %.2f\n"
+               "camera_bow_fov = %d\ncamera_dyn_fov = %d\ncamera_cutscene_fov = %d\n",
+            g_settings.camera_preset, g_settings.camera_fov, g_settings.camera_dist, g_settings.camera_shoulder,
+            g_settings.camera_height, g_settings.camera_bow_fov, g_settings.camera_dyn_fov,
+            g_settings.camera_cutscene_fov);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : g_settings.antialias == AA_FXAA ? "fxaa" : "off");
     fprintf(f, "shadows = %d\n", g_settings.shadows ? 1 : 0);
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");

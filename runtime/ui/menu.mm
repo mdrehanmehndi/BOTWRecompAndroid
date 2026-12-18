@@ -613,25 +613,6 @@ static void tab_display(void) {
     if (g_settings.aspect != ASPECT_ORIGINAL)
         opt_toggle("Center world map at 16:9", &g_settings.center_world_map, false,
                    "Show the map with its original 16:9 proportions: bars at the sides on wide screens, above and below on narrow ones.");
-    {
-        int fov_pct = (int)roundf(g_settings.camera_fov * 100.0f);
-        if (fov_pct < 85) fov_pct = 85;
-        if (fov_pct > 135) fov_pct = 135;
-        fov_pct = ((fov_pct + 2) / 5) * 5;
-        if (opt_int("Camera FOV", &fov_pct, 85, 135, 5, 100, "%d%%",
-                    "Scales the in-game 3D camera Field of View (85% to 135%; 100% is the game's default). "
-                    "Lower values zoom in slightly; higher values widen your view. HUD, menus, and maps stay untouched. Applies at once."))
-            g_settings.camera_fov = (float)fov_pct / 100.0f;
-        if (fov_pct != 100) {
-            opt_indent(1);
-            if (opt_action("Reset Camera FOV", "100% (Default)",
-                           "Restores Camera FOV back to the vanilla 100% default.")) {
-                g_settings.camera_fov = 1.0f;
-                settings_save();
-            }
-            opt_indent(-1);
-        }
-    }
 #ifndef __ANDROID__  // (Android: always the whole screen)
     bool fs = g_settings.fullscreen;
     if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {
@@ -790,6 +771,95 @@ static void tab_display(void) {
         }
     }
 #endif
+
+    opt_section_sub("Camera & POV",
+                    "Includes Over-the-Shoulder, Distance, Height & FOV \xe2\x80\x94 no external camera mod needed");
+    {
+        static const char *const presets[] = {
+            "Custom", "Vanilla", "Over-the-Shoulder", "Close Cinematic", "Wide Action", "Ultra Exploration"
+        };
+        if (opt_choice("Camera Preset", &g_settings.camera_preset, presets, CAM_PRESET_COUNT, CAM_PRESET_VANILLA,
+                       "Quickly switch between Vanilla, Over-the-Shoulder action framing, Close Cinematic, Wide Action, "
+                       "or Ultra Exploration. Changing any individual slider switches to Custom automatically. Applies live.")) {
+            if (g_settings.camera_preset != CAM_PRESET_CUSTOM) settings_camera_apply_preset(g_settings.camera_preset);
+            settings_save();
+        }
+
+        bool cam_changed = false;
+        int fov_pct = (int)roundf(g_settings.camera_fov * 100.0f);
+        if (fov_pct < 75) fov_pct = 75;
+        if (fov_pct > 155) fov_pct = 155;
+        if (opt_int("Camera FOV", &fov_pct, 75, 155, 5, 100, "%d%%",
+                    "Scales the 3D camera Field of View (75% to 155%; 100% is vanilla) across 16:9, tall, and ultrawide "
+                    "screens while leaving HUD, menus, title screens, and the 3D hologram map untouched. Applies live.")) {
+            g_settings.camera_fov = (float)fov_pct / 100.0f;
+            cam_changed = true;
+        }
+
+        float dist = g_settings.camera_dist;
+        if (dist < 0.45f) dist = 0.45f;
+        if (dist > 1.60f) dist = 1.60f;
+        if (opt_slider("Camera Distance", &dist, 0.45f, 1.60f, 0.05f, 1.00f, "%.2fx",
+                       "Brings the third-person camera closer (0.45x\xe2\x80\x930.95x) or pulls it further back (1.05x\xe2\x80\x931.60x) "
+                       "along the view ray with wall/indoor clearance protection. Disabled in first-person scope, menus, and cutscenes.")) {
+            g_settings.camera_dist = dist;
+            cam_changed = true;
+        }
+
+        float shoulder = g_settings.camera_shoulder;
+        if (shoulder < -1.00f) shoulder = -1.00f;
+        if (shoulder > 1.00f) shoulder = 1.00f;
+        if (fabsf(shoulder) < 0.005f) shoulder = 0.0f;
+        if (opt_slider("Camera Shoulder", &shoulder, -1.00f, 1.00f, 0.05f, 0.00f, "%+.2f",
+                       "Shifts third-person framing horizontally along the camera's right vector. Positive values (+0.30 to +0.60) "
+                       "place Link on the left for Over-the-Shoulder gameplay; negative values frame Link on the right. "
+                       "Smoothly centers on ZL lock-on and disables in scope, menus, dialogue, and cutscenes.")) {
+            g_settings.camera_shoulder = fabsf(shoulder) < 0.005f ? 0.0f : shoulder;
+            cam_changed = true;
+        }
+
+        float height = g_settings.camera_height;
+        if (height < -0.30f) height = -0.30f;
+        if (height > 0.40f) height = 0.40f;
+        if (fabsf(height) < 0.005f) height = 0.0f;
+        if (opt_slider("Camera Height", &height, -0.30f, 0.40f, 0.05f, 0.00f, "%+.2f",
+                       "Adjusts vertical framing (-0.30 to +0.40) during third-person gameplay so you can see more of the "
+                       "horizon or raise Link above bottom touch controls.")) {
+            g_settings.camera_height = fabsf(height) < 0.005f ? 0.0f : height;
+            cam_changed = true;
+        }
+
+        static const char *const bow_modes[] = {"Vanilla Zoom", "Keep Custom FOV", "Tighter Zoom"};
+        if (opt_choice("Bow / Aiming FOV", &g_settings.camera_bow_fov, bow_modes, CAM_BOW_COUNT, CAM_BOW_VANILLA,
+                       "Controls Field of View while aiming a bow: Vanilla Zoom blends back to standard aim zoom, Keep Custom FOV "
+                       "keeps your exploration FOV, and Tighter Zoom tightens zoom (0.85x) for precision shots."))
+            cam_changed = true;
+
+        static const char *const dyn_modes[] = {"Off", "Subtle (+6%)", "Strong (+14%)"};
+        if (opt_choice("Dynamic Motion FOV", &g_settings.camera_dyn_fov, dyn_modes, CAM_DYN_COUNT, CAM_DYN_OFF,
+                       "Smoothly widens FOV during fast movement (sprinting, paragliding, horseback riding, shield surfing) "
+                       "with damped attack and release."))
+            cam_changed = true;
+
+        static const char *const cs_modes[] = {"Vanilla (Recommended)", "Apply Custom FOV"};
+        if (opt_choice("Cutscene Camera", &g_settings.camera_cutscene_fov, cs_modes, CAM_CUTSCENE_COUNT, CAM_CUTSCENE_VANILLA,
+                       "Vanilla preserves intended framing in cutscenes and NPC dialogue. Apply Custom FOV keeps your FOV "
+                       "multiplier active during in-engine cutscenes (Shoulder, Distance, and Height always stay vanilla there)."))
+            settings_save();
+
+        if (cam_changed) {
+            settings_camera_sync_preset();
+            settings_save();
+        }
+
+        if (opt_button("Reset Camera & POV to Default",
+                       "Restores Preset, FOV (100%), Distance (1.00x), Shoulder (0.00), Height (0.00), Bow Aim, Dynamic Motion FOV, "
+                       "and Cutscene Camera back to vanilla.",
+                       "Reset")) {
+            settings_camera_reset_defaults();
+            settings_save();
+        }
+    }
 
 #ifndef __APPLE__
     opt_section("ReShade");
