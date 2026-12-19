@@ -574,10 +574,8 @@ bool cam_pov_190_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_
     }
 
     memcpy((void *)(uintptr_t)target_dst, mat, sizeof mat);
-    uint64_t cam_mtx = cam + 0x08ull;
-    if (cam_mtx != target_dst && !(cam & 3ull)) {
-        memcpy((void *)(uintptr_t)cam_mtx, mat, sizeof mat);
-    }
+    // Do NOT overwrite cam + 0x08 when dst is a caller scratch buffer, so BotW's orbit solver never reads
+    // tilted pitch_off/shoulder_off back during active yaw/pitch rotation (Stamina Wheel reads g_cam_state.view_mat).
     if (is_mgr_cam) {
         uint64_t sf_snap = vk_scene_frame();
         pthread_mutex_lock(&g_cam_state_mu);

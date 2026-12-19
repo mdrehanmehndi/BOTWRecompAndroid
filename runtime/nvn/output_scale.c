@@ -90,9 +90,11 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         wide_test = getenv("LARECOMP_WIDE_TEST") ? atof(getenv("LARECOMP_WIDE_TEST")) : 0;
         if (!isfinite(wide_test) || wide_test <= 0 || wide_test > 16.0) wide_test = 0;
     }
-    double ox = 0, oy = 0;  // (LARECOMP_WIDE_TEST: a window of that shape in the middle of the real one, as a screen)
-    if (wide_test > 0) {
-        double ww = fmin(dw, dh * 16.0 / 9.0 * wide_test), wh = ww / (16.0 / 9.0 * wide_test);
+    double ox = 0, oy = 0;  // (LARECOMP_WIDE_TEST or Video > Aspect ratio preset: fitted viewport box)
+    extern float widescreen_target_aspect(void);
+    double target_ar = (wide_test > 0) ? (16.0 / 9.0 * wide_test) : (double)widescreen_target_aspect();
+    if (target_ar > 0.1) {
+        double ww = fmin(dw, dh * target_ar), wh = ww / target_ar;
         ox = (dw - ww) / 2, oy = (dh - wh) / 2, dw = ww, dh = wh;
         fit = fmin(dw / 1920.0, dh / 1080.0);
     }
@@ -100,7 +102,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     // Wider than 16:9 widens the view and HUD; narrow landscape (dw >= dh: 16:10, 3:2, 4:3, unfolded Fold) fills
     // the screen via Vert+ FOV and fitted UI when camera hooks are active. Portrait (dw < dh) and unhooked versions
     // (1.0.0, 1.6.0: reshape_allowed false) keep a centered 16:9 image with bars.
-    bool reshape = reshape_allowed && (shape > 1.005 || (shape < 0.995 && dw >= dh));
+    bool reshape = reshape_allowed && (shape > 1.005 || (shape < 0.995 && ((wide_test > 0 || target_ar > 0.1) ? shape >= 9.0 / 16.0 : dw >= dh)));
     if (!reshape) shape = 1.0;
     // the final image: the window's resolution, in units of the Switch's 1080 lines
     double h = fmax(reshape ? dh / 1080.0 : fit, 0.1);

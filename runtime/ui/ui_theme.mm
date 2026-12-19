@@ -652,7 +652,7 @@ struct PressAnim {
     ImGuiID id;
     ImVec2 origin;
     float alpha;
-    float ripple_t;
+    float hold_time;
     bool active;
     bool releasing;
 };
@@ -667,24 +667,50 @@ void press_ripple_update(ImGuiID id, bool pressed_now, bool triggered, bool canc
         if (g_press_anims[i].id == id && g_press_anims[i].active) { slot = &g_press_anims[i]; break; }
         if (!g_press_anims[i].active && !free_slot) free_slot = &g_press_anims[i];
     }
-    if (pressed_now && !cancelled) {
+    // Cancel immediately on scroll so scrolling never flashes a click highlight
+    if (cancelled) {
+        if (slot) {
+            slot->alpha = 0.0f;
+            slot->hold_time = 0.0f;
+            slot->active = false;
+            slot->releasing = false;
+            slot->id = 0;
+        }
+        return;
+    }
+    if (pressed_now) {
         if (!slot) {
             slot = free_slot ? free_slot : &g_press_anims[0];
             slot->id = id;
             slot->origin = touch_pos;
             slot->alpha = 0.0f;
-            slot->ripple_t = 0.0f;
+            slot->hold_time = 0.0f;
             slot->active = true;
         }
         slot->releasing = false;
-        slot->alpha = fminf(1.0f, slot->alpha + dt / 0.08f);
-        slot->ripple_t = fminf(1.0f, slot->ripple_t + dt / 0.24f);
-        if (triggered) slot->releasing = true;
+        slot->hold_time += dt;
+        // Defer pressed surface highlight ~75 ms on touch so quick scroll starts never flash
+        bool defer = (ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen);
+        if (!defer || slot->hold_time >= 0.075f || triggered) {
+            slot->alpha = fminf(1.0f, slot->alpha + dt / 0.065f);
+        }
+        if (triggered) {
+            if (slot->alpha < 0.65f) slot->alpha = 0.65f;
+            slot->releasing = true;
+        }
     } else if (slot) {
+        if (triggered && slot->alpha < 0.65f) slot->alpha = 0.65f;
         slot->releasing = true;
-        slot->alpha = fmaxf(0.0f, slot->alpha - dt / 0.20f);
-        slot->ripple_t = fminf(1.0f, slot->ripple_t + dt / 0.20f);
-        if (slot->alpha <= 0.001f) slot->active = false, slot->id = 0;
+        slot->alpha = fmaxf(0.0f, slot->alpha - dt / 0.13f);
+        if (slot->alpha <= 0.001f) slot->active = false, slot->hold_time = 0.0f, slot->id = 0;
+    } else if (triggered) {
+        slot = free_slot ? free_slot : &g_press_anims[0];
+        slot->id = id;
+        slot->origin = touch_pos;
+        slot->alpha = 0.70f;
+        slot->hold_time = 0.08f;
+        slot->active = true;
+        slot->releasing = true;
     }
 }
 
@@ -697,20 +723,11 @@ void press_ripple_draw(ImDrawList *dl, ImGuiID id, ImVec2 a, ImVec2 b, float rou
     for (int i = 0; i < 16; i++) {
         const PressAnim &p = g_press_anims[i];
         if (!p.active || p.id != id || p.alpha <= 0.001f) continue;
-        ImU32 base_c = warm_tint ? IM_COL32(236, 206, 128, (int)(36.0f * p.alpha))
-                                 : IM_COL32(255, 255, 255, (int)(26.0f * p.alpha));
-        dl->AddRectFilled(a, b, base_c, r, cf);
-        float ease = 1.0f - (1.0f - p.ripple_t) * (1.0f - p.ripple_t);
-        float sc = 0.25f + 0.75f * ease;
-        ImVec2 c = p.origin;
-        if (c.x < a.x || c.x > b.x || c.y < a.y || c.y > b.y)
-            c = ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
-        ImVec2 ra(c.x - (c.x - a.x) * sc, c.y - (c.y - a.y) * sc);
-        ImVec2 rb(c.x + (b.x - c.x) * sc, c.y + (b.y - c.y) * sc);
-        float rr = fminf(r * sc, fminf(rb.x - ra.x, rb.y - ra.y) * 0.5f);
-        ImU32 rip_c = warm_tint ? IM_COL32(250, 224, 155, (int)(44.0f * p.alpha * (1.0f - 0.35f * p.ripple_t)))
-                                : IM_COL32(255, 255, 255, (int)(34.0f * p.alpha * (1.0f - 0.35f * p.ripple_t)));
-        dl->AddRectFilled(ra, rb, rip_c, rr, rr > 0.0f ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersNone);
+        // Subtle, native-feeling pressed surface tint ease (no jarring expanding inner ripple ring)
+        float e = p.alpha * p.alpha * (3.0f - 2.0f * p.alpha);
+        ImU32 tint = warm_tint ? IM_COL32(246, 222, 148, (int)(38.0f * e))
+                               : IM_COL32(255, 255, 255, (int)(26.0f * e));
+        dl->AddRectFilled(a, b, tint, r, cf);
         break;
     }
 }

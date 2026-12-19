@@ -152,32 +152,51 @@ extern "C" uint64_t vk_imgui_texture_rgba_crisp(const void *rgba, int w, int h) 
     rg.imageExtent = {(uint32_t)w, (uint32_t)h, 1};
     vkCmdCopyBufferToImage(cb, s.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
 
+    // Generate alpha-weighted (premultiplied-alpha) mip pyramid on CPU so transparent pixels (alpha=0)
+    // never bleed white halos into icon edges on downscaled mip levels.
+    const uint8_t *src_px = static_cast<const uint8_t *>(rgba);
+    std::vector<uint8_t> cur_buf(src_px, src_px + (size_t)w * (size_t)h * 4);
     int32_t cur_w = w, cur_h = h;
     for (uint32_t lvl = 1; lvl < mips; lvl++) {
-        VkImageMemoryBarrier2 bar = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        bar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        bar.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        bar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-        bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bar.image = img;
-        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, lvl - 1, 1, 0, 1};
-        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di.imageMemoryBarrierCount = 1;
-        di.pImageMemoryBarriers = &bar;
-        vkCmdPipelineBarrier2(cb, &di);
-
         int32_t nxt_w = cur_w > 1 ? cur_w >> 1 : 1;
         int32_t nxt_h = cur_h > 1 ? cur_h >> 1 : 1;
-        VkImageBlit bl = {};
-        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lvl - 1, 0, 1};
-        bl.srcOffsets[1] = {cur_w, cur_h, 1};
-        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lvl, 0, 1};
-        bl.dstOffsets[1] = {nxt_w, nxt_h, 1};
-        vkCmdBlitImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+        std::vector<uint8_t> nxt_buf((size_t)nxt_w * (size_t)nxt_h * 4, 0);
+        for (int32_t y = 0; y < nxt_h; y++) {
+            for (int32_t x = 0; x < nxt_w; x++) {
+                float r_acc = 0.0f, g_acc = 0.0f, b_acc = 0.0f, a_acc = 0.0f;
+                int32_t sx0 = x * 2, sy0 = y * 2;
+                int count = 0;
+                for (int dy = 0; dy < 2; dy++) {
+                    int32_t sy = sy0 + dy;
+                    if (sy >= cur_h) continue;
+                    for (int dx = 0; dx < 2; dx++) {
+                        int32_t sx = sx0 + dx;
+                        if (sx >= cur_w) continue;
+                        size_t idx = ((size_t)sy * (size_t)cur_w + (size_t)sx) * 4;
+                        float a = (float)cur_buf[idx + 3];
+                        r_acc += (float)cur_buf[idx + 0] * a;
+                        g_acc += (float)cur_buf[idx + 1] * a;
+                        b_acc += (float)cur_buf[idx + 2] * a;
+                        a_acc += a;
+                        count++;
+                    }
+                }
+                size_t oidx = ((size_t)y * (size_t)nxt_w + (size_t)x) * 4;
+                if (a_acc > 0.0f && count > 0) {
+                    nxt_buf[oidx + 0] = (uint8_t)(r_acc / a_acc + 0.5f);
+                    nxt_buf[oidx + 1] = (uint8_t)(g_acc / a_acc + 0.5f);
+                    nxt_buf[oidx + 2] = (uint8_t)(b_acc / a_acc + 0.5f);
+                    nxt_buf[oidx + 3] = (uint8_t)(a_acc / (float)count + 0.5f);
+                }
+            }
+        }
+        VkSpan ms = vk_transient_copy(nxt_buf.data(), (uint64_t)nxt_buf.size(), 16);
+        VkBufferImageCopy mrg = {};
+        mrg.bufferOffset = ms.off;
+        mrg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lvl, 0, 1};
+        mrg.imageExtent = {(uint32_t)nxt_w, (uint32_t)nxt_h, 1};
+        vkCmdCopyBufferToImage(cb, ms.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &mrg);
+        cur_buf.swap(nxt_buf);
         cur_w = nxt_w;
         cur_h = nxt_h;
     }

@@ -763,7 +763,8 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
     if (x >= 290.0f && y >= -315.0f && y <= -140.0f) return widescreen_hud_top(x, y) != 0 ? e : -e;
     if (y >= 260.0f && (x < -120.0f || x > 290.0f)) return e;
     if (y >= -30.0f && x < -460.0f) return e;
-    if (y < -316.5f || (y < row && x > -440.0f && x < 440.0f)) return -e;
+    // Include the entire AutoSave_00 bottom-left region (dots + "Saving" text) so they move together as one element
+    if (y < -316.5f || (y < row && x > -440.0f && x < 440.0f) || (x < -380.0f && y <= -240.0f)) return -e;
     return 0;
 }
 float widescreen_hud_anchor(float x, float y) { return hud_anchor_wide(x, y, -316.5f, load_wide()); }

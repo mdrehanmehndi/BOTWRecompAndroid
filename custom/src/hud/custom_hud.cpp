@@ -2131,12 +2131,14 @@ static void draw_organic_button(ImDrawList *dl, const HudBtnGeom &g,
     // Scale small button inner icons boldly (~82-86% of ring diameter) so they cross into enso cutout breaks
     float icon_draw_r = r * (is_big_main ? 0.74f : 0.98f) * icon_scale_mul;
 
-    // 3. Tight rim-glow halo matching border color
+    // 3. Tight rim-glow halo strictly while pressed/boosted/warning (zero white ghosting inside buttons at rest)
     if (glow_ring_tex && glow_ring_uv.valid) {
-        float ga = (0.08f + 0.40f * press_t + 0.34f * extra_rim_boost) * a_eff;
+        float ga = (0.36f * press_t + 0.30f * extra_rim_boost) * a_eff;
         if (warn_breathe) ga = fmaxf(ga, (0.14f + 0.62f * warn_wave) * a_eff);
-        draw_atlas_quad(dl, glow_ring_tex, glow_ring_uv, g.x, g.y, glow_r,
-                        col32(br, bg, bb, 255.0f * ga));
+        if (ga > 0.01f) {
+            draw_atlas_quad(dl, glow_ring_tex, glow_ring_uv, g.x, g.y, glow_r,
+                            col32(br, bg, bb, 255.0f * ga));
+        }
     }
 
     // 4. Directly tinted organic / cutout ring sprite (no ring if ring_tex == 0, e.g. floating Horse/Cycle)
@@ -3417,16 +3419,21 @@ bool custom_hud_handle_event(const SDL_Event *e, float disp_w, float disp_h, int
                     mdy *= sc;
                 }
             }
-            g_drag_dx += mdx;
-            g_drag_dy += mdy;
-            g_cam_kx = x;
-            g_cam_ky = y;
-            if (g_fingers[f].cam && !g_fan_open && g_rune_goal < 0) {
+            bool use_direct = g_fingers[f].cam && touch_cam_live() && !g_fan_open && g_rune_goal < 0;
+            if (use_direct) {
+                g_drag_dx = g_drag_dy = 0.0f;
+                g_drag_vx = g_drag_vy = 0.0f;
+                g_drag_last_input_ns = 0;
                 float sens = !touch_cam_aiming() ? 1.0f : (g_settings.touch_cam_aim > 0.05f ? g_settings.touch_cam_aim : 1.0f);
                 float k = 360.0f / fmaxf(disp_w, disp_h) * (g_settings.touch_cam_sens > 0.05f ? g_settings.touch_cam_sens : 1.0f) * sens *
                           widescreen_fov_sens_scale();
                 touch_cam_move(mdx * k, -mdy * k * (g_settings.touch_cam_sens_y > 0.05f ? g_settings.touch_cam_sens_y : 1.0f));
+            } else {
+                g_drag_dx += mdx;
+                g_drag_dy += mdy;
             }
+            g_cam_kx = x;
+            g_cam_ky = y;
         } else if ((g_fingers[f].is_bow_draw ||
                     (g_fingers[f].is_stance_swap && !g_bow_mode && !g_rune_active_mode &&
                      !g_game.holding_round_bomb && !g_game.holding_cube_bomb && !g_game.is_carrying &&
@@ -4090,24 +4097,28 @@ void custom_hud_frame_apply(float disp_w, float disp_h, uint64_t *buttons_inout,
             if (g_drag_dx != 0.0f || g_drag_dy != 0.0f) {
                 float fov_scale = widescreen_fov_sens_scale();
                 float sens = (g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f) * fov_scale;
-                float full = disp_h * 0.8f / sens;
+                float full = disp_h * 0.90f / sens;
                 float tx = (float)(g_drag_dx / dt_cam) / full;
                 float ty = (float)(-g_drag_dy / dt_cam) / full;
                 g_drag_dx = g_drag_dy = 0.0f;
-                float alpha = 1.0f - expf(-(float)dt_cam / 0.018f);
+                // Snap immediately on direction reversal so swiping back has zero hesitation lag
+                if (tx * g_drag_vx < 0.0f) g_drag_vx = 0.0f;
+                if (ty * g_drag_vy < 0.0f) g_drag_vy = 0.0f;
+                float alpha = 1.0f - expf(-(float)dt_cam / 0.016f);
                 g_drag_vx += (tx - g_drag_vx) * alpha;
                 g_drag_vy += (ty - g_drag_vy) * alpha;
                 g_drag_last_input_ns = now_ns;
-            } else if (g_drag_last_input_ns != 0 && (now_ns - g_drag_last_input_ns) <= 32000000ULL) {
-                // Bridge missed Android touch polls while finger stays down so right-stick velocity doesn't drop to 0 mid-swipe
-                float hold_decay = expf(-(float)dt_cam / 0.028f);
+            } else if (g_drag_last_input_ns != 0 && (now_ns - g_drag_last_input_ns) <= 80000000ULL) {
+                // Bridge missed Android touch polls while finger stays down (80 ms covers 30 FPS frames cleanly)
+                float hold_decay = expf(-(float)dt_cam / 0.045f);
                 g_drag_vx *= hold_decay;
                 g_drag_vy *= hold_decay;
             } else {
                 g_drag_vx = g_drag_vy = 0.0f;
             }
             float m = sqrtf(g_drag_vx * g_drag_vx + g_drag_vy * g_drag_vy);
-            float out = m < 0.01f ? 0.0f : fminf(1.0f, 0.15f + 0.85f * m);
+            // Smooth soft-knee curve: immediate linear response on gentle drags, no 0.15 step jump or premature ±32767 whip
+            float out = m < 0.004f ? 0.0f : fminf(1.0f, m / (1.0f + 0.55f * m));
             float k = m > 0.0f ? out / m : 0.0f;
             *rx_inout = (int32_t)(g_drag_vx * k * 32767.0f);
             *ry_inout = (int32_t)(g_drag_vy * k * 32767.0f);

@@ -19,6 +19,7 @@
 #include "../../benchmark_perf.h"
 #include "../../paths.h"
 #include "../../settings.h"
+#include "custom_settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
 #include "reshade.h"
@@ -2183,10 +2184,11 @@ void backend_present(NvnTexture *t) {
             uint64_t now = plat_now_ns();
             if (now - matrix_last >= 2000000000ull) {
                 matrix_last = now;
-                LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d render %.0fx%.0f dynamic %.2f "
+                LOG("[matrix-scale] monotonic-ns %llu frame %llu res %d upscale %d aa %d aspect %d (preset %d) render %.0fx%.0f dynamic %.2f "
                     "scene %.0fx%.0f shadows %d framegen %d\n",
                     (unsigned long long)now, (unsigned long long)total_frames, g_settings.res_mode,
                     g_settings.upscaler, g_settings.antialias, g_settings.aspect,
+                    (int)custom_settings_get()->aspect_preset,
                     os.sx * 1920.0, os.sy * 1080.0, output_scale_dynamic_factor(),
                     os.scene_sx * 1600.0, os.scene_sy * 900.0, g_settings.shadows, g_settings.lsfg);
             }

@@ -3396,21 +3396,27 @@ static VkRect2D scissor_rect(void) {
         bool comp_clip_554 = false;
         bool comp_grid_on = (g_game_version >= 190) && framepace_screen_active_190(33);
         bool album_grid_on = (g_game_version >= 190) && framepace_screen_active_190(32) && !dt_native_album_detail_open();
-        if ((comp_grid_on || album_grid_on) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x80) {
+        bool inv_grid_on = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(46) &&
+                           widescreen_is_inventory_tab() && !framepace_screen_active_190(44);
+        if ((comp_grid_on || album_grid_on || inv_grid_on) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x80) {
             const float *uf = (const float *)(uintptr_t)st.ubuf[0][0].addr;
             float ay = comp_grid_on ? -16.0f : 0.0f;
+            float ly_lo = inv_grid_on ? -240.0f : -265.0f;
+            float ly_hi = inv_grid_on ? 215.0f : 255.0f;
             if (st.ubuf[0][0].size >= 0x230 && uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0) {
-                bool is_arrow_quad =
-                    ((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
-                     (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
-                    fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] - ay) < 6.0f;
+                bool is_arrow_quad = inv_grid_on
+                    ? (uf[132] <= 80.0f && uf[133] <= 100.0f && fabsf(fabsf(uf[19]) - 595.0f) < 35.0f &&
+                       uf[23] >= -120.0f && uf[23] <= 120.0f)
+                    : (((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
+                        (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
+                       fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] - ay) < 6.0f);
                 if (is_arrow_quad)
                     comp_arrow_unclip = true;
-                else if (uf[132] < 750.0f && uf[23] >= -265.0f && uf[23] <= 255.0f)
+                else if (uf[132] < 750.0f && uf[23] >= ly_lo && uf[23] <= ly_hi)
                     comp_clip_554 = true;
             } else if (uf[15] > 1.0f && uf[0] > 0.0f) {
                 float ly_t = uf[7] / uf[15] * 360.0f;
-                if (isfinite(ly_t) && ly_t >= -265.0f && ly_t <= 255.0f)
+                if (isfinite(ly_t) && ly_t >= ly_lo && ly_t <= ly_hi)
                     comp_clip_554 = true;
             }
         }

@@ -316,7 +316,9 @@ void custom_settings_load(void) {
     const char *path = custom_settings_file();
     if (parse_ini_file_locked(path, false)) {
         sanitize_locked();
-        LOG("[custom-settings] loaded %s (aspect %d cam_preset %d)\n", path, g_custom.aspect_preset, g_custom.camera_preset);
+        sync_engine_aspect_locked();
+        LOG("[custom-settings] loaded %s (aspect_preset %d engine_aspect %d cam_preset %d)\n",
+            path, g_custom.aspect_preset, g_settings.aspect, g_custom.camera_preset);
     } else {
         const char *legacy = settings_file();
         bool imported = legacy && *legacy ? parse_ini_file_locked(legacy, true) : false;
@@ -324,6 +326,7 @@ void custom_settings_load(void) {
             g_custom.aspect_preset = CUST_ASPECT_ORIGINAL;
         }
         sanitize_locked();
+        sync_engine_aspect_locked();
         save_locked();
         LOG("[custom-settings] initialized %s (legacy_import=%d)\n", path, imported ? 1 : 0);
     }

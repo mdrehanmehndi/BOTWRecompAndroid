@@ -52,10 +52,10 @@ int launcher_glass_segmented_toggle(const char *id, const char *t0, const char *
         float al = enabled ? 1.0f : 0.45f;
         if (sel) {
             glass_rect(dl, sa, sb, 10 * k, GLASS_GOLD, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
-        } else if (hov || held) {
+        } else if (hov) {
             dl->AddRectFilled(sa, sb, UI_RGBA(0xFF, 0xFF, 0xFF, 0x16), 10 * k, ImDrawFlags_RoundCornersAll);
         }
-        press_ripple_update(bid, held, hit, false, ImGui::GetIO().MousePos);
+        press_ripple_update(bid, held, hit, opt_touch_scroll_active(), ImGui::GetIO().MousePos);
         press_ripple_draw(dl, bid, sa, sb, 10 * k, sel);
         if (foc) focus_ring(dl, sa, sb, 10 * k);
 
@@ -508,11 +508,11 @@ static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char
     glass_rect(dl, a, b, r, gk, ImVec2(0, 0), ds, kDefaultBgFocusX, primary_gold && enabled);
     if (!enabled) {
         dl->AddRectFilled(a, b, UI_RGBA(0x0A, 0x12, 0x14, 0x7A), r, ImDrawFlags_RoundCornersAll);
-    } else if (hov || held) {
+    } else if (hov) {
         dl->AddRectFilled(a, b, primary_gold ? UI_RGBA(0xFF, 0xF3, 0xC8, 0x26) : UI_RGBA(0xFF, 0xFF, 0xFF, 0x16),
                           r, ImDrawFlags_RoundCornersAll);
     }
-    press_ripple_update(bid, enabled && held, enabled && hit, false, ImGui::GetIO().MousePos);
+    press_ripple_update(bid, enabled && held, enabled && hit, opt_touch_scroll_active(), ImGui::GetIO().MousePos);
     press_ripple_draw(dl, bid, a, b, r, primary_gold && enabled);
 
     float al = enabled ? 1.0f : 0.48f;
@@ -654,7 +654,7 @@ void launcher_glass_home_draw(const LauncherGlassHost &h, ImVec2 ds, float s) {
         bool qf = nav_focused(), qheld = ImGui::IsItemActive();
         ImGuiID qid = ImGui::GetItemID();
         glass_rect(dl, q0, q1, qh * 0.5f, GLASS_MIST, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
-        press_ripple_update(qid, qheld, qhit, false, ImGui::GetIO().MousePos);
+        press_ripple_update(qid, qheld, qhit, opt_touch_scroll_active(), ImGui::GetIO().MousePos);
         press_ripple_draw(dl, qid, q0, q1, qh * 0.5f, false);
         if (qhit) ImGui::OpenPopup("##quit_app");
         {

@@ -121,12 +121,8 @@ bool opt_touch_scroll_active(void) {
 
 static float touch_slop_px(void) {
     ImGuiIO &io = ImGui::GetIO();
-    float dp_scale = k / 0.78f;
-    if (g_screen_dp > 0 && g_screen_h_px > 0 && io.DisplaySize.y > 0) {
-        dp_scale = g_screen_dp * (io.DisplaySize.y / (float)g_screen_h_px);
-    }
-    float s = 12.0f * dp_scale;
-    return s < 16.0f ? 16.0f : s > 56.0f ? 56.0f : s;
+    float s = fmaxf(20.0f, io.DisplaySize.y * 0.011f);  // ~23 px on 3000x2120
+    return s > 48.0f ? 48.0f : s;
 }
 
 void ui_touch_scroll() {

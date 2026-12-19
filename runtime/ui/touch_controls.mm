@@ -657,6 +657,14 @@ static int ui_layout(Ctl *c) {
     float close_y = (g_hub_mode == HUB_MODE_UNIFIED)
                     ? (basis.vp_y + basis.header_h * 0.50f)
                     : (ry + 5.0f * u);
+    // On Inventory (sid=46), shift the auto-X close pill cleanly below the top-right rupee counter row
+    // so the rupee count (e.g. "70") is 100% unobstructed and the close pill remains safely on-screen.
+    if (widescreen_is_inventory_tab() && !hub_is_modal_locked()) {
+        float min_clear_y = (g_hub_mode == HUB_MODE_UNIFIED)
+                            ? (basis.vp_y + basis.header_h + cr_close + 6.0f * basis.fit_s)
+                            : (ry + 12.5f * u);
+        if (close_y < min_clear_y) close_y = min_clear_y;
+    }
     c[n++] = (Ctl){close_x, close_y, cr_close, TB_B, hub_is_modal_locked() ? "BACK" : "CLOSE", false, 0, 0, -1};
     if (hc->show_pause_pills && widescreen_is_inventory_tab() && hub_live_group_190() == 1 && hub_live_tab_190(1) == 1) {
         float f_cy, f_h;
@@ -1496,17 +1504,19 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
     if (drag_dx != 0 || drag_dy != 0) {
         float fov_scale = widescreen_fov_sens_scale();
         float sens = (g_settings.touch_drag_sens > 0.1f ? g_settings.touch_drag_sens : 1.0f) * fov_scale;
-        float full = disp_h * 0.8f / sens;  // (pixels a second for a full tilt)
+        float full = disp_h * 0.90f / sens;  // (pixels a second for a full tilt)
         float tx = (float)(drag_dx / dt_cam) / full;
         float ty = (float)(-drag_dy / dt_cam) / full;
         drag_dx = drag_dy = 0;
-        float alpha = 1.0f - expf(-(float)dt_cam / 0.018f);
+        if (tx * drag_vx < 0.0f) drag_vx = 0.0f;
+        if (ty * drag_vy < 0.0f) drag_vy = 0.0f;
+        float alpha = 1.0f - expf(-(float)dt_cam / 0.016f);
         drag_vx += (tx - drag_vx) * alpha;
         drag_vy += (ty - drag_vy) * alpha;
         drag_last_input_ns = now;
-    } else if (drag_last_input_ns != 0 && (now - drag_last_input_ns) <= 32000000ULL) {
-        // Bridge missed Android touch polls while finger stays down so velocity doesn't drop to 0 mid-swipe
-        float hold_decay = expf(-(float)dt_cam / 0.028f);
+    } else if (drag_last_input_ns != 0 && (now - drag_last_input_ns) <= 80000000ULL) {
+        // Bridge missed Android touch polls while finger stays down (80 ms covers 30 FPS frames cleanly)
+        float hold_decay = expf(-(float)dt_cam / 0.045f);
         drag_vx *= hold_decay;
         drag_vy *= hold_decay;
     } else {
@@ -1515,8 +1525,8 @@ static void drag_frame(void) {  // (t_lock held) once a presented frame
         return;
     }
     float m = sqrtf(drag_vx * drag_vx + drag_vy * drag_vy);
-    float out = m < 0.01f ? 0 : fminf(1.0f, 0.15f + 0.85f * m);
-    float k = m > 0 ? out / m : 0;
+    float out = m < 0.004f ? 0.0f : fminf(1.0f, m / (1.0f + 0.55f * m));
+    float k = m > 0.0f ? out / m : 0.0f;
     g_touch_rx = (int32_t)(drag_vx * k * 32767), g_touch_ry = (int32_t)(drag_vy * k * 32767);
 }
 

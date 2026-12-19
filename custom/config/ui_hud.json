@@ -4,7 +4,7 @@
   "idle_fade_ms": 2500,
   "fade_in_ms": 350,
   "stroke_width": 1.50,
-  "right_fill_alpha": 14,
+  "right_fill_alpha": 0,
   "cyan_fill_alpha": 95,
   "ivory_r": 239,
   "ivory_g": 233,

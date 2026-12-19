@@ -22,7 +22,7 @@ static void set_ui_defaults(UiHudConfig *c) {
     c->idle_fade_ms = 2500;
     c->fade_in_ms = 350;
     c->stroke_width = 1.5f;
-    c->right_fill_alpha = 14;
+    c->right_fill_alpha = 0;
     c->cyan_fill_alpha = 95;
     c->ivory_r = 239;
     c->ivory_g = 233;

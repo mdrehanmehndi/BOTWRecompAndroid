@@ -703,7 +703,7 @@ static void sid30_apply_sheikah_bg_walk(uint64_t pane, uint64_t root, int depth,
     }
 }
 
-static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t root, int depth, int *visited,
+static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t parent, uint64_t root, int depth, int *visited,
                                         bool do_log, bool map_open, int pause_tab,
                                         bool in_sensor, bool in_scanline, int *sensor_state) {
     if (depth > 14 || *visited >= 8000 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
@@ -795,6 +795,38 @@ static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t ro
                                       !strcmp(pnm, "T_GuideY_01") || !strcmp(pnm, "T_GuideY_00"))) {
                 *fl |= 1u;
                 if (*al == 0) *al = (!strcmp(pnm, "W_BaseY_00")) ? 200 : 255;
+            }
+        }
+        // 2c. Suppress orphaned cyan/blue glow/blur/light/grad backdrop panes in sid=12/13 when no sibling text is visible
+        if ((sid == 12 || sid == 13) && parent >= GUEST_LO && parent + 0x30 < GUEST_HI &&
+            (!strncmp(pnm, "P_Glow", 6) || !strncmp(pnm, "P_Light", 7) || !strncmp(pnm, "P_Blur", 6) ||
+             !strncmp(pnm, "P_Flash", 7) || !strncmp(pnm, "P_Effect", 8) || !strncmp(pnm, "P_Grad", 6))) {
+            bool flurry_keep = (sid == 12 && __atomic_load_n(&g_native_flurry_on, __ATOMIC_ACQUIRE) != 0);
+            if (!flurry_keep) {
+                bool has_vis_text = false;
+                uint64_t psent = parent + 0x20;
+                uint64_t plnk = *(const uint64_t *)(uintptr_t)(parent + 0x28);
+                for (int k = 0; k < 24 && plnk && plnk != psent; k++) {
+                    if (plnk < GUEST_LO + 8 || plnk + 0x10 >= GUEST_HI) break;
+                    uint64_t sib = plnk - 0x08;
+                    if (sib >= GUEST_LO && sib + 0x60 < GUEST_HI) {
+                        char snm[32];
+                        eui_find_pane_name(sib, snm);
+                        if (snm[0] == 'T' && snm[1] == '_' &&
+                            (*(const uint8_t *)(uintptr_t)(sib + 0x58) & 1u) &&
+                            *(const uint8_t *)(uintptr_t)(sib + 0x59) > 0) {
+                            has_vis_text = true;
+                            break;
+                        }
+                    }
+                    plnk = *(const uint64_t *)(uintptr_t)(plnk + 0x08);
+                }
+                if (!has_vis_text) {
+                    *fl &= (uint8_t)~1u;
+                    *al = 0;
+                    *ga = 0;
+                    return;
+                }
             }
         }
 
@@ -1025,7 +1057,7 @@ static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t ro
     uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
     for (int i = 0; i < 64 && link && link != sent; i++) {
         if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
-        eui_hide_rstick_guides_walk(sid, link - 0x08, root, depth + 1, visited, do_log,
+        eui_hide_rstick_guides_walk(sid, link - 0x08, pane, root, depth + 1, visited, do_log,
                                     map_open, pause_tab, in_sensor, in_scanline, sensor_state);
         link = *(const uint64_t *)(uintptr_t)(link + 0x08);
     }
@@ -1069,7 +1101,7 @@ static void eui_hide_rstick_guides(void) {
             continue;
         }
         int visited = 0;
-        eui_hide_rstick_guides_walk(sid, root, root, 0, &visited, do_log, map_open, pause_tab, false, false, &sensor_state);
+        eui_hide_rstick_guides_walk(sid, root, 0, root, 0, &visited, do_log, map_open, pause_tab, false, false, &sensor_state);
     }
     widescreen_set_map_sensor_state(map_open ? sensor_state : 0);
 }
