@@ -43,6 +43,7 @@ static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
 static bool mock_hud_on = true, mock_talk = false;
 static uint64_t frame = 100, scene = 100;
+volatile int g_movie_playing = 0;
 
 bool framepace_on_title(void) { return title; }
 bool framepace_in_menu(void) { return menu; }
