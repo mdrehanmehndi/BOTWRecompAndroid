@@ -143,7 +143,8 @@ val prepareBotwRecompAndroid by tasks.registering {
     val smaa = repo.resolve("third_party/smaa/SMAA.hlsl")
     val font = repo.resolve("third_party/fonts/Baloo2/Baloo2-SemiBold.ttf")
     val icon = repo.resolve("assets/artwork/triforce-icon-v2.png")
-    val background = repo.resolve("assets/artwork/great-plateau-background-v2.png")
+    val customBg = repo.resolve("custom/assets/artwork/great-plateau-background-v2.png")
+    val background = if (customBg.exists()) customBg else repo.resolve("assets/artwork/great-plateau-background-v2.png")
     val touchSkin = repo.resolve("assets/artwork/sheikah-touch-atlas-v1.png")
     val touchActions = repo.resolve("assets/artwork/touch-actions-v1.png")
     // the menus' BOTW Mobile UI v2.1 (runtime/ui/ui_theme.mm): Karla (OFL) in four weights and the icon atlas

@@ -7,6 +7,7 @@ add_library(botw_custom STATIC
     src/shell/config_hot.c
     src/shell/custom_settings.c
     src/shell/menu_custom_tabs.mm
+    src/shell/launcher_glass.mm
     src/shell/bps_patcher.c
     src/shell/botw_font.cpp
     src/camera/aspect_7_5_eui.c
@@ -15,7 +16,10 @@ add_library(botw_custom STATIC
     src/hud/custom_hud.cpp
 )
 
-set_source_files_properties(src/shell/menu_custom_tabs.mm PROPERTIES
+set_source_files_properties(
+    src/shell/menu_custom_tabs.mm
+    src/shell/launcher_glass.mm
+    PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "-xc++"
 )

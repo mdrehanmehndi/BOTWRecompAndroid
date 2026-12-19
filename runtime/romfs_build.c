@@ -26,12 +26,15 @@
 #define EMPTY 0xFFFFFFFFu
 #define DATA_START 0x200u
 
+enum { SRC_DISK = 0, SRC_CALLBACK = 1, SRC_BASE_IMAGE = 2 };
+
 typedef struct Dir Dir;
 typedef struct {
-    char *name, *path;  // path: on disk (romfs_build), or relative to the image's root (romfs_build_entries)
-    uint64_t size, data_off;
+    char *name, *path, *rel;  // path: on disk or rel; rel: relative path inside RomFS ("a/b/c")
+    uint64_t size, data_off, base_off;
     uint32_t off;  // entry offset in the file table
-    int index;     // (romfs_build_entries) the entry's index, for its open callback
+    int index;     // (SRC_CALLBACK) the entry's index, for its open callback
+    int source_kind;
     Dir *parent;
 } File;
 struct Dir {
@@ -39,7 +42,7 @@ struct Dir {
     Dir *parent;
     Dir **dirs;
     File **files;
-    int ndirs, nfiles;
+    int ndirs, nfiles, sorted_n;
     uint32_t off;  // entry offset in the directory table
 };
 
@@ -85,7 +88,7 @@ static Dir *scan(const char *path, const char *name, Dir *parent, int depth) {
 static void free_tree(Dir *d) {
     if (!d) return;
     for (int i = 0; i < d->ndirs; i++) free_tree(d->dirs[i]);
-    for (int i = 0; i < d->nfiles; i++) free(d->files[i]->name), free(d->files[i]->path), free(d->files[i]);
+    for (int i = 0; i < d->nfiles; i++) free(d->files[i]->name), free(d->files[i]->path), free(d->files[i]->rel), free(d->files[i]);
     free(d->dirs), free(d->files), free(d->name), free(d->path), free(d);
 }
 
@@ -196,13 +199,14 @@ int romfs_check_dir(int version, const char *dir, char *why, size_t why_size) {
     return r;
 }
 
-// Where the file data comes from (romfs_build: paths on disk; romfs_build_entries: descriptors from a callback), and
-// which files also get a loose copy under keep_dir.
+// Where the file data comes from (romfs_build: paths on disk; romfs_build_entries: descriptors from a callback;
+// romfs_build_merged: callback + base_fd or disk), and which files also get a loose copy under keep_dir.
 typedef struct {
     int (*open_fd)(void *ctx, int index);  // NULL: fopen(File.path)
     void *ctx;
     const char *keep_dir;
     bool (*keep)(const char *rel);
+    int base_fd;  // >= 0 for SRC_BASE_IMAGE pread
 } Source;
 
 static bool mkdirs_for(const char *file) {  // the folders a file's path needs
@@ -218,33 +222,52 @@ static bool copy_data(FILE *out, const File *f, const Source *src, uint8_t *buf,
                       uint64_t total, void (*progress)(uint64_t, uint64_t), char *err, size_t err_size,
                       bool *write_failed) {
     FILE *in = NULL;
+    bool use_pread = false;
     *write_failed = false;
-    if (src && src->open_fd) {
+    if (f->source_kind == SRC_BASE_IMAGE && src && src->base_fd >= 0) {
+        use_pread = true;
+    } else if ((f->source_kind == SRC_CALLBACK || (src && src->open_fd && f->source_kind != SRC_DISK)) && src && src->open_fd) {
         int fd = src->open_fd(src->ctx, f->index);
         in = fd >= 0 ? fdopen(fd, "rb") : NULL;
         if (!in && fd >= 0) close(fd);
     } else {
         in = fopen(f->path, "rb");
     }
-    if (!in) { snprintf(err, err_size, "can't open it"); return false; }
+    if (!use_pread && !in) { snprintf(err, err_size, "can't open it"); return false; }
     FILE *copy = NULL;
-    if (src && src->keep && src->keep(f->path)) {
+    const char *rel_path = f->rel ? f->rel : f->path;
+    if (src && src->keep && rel_path && src->keep(rel_path)) {
         char p[2048];
-        snprintf(p, sizeof p, "%s/%s", src->keep_dir, f->path);
+        snprintf(p, sizeof p, "%s/%s", src->keep_dir, rel_path);
         mkdirs_for(p);
-        if (!(copy = fopen(p, "wb"))) { fclose(in); snprintf(err, err_size, "can't write its copy"); return false; }
+        if (!(copy = fopen(p, "wb"))) { if (in) fclose(in); snprintf(err, err_size, "can't write its copy"); return false; }
     }
-    uint64_t left = f->size;
+    uint64_t left = f->size, cur_off = 0;
     bool ok = true;
     while (left && ok) {
         size_t want = left < bufsize ? (size_t)left : bufsize;
-        size_t got = fread(buf, 1, want, in);
-        if (got != want) {  // (an error, or the file shorter than the folder listing said)
-            if (ferror(in)) snprintf(err, err_size, "read error (%s)", strerror(errno));
-            else snprintf(err, err_size, "it ended at %llu of %llu bytes", (unsigned long long)(f->size - left + got),
-                          (unsigned long long)f->size);
-            ok = false;
-        } else if (fwrite(buf, 1, got, out) != got || (copy && fwrite(buf, 1, got, copy) != got)) {
+        size_t got = 0;
+        if (use_pread) {
+            while (got < want) {
+                ssize_t r = pread(src->base_fd, buf + got, want - got, (off_t)(f->base_off + cur_off + got));
+                if (r <= 0) {
+                    snprintf(err, err_size, "base image read error (%s)", r < 0 ? strerror(errno) : "eof");
+                    ok = false;
+                    break;
+                }
+                got += (size_t)r;
+            }
+            cur_off += got;
+        } else {
+            got = fread(buf, 1, want, in);
+            if (got != want) {  // (an error, or the file shorter than the folder listing said)
+                if (ferror(in)) snprintf(err, err_size, "read error (%s)", strerror(errno));
+                else snprintf(err, err_size, "it ended at %llu of %llu bytes", (unsigned long long)(f->size - left + got),
+                              (unsigned long long)f->size);
+                ok = false;
+            }
+        }
+        if (ok && (fwrite(buf, 1, got, out) != got || (copy && fwrite(buf, 1, got, copy) != got))) {
             *write_failed = true;
             ok = false;
         }
@@ -252,11 +275,11 @@ static bool copy_data(FILE *out, const File *f, const Source *src, uint8_t *buf,
         *done += got;
         if (progress) progress(*done, total);
     }
-    if (ok && src && src->open_fd && fgetc(in) != EOF) {  // (larger than listed: not the file it was)
+    if (!use_pread && ok && f->source_kind == SRC_CALLBACK && fgetc(in) != EOF) {
         snprintf(err, err_size, "it's larger than the folder listing said");
         ok = false;
     }
-    fclose(in);
+    if (in) fclose(in);
     if (copy && fclose(copy) != 0 && ok) *write_failed = true, ok = false;
     return ok;
 }
@@ -472,7 +495,47 @@ static Dir *tree_child(Dir *d, const char *name) {
 static void tree_sort(Dir *d) {
     if (d->ndirs) qsort(d->dirs, d->ndirs, sizeof *d->dirs, by_name_dir);
     if (d->nfiles) qsort(d->files, d->nfiles, sizeof *d->files, by_name_file);
+    d->sorted_n = d->nfiles;
     for (int i = 0; i < d->ndirs; i++) tree_sort(d->dirs[i]);
+}
+
+static File *dir_find_file_sorted(Dir *d, const char *name) {
+    int lo = 0, hi = d->sorted_n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        int c = strcmp(name, d->files[mid]->name);
+        if (c == 0) return d->files[mid];
+        if (c < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    for (int i = d->sorted_n; i < d->nfiles; i++)
+        if (!strcmp(name, d->files[i]->name)) return d->files[i];
+    return NULL;
+}
+
+static File *tree_put_file(Dir *root, const char *rel_in, bool replace) {
+    char rel[1024];
+    snprintf(rel, sizeof rel, "%s", rel_in);
+    for (char *s = rel; *s; s++)
+        if ((s == rel || s[-1] == '/') && *s == '.') return NULL;
+    Dir *d = root;
+    char *part = rel, *slash;
+    while ((slash = strchr(part, '/'))) {
+        *slash = 0;
+        if (*part) d = tree_child(d, part);
+        part = slash + 1;
+    }
+    if (!*part) return NULL;
+    if (replace) {
+        File *existing = dir_find_file_sorted(d, part);
+        if (existing) return existing;
+    }
+    File *f = calloc(1, sizeof *f);
+    f->name = strdup(part);
+    f->parent = d;
+    d->files = realloc(d->files, sizeof *d->files * (d->nfiles + 1));
+    d->files[d->nfiles++] = f;
+    return f;
 }
 
 bool romfs_build_entries(const RomfsEntry *entries, int n, int (*open_fd)(void *ctx, int index), void *ctx,
@@ -481,28 +544,181 @@ bool romfs_build_entries(const RomfsEntry *entries, int n, int (*open_fd)(void *
     Dir *root = calloc(1, sizeof *root);
     root->name = strdup(""), root->path = strdup("");
     for (int i = 0; i < n; i++) {
-        char rel[1024];
-        snprintf(rel, sizeof rel, "%s", entries[i].path);
-        Dir *d = root;
-        char *part = rel, *slash;
-        bool hidden = false;
-        for (char *s = rel; *s; s++)  // (as scan(): hidden files and folders aren't the game's - nor their folders)
-            if ((s == rel || s[-1] == '/') && *s == '.') hidden = true;
-        if (hidden) continue;
-        while ((slash = strchr(part, '/'))) {
-            *slash = 0;
-            if (*part) d = tree_child(d, part);
-            part = slash + 1;
-        }
-        if (!*part) continue;
-        File *f = calloc(1, sizeof *f);
-        f->name = strdup(part), f->path = strdup(entries[i].path), f->size = entries[i].size, f->index = i, f->parent = d;
-        d->files = realloc(d->files, sizeof *d->files * (d->nfiles + 1));
-        d->files[d->nfiles++] = f;
+        File *f = tree_put_file(root, entries[i].path, false);
+        if (!f) continue;
+        f->path = strdup(entries[i].path);
+        f->rel = strdup(entries[i].path);
+        f->size = entries[i].size;
+        f->index = i;
+        f->source_kind = SRC_CALLBACK;
     }
     tree_sort(root);
-    Source src = {open_fd, ctx, keep_dir, keep};
+    Source src = {open_fd, ctx, keep_dir, keep, -1};
     bool ok = write_image(root, &src, out_path, progress, why, why_size);
+    free_tree(root);
+    return ok;
+}
+
+typedef struct { Dir *root; } BaseImgTreeCtx;
+static void base_img_tree_add(void *ud, const char *path, uint64_t off, uint64_t size) {
+    BaseImgTreeCtx *c = ud;
+    File *f = tree_put_file(c->root, path, false);
+    if (!f) return;
+    f->path = strdup(path);
+    f->rel = strdup(path);
+    f->size = size;
+    f->base_off = off;
+    f->source_kind = SRC_BASE_IMAGE;
+}
+
+static void assign_disk_rels(Dir *d, size_t skip) {
+    for (int i = 0; i < d->nfiles; i++) {
+        if (!d->files[i]->rel && d->files[i]->path && strlen(d->files[i]->path) > skip)
+            d->files[i]->rel = strdup(d->files[i]->path + skip);
+    }
+    for (int i = 0; i < d->ndirs; i++) assign_disk_rels(d->dirs[i], skip);
+}
+
+static void overlay_disk_dir(Dir *root, const char *dir_path, const char *prefix, int depth) {
+    if (depth > 32) return;
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char host[2048], rel[1024];
+        snprintf(host, sizeof host, "%s/%s", dir_path, e->d_name);
+        snprintf(rel, sizeof rel, "%s%s%s", prefix, prefix[0] ? "/" : "", e->d_name);
+        struct stat st;
+        if (stat(host, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            overlay_disk_dir(root, host, rel, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            File *f = tree_put_file(root, rel, true);
+            if (!f) continue;
+            free(f->path);
+            free(f->rel);
+            f->path = strdup(host);
+            f->rel = strdup(rel);
+            f->size = (uint64_t)st.st_size;
+            f->source_kind = SRC_DISK;
+        }
+    }
+    closedir(d);
+}
+
+static Dir *build_merged_base_tree(const char *base_path, int *out_base_fd, char *why, size_t why_size) {
+    *out_base_fd = -1;
+    struct stat st;
+    if (stat(base_path, &st) != 0) {
+        if (why) snprintf(why, why_size, "can't read base %s", base_path);
+        return NULL;
+    }
+    Dir *root = NULL;
+    if (S_ISDIR(st.st_mode)) {
+        root = scan(base_path, "", NULL, 0);
+        if (!root) {
+            if (why) snprintf(why, why_size, "can't scan base %s", base_path);
+            return NULL;
+        }
+        assign_disk_rels(root, strlen(base_path) + 1);
+    } else if (S_ISREG(st.st_mode)) {
+        int fd = open(base_path, O_RDONLY);
+        if (fd < 0) {
+            if (why) snprintf(why, why_size, "can't open base %s", base_path);
+            return NULL;
+        }
+        root = calloc(1, sizeof *root);
+        root->name = strdup(""), root->path = strdup("");
+        BaseImgTreeCtx ctx = {root};
+        if (!romfs_image_files(fd, base_img_tree_add, &ctx, why, why_size)) {
+            close(fd);
+            free_tree(root);
+            return NULL;
+        }
+        *out_base_fd = fd;
+    } else {
+        if (why) snprintf(why, why_size, "unsupported base %s", base_path);
+        return NULL;
+    }
+    tree_sort(root);
+    return root;
+}
+
+int romfs_check_merged(int version, const char *base_path, const char *const *upd_paths, int n_upd,
+                       const char *upd_version_txt, char *why, size_t why_size) {
+    int base_fd = -1;
+    Dir *root = build_merged_base_tree(base_path, &base_fd, why, why_size);
+    if (base_fd >= 0) close(base_fd);
+    if (!root) return ROMFS_SET_DAMAGED;
+    for (int i = 0; i < n_upd; i++) {
+        File *f = tree_put_file(root, upd_paths[i], true);
+        if (f && !f->rel) f->rel = strdup(upd_paths[i]);
+    }
+    tree_sort(root);
+    Lists l = {0};
+    flatten(root, &l);
+    const char **paths = malloc(sizeof *paths * (size_t)(l.nf ? l.nf : 1));
+    for (int i = 0; i < l.nf; i++) paths[i] = l.files[i]->rel ? l.files[i]->rel : l.files[i]->path;
+    int r = romfs_check_set(version, paths, l.nf, upd_version_txt ? upd_version_txt : "", why, why_size);
+    free(paths);
+    free(l.dirs), free(l.files);
+    free_tree(root);
+    return r;
+}
+
+int romfs_check_layered_dirs(int version, const char *base_dir, const char *upd_dir, char *why, size_t why_size) {
+    int base_fd = -1;
+    Dir *root = build_merged_base_tree(base_dir, &base_fd, why, why_size);
+    if (base_fd >= 0) close(base_fd);
+    if (!root) return ROMFS_SET_DAMAGED;
+    overlay_disk_dir(root, upd_dir, "", 0);
+    tree_sort(root);
+    Lists l = {0};
+    flatten(root, &l);
+    const char **paths = malloc(sizeof *paths * (size_t)(l.nf ? l.nf : 1));
+    for (int i = 0; i < l.nf; i++) paths[i] = l.files[i]->rel ? l.files[i]->rel : l.files[i]->path;
+    char txt[64] = "", p[4096];
+    snprintf(p, sizeof p, "%s/System/Version.txt", upd_dir);
+    FILE *f = fopen(p, "rb");
+    if (!f) {
+        snprintf(p, sizeof p, "%s/System/Version.txt", base_dir);
+        f = fopen(p, "rb");
+    }
+    if (f) {
+        txt[fread(txt, 1, sizeof txt - 1, f)] = 0;
+        fclose(f);
+    }
+    int r = romfs_check_set(version, paths, l.nf, txt, why, why_size);
+    free(paths);
+    free(l.dirs), free(l.files);
+    free_tree(root);
+    return r;
+}
+
+bool romfs_build_merged(const char *base_path, const RomfsEntry *upd_entries, int n_upd,
+                        int (*open_upd_fd)(void *ctx, int index), void *ctx, const char *out_path,
+                        const char *keep_dir, bool (*keep)(const char *rel),
+                        void (*progress)(uint64_t done, uint64_t total), char *why, size_t why_size) {
+    int base_fd = -1;
+    Dir *root = build_merged_base_tree(base_path, &base_fd, why, why_size);
+    if (!root) return false;
+    for (int i = 0; i < n_upd; i++) {
+        File *f = tree_put_file(root, upd_entries[i].path, true);
+        if (!f) continue;
+        free(f->path);
+        free(f->rel);
+        f->path = strdup(upd_entries[i].path);
+        f->rel = strdup(upd_entries[i].path);
+        f->size = upd_entries[i].size;
+        f->index = i;
+        f->base_off = 0;
+        f->source_kind = SRC_CALLBACK;
+    }
+    tree_sort(root);
+    Source src = {open_upd_fd, ctx, keep_dir, keep, base_fd};
+    bool ok = write_image(root, &src, out_path, progress, why, why_size);
+    if (base_fd >= 0) close(base_fd);
     free_tree(root);
     return ok;
 }
@@ -665,16 +881,11 @@ struct RomfsVirtual {
     pthread_mutex_t lock;  // (reads from several threads: the open files are shared)
 };
 
-RomfsVirtual *romfs_virtual_open(const char *dir, char *why, size_t why_size) {
-    Dir *root = scan(dir, "", NULL, 0);
-    if (!root) {
-        if (why) snprintf(why, why_size, "can't read %s", dir);
-        return NULL;
-    }
+static RomfsVirtual *virtual_from_tree(Dir *root, const char *label, char *why, size_t why_size) {
     RomfsVirtual *v = calloc(1, sizeof *v);
     v->root = root;
     if (!make_tables(root, &v->t)) {
-        if (why) snprintf(why, why_size, "no game files found in %s", dir);
+        if (why) snprintf(why, why_size, "no game files found in %s", label);
         romfs_virtual_close(v);
         return NULL;
     }
@@ -691,6 +902,34 @@ RomfsVirtual *romfs_virtual_open(const char *dir, char *why, size_t why_size) {
     for (int i = 0; i < VFD_SLOTS; i++) v->fds[i].file = -1, v->fds[i].fd = -1;
     pthread_mutex_init(&v->lock, NULL);
     return v;
+}
+
+RomfsVirtual *romfs_virtual_open(const char *dir, char *why, size_t why_size) {
+    Dir *root = scan(dir, "", NULL, 0);
+    if (!root) {
+        if (why) snprintf(why, why_size, "can't read %s", dir);
+        return NULL;
+    }
+    return virtual_from_tree(root, dir, why, why_size);
+}
+
+RomfsVirtual *romfs_virtual_open_layered(const char *base_dir, const char *update_dir, char *why, size_t why_size) {
+    Dir *root = scan(base_dir, "", NULL, 0);
+    if (!root) {
+        if (why) snprintf(why, why_size, "can't read %s", base_dir);
+        return NULL;
+    }
+    tree_sort(root);
+    struct stat st;
+    if (update_dir && *update_dir && stat(update_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+        overlay_disk_dir(root, update_dir, "", 0);
+        tree_sort(root);
+    } else if (update_dir && *update_dir) {
+        free_tree(root);
+        if (why) snprintf(why, why_size, "can't read %s", update_dir);
+        return NULL;
+    }
+    return virtual_from_tree(root, base_dir, why, why_size);
 }
 
 uint64_t romfs_virtual_size(const RomfsVirtual *v) { return v->size; }

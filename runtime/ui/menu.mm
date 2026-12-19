@@ -366,7 +366,7 @@ static void style_init(void) {
     ImGui::StyleColorsDark();
     s.WindowRounding = 14; s.FrameRounding = 8; s.GrabRounding = 8; s.TabRounding = 8; s.ChildRounding = 10;
     s.WindowPadding = ImVec2(28, 24); s.FramePadding = ImVec2(14, 8); s.ItemSpacing = ImVec2(14, 12);
-    s.WindowBorderSize = 0; s.ScrollbarSize = 18;
+    s.WindowBorderSize = 0; s.PopupBorderSize = 0; s.ChildBorderSize = 0; s.ScrollbarSize = 18;
     ImVec4 *c = s.Colors;
     ImVec4 gold(0.93f, 0.76f, 0.33f, 1), gold_dim(0.62f, 0.49f, 0.20f, 1), green(0.15f, 0.36f, 0.25f, 1);
     c[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.09f, 0.08f, 0.94f);
@@ -1284,6 +1284,7 @@ static void keyboard_draw_touch(ImGuiIO &io, float scale, bool appearing) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(24 * scale, 20 * scale));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18 * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12 * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::Begin("##kbd", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                     ImGuiWindowFlags_AlwaysAutoResize);
     ImFont *big = g_menu_font_big ? g_menu_font_big : g_font_big, *small = g_menu_font ? g_menu_font : g_font;
@@ -1309,7 +1310,7 @@ static void keyboard_draw_touch(ImGuiIO &io, float scale, bool appearing) {
     ImGui::TextDisabled("%d / %d", letters, g_kbd_max);
     ImGui::PopFont();
     ImGui::End();
-    ImGui::PopStyleVar(5);
+    ImGui::PopStyleVar(6);
 }
 #endif
 
@@ -1422,16 +1423,14 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             tabs[ntabs++] = {names[i], i, true};
         }
 #ifdef __ANDROID__
-    // The BOTW Mobile UI v2.1 frame (design/mobile-menu-v2, ui/ui_theme.h): the Great Plateau art under its gradient
-    // over the whole screen; in the safe area a header (crest, app name, "Settings", the session), the tabs (sideways
-    // when they don't fit), the page (option rows: option_rows.mm) and a footer - Back, and Restore defaults on Video
-    // and Audio (asks first). The page ids stay (LARECOMP_MENU_TAB, the controller's L / R).
+    // Liquid Glass Settings UI: Kawase-blurred wallpaper backdrop, left category sidebar with frosted gold glass
+    // pill selection indicator, grouped frosted-glass section cards, and touch-slop scrolling.
     if (g_tab_request_ext != -2) { g_tab_request = g_tab_request_ext; g_tab_request_ext = -2; }
     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab_request && tabs[i].on) g_tab = tabs[i].id;
     bool available = false;
     for (int i = 0; i < ntabs; i++) available |= tabs[i].id == g_tab && tabs[i].on;
     if (!available) g_tab = prelaunch ? -1 : 0;
-    static int shown_tab = -99;  // (the tab bar scrolls to a newly picked tab)
+    static int shown_tab = -99;
     bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
     if (!popup && !ui_text_busy()) {
         int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) ? 1 : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) ? -1 : 0;
@@ -1447,159 +1446,235 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     frame_begin(io.DisplaySize.y);
     ImDrawList *wdl = ImGui::GetWindowDrawList();
     ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-    background(wdl, wp, ImVec2(wp.x + ws.x, wp.y + ws.y));
+    background_blurred(wdl, wp, ImVec2(wp.x + ws.x, wp.y + ws.y), kDefaultBgFocusX,
+                       in_game ? UI_RGBA(0x0A, 0x12, 0x14, 0x7A) : UI_RGBA(0x0A, 0x12, 0x14, 0x5C));
     ImVec4 in = insets();
     ImVec2 A(wp.x + in.x, wp.y + in.y), B(wp.x + ws.x - in.z, wp.y + ws.y - in.w);
     float W = B.x - A.x, H = B.y - A.y;
-    bool nar = io.DisplaySize.x / k < 700, low = H / k < 600;  // (style.css @media 700; a low landscape screen: tighter)
+    bool nar = io.DisplaySize.x / k < 560, low = H / k < 520;
 
-    // ---- header: the crest in its box, "BOTWRecompAndroid" over "Settings"; the session on the right
-    // (tighter than style.css's 24 32 20 on a phone: the user, 2026-11-28 - more of the screen for the page)
-    float hx = (nar ? 16 : 20) * k, ht = (low ? 8 : 14) * k, hb = (low ? 8 : 12) * k;
-    float crest = (low ? 36 : 44) * k;
-    float lab_h = size(F_APP), h1_h = size(F_HEADER), id_h = lab_h + 2 * k + h1_h, inner = fmaxf(crest, id_h);
-    float head_h = ht + inner + hb;
-    {
-        ImVec2 c0(A.x + hx, A.y + ht + (inner - crest) * 0.5f);
-        wdl->AddRectFilled(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_fill, 13 * k);
-        wdl->AddRect(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_border, 13 * k, 0, fmaxf(1, k));
-        icon(wdl, I_CREST, ImVec2(c0.x + crest * 0.5f, c0.y + crest * 0.5f), low ? 24 : 28);
-        float tx = c0.x + crest + 17 * k, ty = A.y + ht + (inner - id_h) * 0.5f;
-        text(wdl, F_APP, ImVec2(tx, ty), col::app_label, "BOTWRecompAndroid", 0, 0, 1.2f);
-        text(wdl, F_HEADER, ImVec2(tx, ty + lab_h + 2 * k), col::text_primary, tr("Settings"), 0, 0, -0.7f);
-        // the project's Discord server at the right end, the session before it
-        float right_x = B.x - hx, sy = A.y + ht + inner * 0.5f;
+    float content_x = A.x, content_y = A.y, content_w = W, content_h = H;
+    bool show_restore = (g_tab == 0 || g_tab == 1);
+
+    if (!nar) {
+        // ---- Left Liquid Glass Category Sidebar ----
+        float pad_out = (low ? 10 : 14) * k;
+        float sb_w = fminf(248 * k, fmaxf(196 * k, W * 0.24f));
+        ImVec2 sb0(A.x + pad_out, A.y + pad_out), sb1(sb0.x + sb_w, B.y - pad_out);
+        glass_rect(wdl, sb0, sb1, 20 * k, GLASS_DOCK, wp, ws, kDefaultBgFocusX, true);
+
+        float sx = sb0.x + 14 * k, sw = sb_w - 28 * k, sy = sb0.y + (low ? 12 : 16) * k;
+        float crest = (low ? 30 : 34) * k;
+        wdl->AddRectFilled(ImVec2(sx, sy), ImVec2(sx + crest, sy + crest), col::crest_fill, 10 * k, ImDrawFlags_RoundCornersAll);
+        wdl->AddRect(ImVec2(sx, sy), ImVec2(sx + crest, sy + crest), col::crest_border, 10 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
+        icon(wdl, I_CREST, ImVec2(sx + crest * 0.5f, sy + crest * 0.5f), low ? 18 : 21);
         {
-            float dh = fminf(40 * k, inner);
-            ImVec2 dsz = discord_size(dh);
-            if (discord_button(ImVec2(right_x - dsz.x, sy - dh * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
-            right_x -= dsz.x + 20 * k;
+            SizeOverride so(low ? 18 : 20);
+            text(wdl, F_HEADER, ImVec2(sx + crest + 11 * k, sy + (crest - size(F_HEADER)) * 0.5f - 2 * k),
+                 col::text_primary, tr("Settings"), 0, 0, -0.5f);
         }
-        if (!nar) {
+        sy += crest + (low ? 8 : 10) * k;
+        {
             const char *sess = tr(in_game ? "Game in progress" : "Before playing");
-            float sw = text_size(F_SESSION, sess).x;
-            text(wdl, F_SESSION, ImVec2(right_x - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
-            wdl->AddCircleFilled(ImVec2(right_x - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
+            float cy_s = sy + size(F_APP) * 0.5f;
+            wdl->AddCircleFilled(ImVec2(sx + 4 * k, cy_s), 3.2f * k,
+                                 in_game ? col::status_online : col::gold, 12);
+            text(wdl, F_APP, ImVec2(sx + 13 * k, sy), col::session_text, sess);
+            sy += size(F_APP) + (low ? 8 : 12) * k;
         }
-        wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k));
-    }
+        wdl->AddLine(ImVec2(sx, sy), ImVec2(sx + sw, sy), col::header_border, fmaxf(1, k * 0.55f));
+        sy += (low ? 8 : 10) * k;
 
-    // ---- tabs: 17 / 600, padding 14 20 17, min 54 tall; the open one in light gold, underlined, a faint glow
-    float tab_h = fmaxf(48 * k, (12 + 14) * k + size(F_TAB)), tabs_top = A.y + head_h, tabs_pad = 4 * k;
-    float tabs_x = (nar ? 8 : 12) * k;
-    {
-        ImGui::SetCursorScreenPos(ImVec2(A.x, tabs_top));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(tabs_x, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6 * k, 0));
-        ImGui::BeginChild("##tabs", ImVec2(W, tabs_pad + tab_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+        float foot_btn_h = 44 * k, foot_gap = 8 * k;
+        float dh_sb = low ? 0.0f : 34 * k;
+        float foot_total_h = foot_btn_h + (show_restore ? (foot_btn_h + foot_gap) : 0) +
+                             (dh_sb > 0 ? (dh_sb + foot_gap) : 0) + 14 * k;
+        float list_h = fmaxf(60 * k, sb1.y - foot_total_h - sy - 6 * k);
+
+        ImGui::SetCursorScreenPos(ImVec2(sb0.x + 8 * k, sy));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6 * k, 2 * k));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 4 * k));
+        ImGui::BeginChild("##sidebar_tabs", ImVec2(sb_w - 16 * k, list_h), ImGuiChildFlags_AlwaysUseWindowPadding,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened);
         ImGui::PopStyleVar(2);
-        {   // (a finger dragged sideways scrolls the tabs; a drag never picks one)
-            static float x0, s0;
-            static bool hdrag;
-            if (io.MouseSource == ImGuiMouseSource_TouchScreen) {
-                if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered()) x0 = io.MousePos.x, s0 = ImGui::GetScrollX(), hdrag = false;
-                if (io.MouseDown[0] && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
-                    fabsf(io.MousePos.x - x0) > 8 * k && ImGui::GetScrollMaxX() > 0)
-                    hdrag = true;
-                if (hdrag && io.MouseDown[0]) ImGui::ClearActiveID(), ImGui::SetScrollX(s0 - (io.MousePos.x - x0));
-                if (!io.MouseDown[0]) hdrag = false;
-            }
-        }
-        ImDrawList *dl = ImGui::GetWindowDrawList();
-        ImGui::SetCursorPosY(tabs_pad);
+        ui_touch_scroll();
+        ImDrawList *sdl = ImGui::GetWindowDrawList();
+        float item_h = (low ? 40 : 44) * k;
         for (int i = 0; i < ntabs; i++) {
             const Tab &t = tabs[i];
-            if (i) ImGui::SameLine();
             ImGui::PushID(t.id);
             const char *nm = tr(t.id == -1 ? "Files" : t.name);
-            // (the approved Sheikah icon before the name: Files, Video, Audio, Controls - touch -, Mods, Multiplayer, Quit)
             SheikahIcon ti = t.id == -1 ? S_FILES : t.id == 0 ? S_VIDEO : t.id == 1 ? S_AUDIO : t.id == 8 ? S_TOUCH
                            : t.id == 10 ? S_MODS : t.id == 11 ? S_MULTIPLAYER : t.id == 12 ? S_SETTINGS : t.id == 9 ? S_EXIT : S_NONE;
-            float iw = ti != S_NONE ? (32 + 10) * k : 0;
-            float tw = text_size(F_TAB, nm).x + 40 * k + iw;
-            ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + tw, a.y + tab_h);
+            ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + sw, a.y + item_h);
             if (g_focus_tab == t.id || (g_focus_tab == -100 && t.id == g_tab) || (g_focus_tab == -1 && i == 0)) {
                 ImGui::SetKeyboardFocusHere();
                 g_focus_tab = -99;
             }
             ImGui::BeginDisabled(!t.on);
             ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
+            bool hit = ImGui::InvisibleButton("##stab", ImVec2(sw, item_h), ImGuiButtonFlags_EnableNav);
+            ImGui::PopStyleColor();
+            ImGuiID tid = ImGui::GetItemID();
+            bool scroll_cancel = opt_touch_scroll_active();
+            if (scroll_cancel) hit = false;
+            if (hit) g_tab = t.id;
+            bool foc = nav_focused(), held = ImGui::IsItemActive() && !scroll_cancel;
+            bool hov = ImGui::IsItemHovered() && io.MouseSource == ImGuiMouseSource_Mouse;
+            ImGui::EndDisabled();
+
+            bool open = g_tab == t.id;
+            if (open && shown_tab != g_tab) ImGui::SetScrollHereY(0.5f), shown_tab = g_tab;
+            press_ripple_update(tid, held, hit, scroll_cancel, io.MousePos);
+
+            if (open) {
+                sdl->AddRectFilled(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x3A), 12 * k, ImDrawFlags_RoundCornersAll);
+                sdl->AddRect(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x98), 12 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
+                sdl->AddRectFilled(ImVec2(a.x + 2 * k, a.y + 9 * k), ImVec2(a.x + 5.5f * k, b.y - 9 * k),
+                                   col::gold, 2 * k, ImDrawFlags_RoundCornersAll);
+            } else if (hov) {
+                sdl->AddRectFilled(a, b, col::room_hover, 12 * k, ImDrawFlags_RoundCornersAll);
+            }
+            press_ripple_draw(sdl, tid, a, b, 12 * k, open);
+
+            ImU32 c = !t.on ? alpha(col::tab_idle, 0.4f) : open ? UI_RGBA(0xFF, 0xF8, 0xE2, 0xFF) : hov ? IM_COL32_WHITE : col::tab_idle;
+            float tx_off = 12 * k;
+            if (ti != S_NONE) {
+                sicon(sdl, ti, ImVec2(a.x + 12 * k + 13 * k, a.y + item_h * 0.5f), 26, t.on ? 1.0f : 0.4f);
+                tx_off += (26 + 10) * k;
+            }
+            {
+                SizeOverride so(low ? 15 : 16);
+                text(sdl, F_TAB, ImVec2(a.x + tx_off, a.y + (item_h - size(F_TAB)) * 0.5f), c, nm);
+            }
+            if (foc) focus_ring(sdl, ImVec2(a.x + 3 * k, a.y + 3 * k), ImVec2(b.x - 3 * k, b.y - 3 * k), 12 * k);
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+
+        float fy = sb1.y - 12 * k - foot_btn_h;
+        float top_foot_y = fy;
+        if (show_restore) {
+            top_foot_y -= foot_gap + foot_btn_h;
+            ImGui::SetCursorScreenPos(ImVec2(sx, top_foot_y));
+            if (button("Restore defaults", B_SUBTLE, I_NONE, false, false, sw)) ImGui::OpenPopup("##restore");
+        }
+        if (dh_sb > 0) {
+            float dy = top_foot_y - foot_gap - dh_sb;
+            ImVec2 dsz = discord_size(dh_sb);
+            if (discord_button(ImVec2(sx + (sw - dsz.x) * 0.5f, dy), dh_sb)) SDL_OpenURL(DISCORD_INVITE);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(sx, fy));
+        if (button(in_game ? "Back to game" : "Back", B_BACK, I_ARROW_LEFT, false, false, sw)) {
+            if (prelaunch) g_touch_settings_back = true;
+            else set_open(false);
+        }
+
+        content_x = sb1.x + 10 * k;
+        content_y = A.y + pad_out;
+        content_w = fmaxf(120 * k, B.x - pad_out - content_x);
+        content_h = fmaxf(120 * k, B.y - pad_out - content_y);
+    } else {
+        // ---- Compact fallback top-bar layout for ultra-narrow screens ----
+        float hx = 14 * k, ht = 10 * k, hb = 8 * k;
+        float crest = 34 * k, h1_h = size(F_HEADER), inner = fmaxf(crest, h1_h), head_h = ht + inner + hb;
+        ImVec2 c0(A.x + hx, A.y + ht + (inner - crest) * 0.5f);
+        wdl->AddRectFilled(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_fill, 10 * k, ImDrawFlags_RoundCornersAll);
+        wdl->AddRect(c0, ImVec2(c0.x + crest, c0.y + crest), col::crest_border, 10 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
+        icon(wdl, I_CREST, ImVec2(c0.x + crest * 0.5f, c0.y + crest * 0.5f), 20);
+        text(wdl, F_HEADER, ImVec2(c0.x + crest + 12 * k, A.y + ht + (inner - h1_h) * 0.5f), col::text_primary, tr("Settings"), 0, 0, -0.5f);
+        {
+            float dh = fminf(34 * k, inner);
+            ImVec2 dsz = discord_size(dh);
+            if (discord_button(ImVec2(B.x - hx - dsz.x, A.y + ht + (inner - dh) * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
+        }
+        wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k * 0.6f));
+
+        float tab_h = 44 * k, tabs_top = A.y + head_h + 6 * k;
+        ImGui::SetCursorScreenPos(ImVec2(A.x, tabs_top));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10 * k, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * k, 0));
+        ImGui::BeginChild("##tabs", ImVec2(W, tab_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened);
+        ImGui::PopStyleVar(2);
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        for (int i = 0; i < ntabs; i++) {
+            const Tab &t = tabs[i];
+            if (i) ImGui::SameLine();
+            ImGui::PushID(t.id);
+            const char *nm = tr(t.id == -1 ? "Files" : t.name);
+            float tw = text_size(F_TAB, nm).x + 28 * k;
+            ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + tw, a.y + tab_h);
+            ImGui::BeginDisabled(!t.on);
+            ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
             if (ImGui::InvisibleButton("##tab", ImVec2(tw, tab_h), ImGuiButtonFlags_EnableNav)) g_tab = t.id;
             ImGui::PopStyleColor();
-            bool foc = nav_focused(), hov = ImGui::IsItemHovered() && io.MouseSource == ImGuiMouseSource_Mouse;
             ImGui::EndDisabled();
             bool open = g_tab == t.id;
             if (open && shown_tab != g_tab) ImGui::SetScrollHereX(0.5f), shown_tab = g_tab;
             if (open) {
-                dl->AddRectFilledMultiColor(a, b, 0, 0, col::tab_glow, col::tab_glow);
-                dl->AddRectFilled(ImVec2(a.x, b.y - 3 * k), b, col::tab_underline);
+                dl->AddRectFilled(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x3A), 999.0f, ImDrawFlags_RoundCornersAll);
+                dl->AddRect(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x98), 999.0f, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.6f));
             }
-            ImU32 c = !t.on ? alpha(col::tab_idle, 0.4f) : open ? col::tab_selected : hov ? IM_COL32_WHITE : col::tab_idle;
-            if (iw > 0) sicon(dl, ti, ImVec2(a.x + 20 * k + 16 * k, a.y + tab_h * 0.5f - 1.5f * k), 32, t.on ? 1.0f : 0.4f);
-            text(dl, F_TAB, ImVec2(a.x + 20 * k + iw, a.y + (tab_h - size(F_TAB)) * 0.5f - 1.5f * k), c, nm);
-            if (foc) focus_ring(dl, ImVec2(a.x + 4.5f * k, a.y + 4.5f * k), ImVec2(b.x - 4.5f * k, b.y - 4.5f * k), 9 * k);
+            text(dl, F_TAB, ImVec2(a.x + 14 * k, a.y + (tab_h - size(F_TAB)) * 0.5f),
+                 open ? col::tab_selected : col::tab_idle, nm);
             ImGui::PopID();
         }
         ImGui::EndChild();
-    }
 
-    // ---- footer (76 tall, padding 12 28): Back on the left; Restore defaults on Video and Audio on the right
-    float foot_h = 62 * k, foot_y = B.y - foot_h, fx = (nar ? 12 : 20) * k;
-    // ---- the page: padding 24 32 32 (narrow 20 16), rows 0 apart, a thin scrollbar
-    {
-        float top = tabs_top + tabs_pad + tab_h;
-        ImGui::SetCursorScreenPos(ImVec2(A.x, top));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2((nar ? 16 : 24) * k, 14 * k));
-        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 8 * k);
-        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * k);
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, 0);
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, UI_RGBA(0x4E, 0x72, 0x70, 0xFF));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, UI_RGBA(0x5E, 0x86, 0x83, 0xFF));
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, UI_RGBA(0x6E, 0x96, 0x93, 0xFF));
-        ImGui::BeginChild("##touchpage", ImVec2(W, fmaxf(1, foot_y - top)), ImGuiChildFlags_AlwaysUseWindowPadding,
-                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened);
-        ImGui::PopStyleColor(4);
-        ImGui::PopStyleVar(3);  // (ItemSpacing stays 0 for the page)
-        ui_touch_scroll();
-        ImGui::PushFont(font(F_VALUE));  // (pages not yet made of option rows: the menu's text face)
-        ImGui::PushID(g_tab);
-        settings_page(g_tab, scale, in_game, prelaunch);
-        opt_group_end();  // (a page that left its panel open)
-        ImGui::PopID();
-        ImGui::Dummy(ImVec2(0, 8 * k));  // (32 under the last row: 24 of padding + 8)
-        ImGui::PopFont();
-        if (const char *t = getenv("LARECOMP_PAGE_SCROLL")) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(t));  // (test)
-        ImGui::EndChild();
-        ImGui::PopStyleVar();
-    }
-    {
+        float foot_h = 62 * k, foot_y = B.y - foot_h;
         wdl->AddRectFilled(ImVec2(wp.x, foot_y), ImVec2(wp.x + ws.x, wp.y + ws.y), col::footer_fill);
-        wdl->AddLine(ImVec2(wp.x, foot_y), ImVec2(wp.x + ws.x, foot_y), col::header_border, fmaxf(1, k));
-        float by = foot_y + (foot_h - 48 * k) * 0.5f;
-        ImGui::SetCursorScreenPos(ImVec2(A.x + fx, by));
+        wdl->AddLine(ImVec2(wp.x, foot_y), ImVec2(wp.x + ws.x, foot_y), col::header_border, fmaxf(1, k * 0.6f));
+        float by = foot_y + (foot_h - 46 * k) * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(A.x + 12 * k, by));
         if (button(in_game ? "Back to game" : "Back", B_BACK, I_ARROW_LEFT)) {
             if (prelaunch) g_touch_settings_back = true;
             else set_open(false);
         }
-        if (g_tab == 11 && !nar) {  // (Multiplayer: the version it needs)
-            const char *note = tr("Co-op - game version 1.9.0");
-            float nw = text_size(F_APP, note).x;
-            text(wdl, F_APP, ImVec2(A.x + (W - nw) * 0.5f, foot_y + (foot_h - size(F_APP)) * 0.5f), col::footer_note, note);
-        }
-        if (g_tab == 0 || g_tab == 1) {
+        if (show_restore) {
             ImVec2 rs = button_size("Restore defaults", B_SUBTLE);
-            ImGui::SetCursorScreenPos(ImVec2(B.x - fx - rs.x, by));
+            ImGui::SetCursorScreenPos(ImVec2(B.x - 12 * k - rs.x, by));
             if (button("Restore defaults", B_SUBTLE)) ImGui::OpenPopup("##restore");
         }
-        if (confirm("##restore", "Restore video and audio?",
-                    "Restores the video and audio settings together, as before. Saves, game files, mods, drivers and the "
-                    "controls stay as they are.",
-                    "Restore") == 1) {
-            settings_reset_defaults();
-            settings_save();
-        }
+        content_x = A.x;
+        content_y = tabs_top + tab_h + 6 * k;
+        content_w = W;
+        content_h = fmaxf(1, foot_y - content_y);
+    }
+
+    // ---- Scrollable Right Content Area (Liquid Glass Section Cards) ----
+    {
+        ImGui::SetCursorScreenPos(ImVec2(content_x, content_y));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2((nar ? 14 : 18) * k, 10 * k));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 7 * k);
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4 * k);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, 0);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, UI_RGBA(0xFF, 0xFF, 0xFF, 0x3C));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, UI_RGBA(0xE2, 0xC3, 0x75, 0x78));
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, UI_RGBA(0xE2, 0xC3, 0x75, 0xAA));
+        ImGui::BeginChild("##touchpage", ImVec2(content_w, content_h), ImGuiChildFlags_AlwaysUseWindowPadding,
+                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened);
+        ImGui::PopStyleColor(4);
+        ImGui::PopStyleVar(3);
+        ui_touch_scroll();
+        ImGui::PushFont(font(F_VALUE));
+        ImGui::PushID(g_tab);
+        settings_page(g_tab, scale, in_game, prelaunch);
+        opt_group_end();
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0, 14 * k));
+        ImGui::PopFont();
+        if (const char *t = getenv("LARECOMP_PAGE_SCROLL")) ImGui::SetScrollY(ImGui::GetScrollMaxY() * (float)atof(t));
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+    }
+    if (confirm("##restore", "Restore video and audio?",
+                "Restores the video and audio settings together, as before. Saves, game files, mods, drivers and the "
+                "controls stay as they are.",
+                "Restore") == 1) {
+        settings_reset_defaults();
+        settings_save();
     }
     toast_draw();
     g_tab_request = -2;

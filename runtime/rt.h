@@ -125,3 +125,4 @@ uint64_t guest_sym(const char *name);     // cached loader_find_symbol, fatal if
 void *hle_alloc(uint64_t size);           // zeroed guest-visible memory (never freed)
 extern const char *g_romfs_dir;
 extern const char *g_romfs_link;  // the player's own romfs/ used in place (<root>/romfs.link names it): NULL - romfs.bin
+extern const char *g_romfs_update_link;  // optional layered v1.9.0 update romfs/ used in place (<root>/romfs.update.link)

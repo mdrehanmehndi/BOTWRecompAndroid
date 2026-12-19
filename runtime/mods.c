@@ -180,43 +180,63 @@ static bool has_dir(const char *base, const char *sub) {
     return !stat(p, &sb) && S_ISDIR(sb.st_mode);
 }
 
+static const char *mods_hub_dir(void) {
+    const char *hub = getenv("LARECOMP_HOTFIX_DIR");
+    return (hub && *hub) ? hub : "/storage/emulated/0/Download/BOTWRecompHotfix";
+}
+
 bool mods_base(const char *name, char *out, size_t cap) {
     snprintf(out, cap, "mods/%s", name);
     char p[1200];
     if (has_dir(out, "romfs") || has_dir(out, "exefs") || has_dir(out, "bnp")) return true;
     snprintf(p, sizeof p, "mods/%s.link", name);
     FILE *f = fopen(p, "rb");
-    if (!f) return false;
-    size_t n = fread(out, 1, cap - 1, f);
-    fclose(f);
-    out[n] = 0;
-    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
-    return n && (has_dir(out, "romfs") || has_dir(out, "exefs"));
+    if (f) {
+        size_t n = fread(out, 1, cap - 1, f);
+        fclose(f);
+        out[n] = 0;
+        while (n && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
+        if (n && (has_dir(out, "romfs") || has_dir(out, "exefs"))) return true;
+    }
+    if (custom_settings_get()->mods_romfs_enabled && strcmp(name, "romfs") != 0) {
+        snprintf(out, cap, "%s/mods/%s", mods_hub_dir(), name);
+        if (has_dir(out, "romfs") || has_dir(out, "exefs") || has_dir(out, "bnp")) return true;
+    }
+    return false;
 }
 
-int mods_list(ModInfo *out, int max) {
-    DIR *d = opendir("mods");
-    if (!d) return 0;
-    int n = 0;
+static void scan_mods_dir(const char *dir_path, ModInfo *out, int *n, int max) {
+    DIR *d = opendir(dir_path);
+    if (!d) return;
     struct dirent *e;
-    while ((e = readdir(d)) && n < max) {
+    while ((e = readdir(d)) && *n < max) {
         char name[sizeof out->name], base[1024];
         size_t l = strlen(e->d_name);
-        if (e->d_name[0] == '.' || l >= sizeof name) continue;
+        if (e->d_name[0] == '.' || l >= sizeof name || !strcmp(e->d_name, "romfs")) continue;
         snprintf(name, sizeof name, "%s", e->d_name);
         if (l > 5 && !strcmp(name + l - 5, ".link")) name[l - 5] = 0;  // (in place)
         if (!mods_base(name, base, sizeof base)) continue;
         bool dup = false;  // (a folder and a .link of one name: once)
-        for (int k = 0; k < n && !dup; k++) dup = !strcmp(out[k].name, name);
+        for (int k = 0; k < *n && !dup; k++) dup = !strcmp(out[k].name, name);
         if (dup) continue;
-        snprintf(out[n].name, sizeof out[n].name, "%s", name);
-        out[n].on = !in_list(g_settings.mods_off, name);  // (by the mod's name: a .link's file name stayed on for good - #167, #190)
-        out[n].modules = has_modules(base);
-        out[n].code = out[n].modules && in_list(g_settings.mods_code, name);
-        out[n].bnp = bnp_is_mod(base);
-        n++;
+        snprintf(out[*n].name, sizeof out[*n].name, "%s", name);
+        out[*n].on = !in_list(g_settings.mods_off, name);  // (by the mod's name: a .link's file name stayed on for good - #167, #190)
+        out[*n].modules = has_modules(base);
+        out[*n].code = out[*n].modules && in_list(g_settings.mods_code, name);
+        out[*n].bnp = bnp_is_mod(base);
+        (*n)++;
     }
     closedir(d);
+}
+
+int mods_list(ModInfo *out, int max) {
+    int n = 0;
+    scan_mods_dir("mods", out, &n, max);
+    if (custom_settings_get()->mods_romfs_enabled && n < max) {
+        char hub_mods[1100];
+        snprintf(hub_mods, sizeof hub_mods, "%s/mods", mods_hub_dir());
+        scan_mods_dir(hub_mods, out, &n, max);
+    }
     qsort(out, n, sizeof *out, by_order);
     return n;
 }
@@ -392,9 +412,14 @@ void mods_scan(void) {
     }
     if (custom_settings_get()->mods_romfs_enabled) {
         cur = 0;
+        char hub_romfs[1200];
+        snprintf(hub_romfs, sizeof hub_romfs, "%s/mods/romfs", mods_hub_dir());
         int before = nfiles;
+        walk(hub_romfs, "", MODS_MAX + 1);
+        if (nfiles > before) LOG("[mods] hotfix/mods/romfs: %d direct override file(s)\n", nfiles - before);
+        before = nfiles;
         walk("mods/romfs", "", MODS_MAX + 2);
-        if (nfiles > before) LOG("[mods] bundled UI patches: %d files\n", nfiles - before);
+        if (nfiles > before) LOG("[mods] mods/romfs: %d direct override file(s)\n", nfiles - before);
     }
     for (cur = 0; cur < 2; cur++) if (nfiles) qsort(files, nfiles, sizeof *files, by_rel);
     cur = was;

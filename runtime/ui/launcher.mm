@@ -13,6 +13,9 @@
 #import <QuartzCore/CAMetalLayer.h>
 #endif
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -33,6 +36,11 @@
 #include "option_rows.h"
 #include "ui_theme.h"
 #include "osk.h"
+#include "botw_font.h"
+#include "config_hot.h"
+#include "custom_settings.h"
+#include "launcher_glass.h"
+/* RUN4: cloud_ui.h */
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -49,6 +57,7 @@ extern "C" {
 #include "platform.h"
 #include "paths.h"
 #include "codemods.h"
+#include "mods.h"
 #include "gamebuild.h"
 #include "gamelib.h"
 #include "romfs_build.h"
@@ -100,107 +109,26 @@ static void save_png(id<MTLTexture> tex, const char *path) {
 // it): beta_<n> until 1.0, then v<major>.<minor>.<patch>.
 #define LARECOMP_VERSION "alpha_0"
 
-// ------------------------------------------------------------------ update check
-// The start screen asks GitHub for the project's releases once per launch (a background curl, which macOS and
-// Windows 10+ ship) and offers the best one if it outranks this build: any v1.0.0+ above every beta, betas by
-// number; other tags (the alpha_* ones) are ignored. Offline / no curl / anything unexpected: nothing is shown.
-#define RELEASES_URL "https://api.github.com/repos/mamcjr/BOTWRecompAndroid/releases?per_page=100"
-#define RELEASE_PAGE "https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/"
-
-static long long tag_rank(const std::string &t) {
-    int n, a, b, c;
-    char end;
-    if (sscanf(t.c_str(), "beta_%d%c", &n, &end) == 1 && n > 0) return n;
-    if (sscanf(t.c_str(), "v%d.%d.%d%c", &a, &b, &c, &end) == 3 && a >= 1 && b >= 0 && c >= 0 && b < 4096 && c < 4096)
-        return (1LL << 48) + ((long long)a << 24) + ((long long)b << 12) + c;
-    return -1;
-}
-
-// "Beta 2" / "1.0.0" (with_word: "Version 1.0.0")
-static std::string tag_label(const std::string &t, bool with_word) {
-    int n;
-    char end;
-    if (sscanf(t.c_str(), "beta_%d%c", &n, &end) == 1) return "Beta " + std::to_string(n);
-    std::string v = t.size() > 1 && t[0] == 'v' ? t.substr(1) : t;
-    return with_word ? "Version " + v : v;
-}
-
-static std::string g_update_tag;  // a newer release's tag (g_update_lock)
-static pthread_mutex_t g_update_lock = PTHREAD_MUTEX_INITIALIZER;
-
-#ifdef __ANDROID__
-// This app's releases: "v0.5.3-beta" (its versionName "0.5.3-beta"); -1 for anything else
-static long long app_tag_rank(const std::string &t) {
-    int a, b, c;
-    const char *s = t.c_str() + (t.size() > 1 && t[0] == 'v' ? 1 : 0);
-    if (sscanf(s, "%d.%d.%d", &a, &b, &c) != 3 || a < 0 || b < 0 || c < 0 || b >= 4096 || c >= 4096) return -1;
-    return ((long long)a << 24) + ((long long)b << 12) + c;
-}
-static bool banner_fetch(const std::string &url, const std::string &dst, int max_bytes);  // (below)
-static std::string app_version();
-#endif
-
-static void *update_thread(void *) {
-    std::string body;
-    if (const char *t = getenv("LARECOMP_UPDATE_TAGS")) {  // (test) "beta_2,v1.0.0": these releases, no network
-        for (const char *p = t; *p;) {
-            const char *c = strchr(p, ',');
-            body += "\"tag_name\": \"" + std::string(p, c ? c - p : strlen(p)) + "\"\n";
-            p = c ? c + 1 : p + strlen(p);
-        }
-    } else {
-#ifdef __ANDROID__
-        // (the activity's download: no curl on a phone; GitHub's API wants a User-Agent, which it sends)
-        std::string out = std::string(rt_data_root()) + "/cache/releases.json";
-        mkdir((std::string(rt_data_root()) + "/cache").c_str(), 0755);
-        if (!banner_fetch(RELEASES_URL, out, 4 << 20)) return NULL;
-#else
-#ifdef _WIN32
-        const char *sr = getenv("SystemRoot");
-        std::string curl = std::string(sr ? sr : "C:\\Windows") + "\\System32\\curl.exe";
-#else
-        std::string curl = "/usr/bin/curl";
-#endif
-        std::string out = std::string(rt_data_root()) + "/cache/releases.json";
-        mkdir((std::string(rt_data_root()) + "/cache").c_str(), 0755);
-        const char *av[] = {curl.c_str(), "-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json",
-                            "-A", "BOTWRecompAndroid/" LARECOMP_VERSION, RELEASES_URL, NULL};
-        PlatProc p = plat_spawn(av, out.c_str(), false);
-        if (!p || plat_proc_wait(p, true) != 0) { remove(out.c_str()); return NULL; }
-#endif
-        if (FILE *f = fopen(out.c_str(), "rb")) {
-            char buf[8192];
-            size_t n;
-            while ((n = fread(buf, 1, sizeof buf, f)) > 0 && body.size() < (8u << 20)) body.append(buf, n);
-            fclose(f);
-        }
-        remove(out.c_str());
-    }
-    std::string best;
-#ifdef __ANDROID__
-    auto rank = app_tag_rank;  // (against this app's own version, not the PC's tags)
-    long long best_rank = app_tag_rank(app_version());
-    if (best_rank < 0) return NULL;  // (a build without a version: nothing to compare)
-#else
-    auto rank = tag_rank;
-    long long best_rank = tag_rank(LARECOMP_VERSION);
-#endif
-    for (size_t at = 0; (at = body.find("\"tag_name\"", at)) != std::string::npos;) {
-        size_t q1 = body.find('"', body.find(':', at) + 1), q2 = q1 == std::string::npos ? q1 : body.find('"', q1 + 1);
-        if (q2 == std::string::npos) break;
-        std::string tag = body.substr(q1 + 1, q2 - q1 - 1);
-        if (rank(tag) > best_rank) best_rank = rank(tag), best = tag;
-        at = q2;
-    }
-    if (!best.empty()) fprintf(stderr, "[launcher] update available: %s (this build %s)\n", best.c_str(), LARECOMP_VERSION);
-    pthread_mutex_lock(&g_update_lock);
-    g_update_tag = best;
-    pthread_mutex_unlock(&g_update_lock);
-    return NULL;
-}
-
 // ------------------------------------------------------------------ game files
 static std::string g_root;  // extracted game: <root>/exefs, <root>/romfs
+
+#ifdef __ANDROID__
+static std::string app_version();
+static bool has_all_files_access(void) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return true;
+    jclass c = env->GetObjectClass(act);
+    jmethodID m = env->GetStaticMethodID(c, "hasAllFilesAccess", "()Z");
+    bool ok = m ? (bool)env->CallStaticBooleanMethod(c, m) : true;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); ok = true; }
+    env->DeleteLocalRef(c);
+    env->DeleteLocalRef(act);
+    return ok;
+}
+#else
+static bool has_all_files_access(void) { return true; }
+#endif
 
 static bool file_exists(const std::string &p) {
     struct stat st;
@@ -220,9 +148,9 @@ static int main_version(const std::string &main_path) {
 
 static const char *version_name(int v) { return v == 190 ? "1.9.0" : v == 182 ? "1.8.2" : v == 160 ? "1.6.0" : "1.0.0"; }
 
-// The player's romfs/ the files of root use in place (root/romfs.link: main.c reads it too), "" when they're copied
-static std::string romfs_link_target(const std::string &root) {
-    FILE *f = fopen((root + "/romfs.link").c_str(), "rb");
+// The player's link file inside root (romfs.link or romfs.update.link), "" when absent
+static std::string read_link_file(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "rb");
     if (!f) return "";
     char t[1024];
     size_t n = fread(t, 1, sizeof t - 1, f);
@@ -231,41 +159,145 @@ static std::string romfs_link_target(const std::string &root) {
     return std::string(t, n);
 }
 
+static std::string romfs_link_target(const std::string &root) {
+    return read_link_file(root + "/romfs.link");
+}
+
+static bool is_dir(const std::string &p);
+
+// Cached check that a romfs.bin contains a complete image (including base Pack/TitleBG.pack, not update-only).
+static int check_romfs_bin_complete(int ver, const std::string &path) {
+    static std::string seen_path;
+    static int seen_ver;
+    static off_t seen_size;
+    static time_t seen_time;
+    static int seen_res = ROMFS_SET_OK;
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return ROMFS_SET_DAMAGED;
+    if (seen_path == path && seen_ver == ver && seen_size == st.st_size && seen_time == st.st_mtime) return seen_res;
+    seen_path = path;
+    seen_ver = ver;
+    seen_size = st.st_size;
+    seen_time = st.st_mtime;
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return seen_res = ROMFS_SET_DAMAGED;
+    char why[256] = "";
+    seen_res = romfs_check_image(ver, fd, why, sizeof why);
+    close(fd);
+    return seen_res;
+}
+
+// Check whether an older Base installation (182, 160, 100) exists on disk with readable data (for Base + v1.9.0 Update).
+static int detect_installed_base_version(std::string *romfs_out = NULL) {
+    static const int bases[] = {182, 160, 100};
+    for (int bv : bases) {
+        char vr[1024];
+        if (!rt_version_root(bv, vr, sizeof vr)) continue;
+        std::string root = std::string(vr) + "/extracted";
+        if (main_version(root + "/exefs/main") != bv) continue;
+        std::string linked = romfs_link_target(root);
+        if (!linked.empty()) {
+            struct stat st;
+            if (stat(linked.c_str(), &st) == 0) {
+                if (S_ISREG(st.st_mode)) {
+                    char bad[128];
+                    if (romfs_image_ok(linked.c_str(), bad, sizeof bad) &&
+                        check_romfs_bin_complete(bv, linked) == ROMFS_SET_OK) {
+                        if (romfs_out) *romfs_out = linked;
+                        return bv;
+                    }
+                } else if (file_exists(linked + "/System/Version.txt") && file_exists(linked + "/Pack/TitleBG.pack")) {
+                    if (romfs_out) *romfs_out = linked;
+                    return bv;
+                }
+            }
+            continue;
+        }
+        std::string bin = root + "/romfs.bin";
+        char why[128];
+        if (file_exists(bin) && romfs_image_ok(bin.c_str(), why, sizeof why) &&
+            check_romfs_bin_complete(bv, bin) == ROMFS_SET_OK) {
+            if (romfs_out) *romfs_out = bin;
+            return bv;
+        }
+        if (file_exists(root + "/romfs/System/Version.txt") && file_exists(root + "/romfs/Pack/TitleBG.pack")) {
+            if (romfs_out) *romfs_out = root + "/romfs";
+            return bv;
+        }
+    }
+    return 0;
+}
+
+static bool g_v190_unreachable = false;  // in-place files missing/moved or All Files Access revoked
+
 #ifdef __ANDROID__
 static bool android_all_files(void);  // (the access to all files Android gives the app: what reads a folder in place)
 #endif
 // Game files used in place that can't be read: the access to all files taken back (#712: HyperOS after an update) is
 // said as such - Android's page for it opens once (main loop) - instead of the folder being "moved"
-static const char k_folder_unreadable[] = "The game files folder was moved or can't be read";
+static const char k_v190_unreachable[] = "v1.9.0 files unreachable — Re-select folder or re-grant All Files Access";
 static const char k_need_all_files[] =
     "Android doesn't let the app read your game files folder any more: allow access to all files on the page that "
     "opened (Settings > Apps > BOTWRecompAndroid), then come back";
 static const char *in_place_unreadable(void) {
+    g_v190_unreachable = true;
 #ifdef __ANDROID__
     if (!android_all_files()) return k_need_all_files;
 #endif
-    return k_folder_unreadable;
+    return k_v190_unreachable;
 }
 
-// The copied game files alone ("" = there), without the game code built from them: of a version this app runs, the
-// one whose folder root is (runtime/paths.h)
+// The copied game files alone ("" = complete BotW v1.9.0 ready), else diagnostic for the launcher & gate
 static std::string check_copied_files(const std::string &root) {
+    g_v190_unreachable = false;
     int v = main_version(root + "/exefs/main"), want = rt_game_dir_version(root.c_str());
-    if (v < 0) return "No game files";
-    if (!v || (want && v != want)) return "Wrong game version (needs v1.0.0, v1.6.0, v1.8.2 or v1.9.0)";
+    if (v < 0) {
+        int bv = detect_installed_base_version();
+        if (bv > 0) {
+            return std::string("Detected BotW v") + version_name(bv) +
+                   " — v1.9.0 is required. Add your extracted v1.9.0 update folder or select a full v1.9.0 dump.";
+        }
+        return "BotW v1.9.0 required — select a full v1.9.0 dump or Base + v1.9.0 update";
+    }
+    if (v == 100 || v == 160 || v == 182) {
+        return std::string("Detected BotW v") + version_name(v) +
+               " — v1.9.0 is required. Add your extracted v1.9.0 update folder or select a full v1.9.0 dump.";
+    }
+    if (v != 190 || (want && want != 190)) return "BotW v1.9.0 is required";
     // (the game reads its data through romfs.bin alone: on Android it's built straight from the picked folder, and romfs/
     // holds only the movies, opened by path)
     std::string linked = romfs_link_target(root);
     struct stat lst;
-    if (!linked.empty() && stat(linked.c_str(), &lst) == 0 && S_ISREG(lst.st_mode)) {  // (in place: the player's romfs.bin)
-        char bad[128];
-        return romfs_image_ok(linked.c_str(), bad, sizeof bad) ? "" : in_place_unreadable();
+    if (!linked.empty()) {
+        if (stat(linked.c_str(), &lst) != 0) return in_place_unreadable();
+        if (S_ISREG(lst.st_mode)) {  // (in place: the player's romfs.bin)
+            char bad[128];
+            if (!romfs_image_ok(linked.c_str(), bad, sizeof bad)) return in_place_unreadable();
+            int r = check_romfs_bin_complete(190, linked);
+            if (r == ROMFS_SET_MISSING)
+                return "Update-only v1.9.0 detected — select your Base game folder too, or select a fully merged v1.9.0 dump.";
+            if (r != ROMFS_SET_OK) return in_place_unreadable();
+            return "";
+        }
+        std::string upd_linked = read_link_file(root + "/romfs.update.link");
+        if (!upd_linked.empty()) {
+            if (!file_exists(linked + "/Pack/TitleBG.pack") || !file_exists(upd_linked + "/System/Version.txt") ||
+                !is_dir(upd_linked + "/Pack")) {
+                return in_place_unreadable();
+            }
+            return "";
+        }
+        if (!file_exists(linked + "/System/Version.txt")) return in_place_unreadable();
+        if (!file_exists(linked + "/Pack/TitleBG.pack")) {
+            return "Update-only v1.9.0 detected — select your Base game folder too, or select a fully merged v1.9.0 dump.";
+        }
+        return "";
     }
-    if (!linked.empty())  // (used in place: the player's own romfs/, runtime/services/fs.c)
-        return file_exists(linked + "/System/Version.txt") ? "" : in_place_unreadable();
-    if (!file_exists(root + "/romfs.bin")) return "Game data missing";
+    if (!file_exists(root + "/romfs.bin")) return "v1.9.0 data missing";
     char why[128];  // (a copy cut short: the game would abort at start, runtime/romfs_build.c)
-    if (!romfs_image_ok((root + "/romfs.bin").c_str(), why, sizeof why)) return "Game data incomplete: set up the game files again";
+    if (!romfs_image_ok((root + "/romfs.bin").c_str(), why, sizeof why)) return "v1.9.0 data incomplete: set up the game files again";
+    if (check_romfs_bin_complete(190, root + "/romfs.bin") == ROMFS_SET_MISSING)
+        return "Update-only v1.9.0 detected — select your Base game folder too, or select a fully merged v1.9.0 dump.";
     return "";
 }
 
@@ -323,7 +355,25 @@ static std::string check_game_files(const std::string &root) {
     return why;
 }
 
-// The game versions this app runs, and which of them are set up (their copied files there; checked again once a second)
+// Check whether a specific installed version folder (e.g. Base 100/160/182 or v1.9.0) has its own files intact.
+static bool version_dir_intact(int v) {
+    char r[1024];
+    if (!rt_version_root(v, r, sizeof r)) return false;
+    std::string root = std::string(r) + "/extracted";
+    if (v == 190) return check_copied_files(root).empty();
+    if (main_version(root + "/exefs/main") != v) return false;
+    std::string linked = romfs_link_target(root);
+    struct stat lst;
+    if (!linked.empty() && stat(linked.c_str(), &lst) == 0 && S_ISREG(lst.st_mode)) {
+        char bad[128];
+        return romfs_image_ok(linked.c_str(), bad, sizeof bad);
+    }
+    if (!linked.empty()) return file_exists(linked + "/System/Version.txt") && file_exists(linked + "/Pack/TitleBG.pack");
+    char why[128];
+    return file_exists(root + "/romfs.bin") && romfs_image_ok((root + "/romfs.bin").c_str(), why, sizeof why);
+}
+
+// The game versions this app tracks (only v1.9.0 can launch; older versions act as Base for Add v1.9.0 Update).
 static const int k_versions[] = {100, 160, 182, 190};
 enum { N_VERSIONS = 4 };
 static bool version_set_up(int i) {
@@ -332,10 +382,7 @@ static bool version_set_up(int i) {
     double now = ImGui::GetTime();
     if (now >= next) {
         next = now + 1.0;
-        for (int k = 0; k < N_VERSIONS; k++) {
-            char r[1024];
-            set_up[k] = rt_version_root(k_versions[k], r, sizeof r) && check_copied_files(std::string(r) + "/extracted").empty();
-        }
+        for (int k = 0; k < N_VERSIONS; k++) set_up[k] = version_dir_intact(k_versions[k]);
     }
     return set_up[i];
 }
@@ -374,32 +421,42 @@ static void set_job_detail(const std::string &d) {
     pthread_mutex_unlock(&g_lock);
 }
 
-// Setup failures: a short headline and what to do next (also LARECOMP_LAUNCHER_SHOT=<f>:fail<1-6>, screenshots)
-enum { FAIL_NOT_FOUND = 1, FAIL_UNUSABLE, FAIL_COPY, FAIL_VERSION, FAIL_MISSING, FAIL_BUILD };
+// Setup failures: a short headline and what to do next
+enum { FAIL_NOT_FOUND = 1, FAIL_UNUSABLE, FAIL_COPY, FAIL_VERSION, FAIL_MISSING, FAIL_BUILD, FAIL_UPDATE_ONLY, FAIL_OLDER_VER };
 static void set_failure(int k) {
-    static const char *const head[] = {"", "No game files found in that folder", "Those files can't be used",
-                                       "Setup didn't finish", "Wrong version of the game", "Game files incomplete",
-                                       "The game code didn't build"};
+    static const char *const head[] = {
+        "",
+        "No game files found in that folder",
+        "Encrypted packages (.nsp/.xci) and prod.keys are not supported",
+        "Setup didn't finish",
+        "BotW v1.9.0 is required",
+        "Game files incomplete",
+        "The game code didn't build",
+        "Update-only v1.9.0 detected",
+        "Older BotW version detected — v1.9.0 is required",
+    };
     static const char *const hint[] = {
         "",
-        "Choose the folder that holds the game files.",
-        "Choose the folder that holds the game files.",
-        "Make sure there's about 30 GB free and try again.",
-        "BOTWRecompAndroid runs versions 1.0.0, 1.6.0, 1.8.2 and 1.9.0 of the game.",
+        "Choose a folder containing extracted exefs and romfs (or romfs.bin).",
+        "Encrypted Switch packages (.nsp/.xci) and prod.keys are not supported. Please extract your game + v1.9.0 update into exefs and romfs (or romfs.bin) first.",
+        "Make sure there's enough free space and try again.",
+        "BOTWRecompAndroid requires BotW v1.9.0. Select a fully merged v1.9.0 dump, or add your extracted v1.9.0 update on top of a Base dump.",
         "Some files are missing. Choose the folder again; if it happens again, dump the game again.",
-        "Try again: the build goes on where it stopped. If it keeps failing, report it on GitHub with the log."};
-    if (k >= 1 && k <= 6) set_job(head[k], true, hint[k]);
+        "Try again: the build goes on where it stopped. If it keeps failing, report it on GitHub with the log.",
+        "Update-only v1.9.0 detected — select your Base game folder too, or select a fully merged v1.9.0 dump.",
+        "Add your extracted v1.9.0 update folder or select a full v1.9.0 dump.",
+    };
+    if (k >= 1 && k <= 8) set_job(head[k], true, hint[k]);
 }
 
-// The romfs/ found against the exefs/ beside it (romfs_check_set): false = it doesn't go with it, the failure set (the
-// versions only in its detail: the hints are translated whole)
-static bool romfs_check_result(int r, const char *why, int nfiles, const char *version_txt) {
+// The romfs/ found against the exefs/ beside it (romfs_check_set): false = it doesn't go with it, the failure set
+static bool romfs_check_result(int r, const char *why, int nfiles, const char *version_txt, int version = 0) {
     if (r == ROMFS_SET_OTHER_VERSION) {
         set_job("Wrong version of the game", true,
                 "The game data (romfs) and the game code (exefs) are from different versions. Choose a folder where both "
                 "come from the same version.");
     } else if (r == ROMFS_SET_MISSING) {
-        set_failure(FAIL_MISSING);
+        set_failure(version == 190 ? FAIL_UPDATE_ONLY : FAIL_MISSING);
     } else if (r == ROMFS_SET_DAMAGED) {  // (a romfs.bin brought ready-made, romfs_check_image)
         set_job("Game data incomplete: copy romfs.bin again whole", true,
                 "The romfs.bin in that folder can't be read whole. Copy it again from where it was made, or make it again.");
@@ -428,9 +485,13 @@ static void find_game(const std::string &dir, int depth, std::string &exefs, std
     while (struct dirent *e = readdir(d)) {
         std::string n = e->d_name;
         if (n[0] == '.') continue;
-        std::string ext = n.size() > 4 ? n.substr(n.size() - 4) : "";
-        for (auto &ch : ext) ch = (char)tolower((unsigned char)ch);
-        if (ext == ".xci" || ext == ".nsp" || ext == ".nca" || ext == ".nsz" || ext == ".xcz") unusable = true;
+        std::string low = n;
+        for (auto &ch : low) ch = (char)tolower((unsigned char)ch);
+        std::string ext = low.size() > 4 ? low.substr(low.size() - 4) : "";
+        std::string ext5 = low.size() > 5 ? low.substr(low.size() - 5) : "";
+        if (ext == ".xci" || ext == ".nsp" || ext == ".nca" || ext == ".nsz" || ext == ".xcz" || ext == ".zip" ||
+            low == "prod.keys" || ext5 == ".keys")
+            unusable = true;
         if (n != "Pack" && is_dir(dir + "/" + n)) sub.push_back(dir + "/" + n);
     }
     closedir(d);
@@ -538,7 +599,7 @@ static void *extract_thread(void *) {
         if (v <= 0 || !rt_version_root(v, vr, sizeof vr)) { set_failure(FAIL_VERSION); goto done; }
         char why[256] = "";
         int r = romfs_check_dir(v, romfs.c_str(), why, sizeof why);
-        if (!romfs_check_result(r, why, -1, "")) goto done;  // (before an earlier setup is removed)
+        if (!romfs_check_result(r, why, -1, "", v)) goto done;  // (before an earlier setup is removed)
         g_dlc_mixed = file_exists(romfs + "/System/AocVersion.txt");
         mkdir(vr, 0755);
         dest = std::string(vr) + "/extracted";
@@ -575,15 +636,32 @@ static void *extract_thread(void *) {
     }
 check:
     {
+        int dv = rt_game_dir_version(dest.c_str());
         std::string why = check_game_files(dest);
         ok = why.empty();
-        if (ok) set_job("Game files ready.");
-        else set_failure(why.find("version") != std::string::npos ? FAIL_VERSION : FAIL_MISSING);
+        if (ok) {
+            set_job("BotW v1.9.0 ready.");
+        } else if (dv == 100 || dv == 160 || dv == 182) {
+            char msg[256];
+            snprintf(msg, sizeof msg, "Detected BotW v%s — v1.9.0 is required", version_name(dv));
+            set_job(msg, true, "Add your extracted v1.9.0 update folder or select a full v1.9.0 dump.");
+        } else {
+            set_failure(why.find("Update-only") != std::string::npos ? FAIL_UPDATE_ONLY
+                        : why.find("1.9.0") != std::string::npos && why.find("Detected") != std::string::npos ? FAIL_OLDER_VER
+                        : why.find("version") != std::string::npos ? FAIL_VERSION : FAIL_MISSING);
+        }
+        pthread_mutex_lock(&g_lock);
+        g_busy = false;
+        g_set_up_version = dv;
+        g_dest.clear();
+        pthread_mutex_unlock(&g_lock);
+        g_dlc_mixed = false;
+        return NULL;
     }
 done:
     pthread_mutex_lock(&g_lock);
     g_busy = false;
-    g_set_up_version = ok ? rt_game_dir_version(dest.c_str()) : 0;
+    g_set_up_version = 0;
     g_dest.clear();
     pthread_mutex_unlock(&g_lock);
     g_dlc_mixed = false;  // (the set up files are looked at from here on: dlc_mixed_in)
@@ -598,11 +676,12 @@ done:
 // from the picked romfs/ (nativeBuildRomfs:
 // no copy of its ~15 GB first; only the movies, opened by path, stay loose - LASRecompAndroid's), then the setup goes
 // on as on the desktop with the game code (runtime/gamebuild.c, on the phone itself). The Vulkan driver is
-// picked the same way (a Turnip .zip, copied to the drivers folder the activity loads from at start).
-#include <jni.h>
+// copied the same way (a Turnip .zip, copied to the drivers folder the activity loads from at start).
 std::atomic<bool> g_android_imported{false};
 static std::string g_driver_msg;
 static bool g_driver_restart;  // (the message asks for a restart: a Restart now button beside it)
+static std::string g_hotfix_msg;
+static bool g_hotfix_restart;
 
 static void android_call(const char *method) {  // a static method of the activity
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
@@ -665,6 +744,22 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     if (result == 0) vk_fg_dll_imported();
     pthread_mutex_lock(&g_lock);
     g_lsfg_msg = msg;
+    pthread_mutex_unlock(&g_lock);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeHotfixImported(JNIEnv *env, jclass,
+                                                                                                       jint result, jstring detail) {
+    const char *s = detail ? env->GetStringUTFChars(detail, nullptr) : nullptr;
+    std::string d = s ? s : "";
+    if (s) env->ReleaseStringUTFChars(detail, s);
+    pthread_mutex_lock(&g_lock);
+    if (result == 0) {
+        g_hotfix_msg = d.empty() ? tr("Hotfix updated. Restart to apply.") : d;
+        g_hotfix_restart = true;
+    } else if (result == 2) {
+        g_hotfix_msg = std::string(tr("Hotfix failed: ")) + d;
+        g_hotfix_restart = false;
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -994,7 +1089,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_botwrecompandroid_BOTWRecompAndro
     char why[256] = "";
     int r = romfs_check_set(version, p.data(), n, txt.c_str(), why, sizeof why);
     while (!txt.empty() && (txt.back() == '\n' || txt.back() == '\r' || txt.back() == ' ')) txt.pop_back();
-    if (!romfs_check_result(r, why, n, txt.c_str())) return false;
+    if (!romfs_check_result(r, why, n, txt.c_str(), version)) return false;
     bool dlc = false;
     for (const char *path : p) dlc |= romfs_path_is_dlc(path);
     if (dlc) fprintf(stderr, "[launcher] the DLC's files are mixed into that romfs/\n");
@@ -1014,7 +1109,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_botwrecompandroid_BOTWRecompAndro
     bool dlc = r == ROMFS_SET_OK && romfs_image_has_dlc(fd);
     close(fd);
     if (r != ROMFS_SET_OK) fprintf(stderr, "[launcher] romfs.bin: %s\n", why);
-    if (!romfs_check_result(r, why, -1, "")) return false;
+    if (!romfs_check_result(r, why, -1, "", version)) return false;
     if (dlc) fprintf(stderr, "[launcher] the DLC's files are mixed into that romfs.bin\n");
     g_dlc_mixed = dlc;
     return true;
@@ -1093,6 +1188,94 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroi
     pthread_mutex_unlock(&g_lock);
     return env->NewStringUTF(what);
 }
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeFindBaseForV190(JNIEnv *env, jclass) {
+    std::string base_path;
+    detect_installed_base_version(&base_path);
+    return env->NewStringUTF(base_path.c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheckLayeredDirs(
+        JNIEnv *env, jclass, jint version, jstring base_dir, jstring upd_dir) {
+    const char *b = base_dir ? env->GetStringUTFChars(base_dir, NULL) : NULL;
+    const char *u = upd_dir ? env->GetStringUTFChars(upd_dir, NULL) : NULL;
+    std::string sb = b ? b : "", su = u ? u : "";
+    if (b) env->ReleaseStringUTFChars(base_dir, b);
+    if (u) env->ReleaseStringUTFChars(upd_dir, u);
+    char why[256] = "";
+    int r = romfs_check_layered_dirs(version, sb.c_str(), su.c_str(), why, sizeof why);
+    if (!romfs_check_result(r, why, -1, "", version)) return false;
+    g_dlc_mixed = file_exists(sb + "/System/AocVersion.txt") || file_exists(su + "/System/AocVersion.txt");
+    return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeCheckMergedRomfs(
+        JNIEnv *env, jclass, jint version, jstring base_path, jobjectArray upd_paths, jstring version_txt) {
+    const char *b = base_path ? env->GetStringUTFChars(base_path, NULL) : NULL;
+    std::string sb = b ? b : "";
+    if (b) env->ReleaseStringUTFChars(base_path, b);
+    int n = env->GetArrayLength(upd_paths);
+    std::vector<std::string> keep(n);
+    std::vector<const char *> p(n);
+    for (int i = 0; i < n; i++) {
+        jstring s = (jstring)env->GetObjectArrayElement(upd_paths, i);
+        const char *c = env->GetStringUTFChars(s, NULL);
+        keep[i] = c ? c : "";
+        if (c) env->ReleaseStringUTFChars(s, c);
+        env->DeleteLocalRef(s);
+        p[i] = keep[i].c_str();
+    }
+    const char *t = version_txt ? env->GetStringUTFChars(version_txt, NULL) : NULL;
+    std::string txt = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(version_txt, t);
+    char why[256] = "";
+    int r = romfs_check_merged(version, sb.c_str(), p.data(), n, txt.c_str(), why, sizeof why);
+    while (!txt.empty() && (txt.back() == '\n' || txt.back() == '\r' || txt.back() == ' ')) txt.pop_back();
+    if (!romfs_check_result(r, why, n, txt.c_str(), version)) return false;
+    bool dlc = false;
+    for (const char *path : p) dlc |= romfs_path_is_dlc(path);
+    g_dlc_mixed = dlc;
+    return true;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeMergeRomfs(
+        JNIEnv *env, jobject act, jstring base_path, jobjectArray upd_paths, jlongArray upd_sizes) {
+    const char *b = base_path ? env->GetStringUTFChars(base_path, NULL) : NULL;
+    std::string sb = b ? b : "";
+    if (b) env->ReleaseStringUTFChars(base_path, b);
+    int n = env->GetArrayLength(upd_paths);
+    std::vector<std::string> keep_alive(n);
+    std::vector<RomfsEntry> entries(n);
+    std::vector<jlong> sz(n);
+    if (n) env->GetLongArrayRegion(upd_sizes, 0, n, sz.data());
+    for (int i = 0; i < n; i++) {
+        jstring s = (jstring)env->GetObjectArrayElement(upd_paths, i);
+        const char *c = env->GetStringUTFChars(s, NULL);
+        keep_alive[i] = c ? c : "";
+        if (c) env->ReleaseStringUTFChars(s, c);
+        env->DeleteLocalRef(s);
+        entries[i] = {keep_alive[i].c_str(), (uint64_t)sz[i]};
+    }
+    jclass cls = env->GetObjectClass(act);
+    RomfsJni j = {env, act, env->GetMethodID(cls, "openRomfsFile", "(I)I")};
+    env->DeleteLocalRef(cls);
+    if (!j.open) { env->ExceptionClear(); return env->NewStringUTF("Internal error: openRomfsFile missing."); }
+    set_job("Merging Base + v1.9.0 update into game data...");
+    g_phase_base = g_done;
+    char why[256] = "";
+    std::string dest = setup_dest(), romfs = dest + "/romfs";
+    mkdir(romfs.c_str(), 0755);
+    bool ok = romfs_build_merged(sb.c_str(), entries.data(), n, romfs_jni_open, &j, (dest + "/romfs.bin").c_str(),
+                                 romfs.c_str(), keep_loose, setup_progress, why, sizeof why);
+    if (ok) return NULL;
+    fprintf(stderr, "[launcher] merge romfs: %s\n", why);
+    const char *what = why[0] ? why : "Could not merge Base + v1.9.0 update. Check free storage and try again.";
+    pthread_mutex_lock(&g_lock);
+    g_fail_detail = what;
+    pthread_mutex_unlock(&g_lock);
+    return env->NewStringUTF(what);
+}
+
 
 // The DLC (Settings > DLC; BOTWRecompAndroidActivity importDlc): its image built as romfs.bin is, at
 // <1.0.0's data root>/dlc/aoc.bin (services/fs.c fs_aoc_image), the movies loose in dlc/romfs (hle/movie.c)
@@ -1219,8 +1402,8 @@ static void android_prune_loose(void) {  // (start screen, game files ready)
     if (pthread_create(&t, NULL, prune_thread, NULL) == 0) pthread_detach(t);
 }
 
-// 0 copied, 1 cancelled, 2 no game files found, 3 game packages instead of files, 4 another version, 5 copy failed,
-// 6 the romfs/ doesn't go with the exefs/ (nativeCheckRomfs set the failure)
+// 0 copied, 1 cancelled, 2 no game files found, 3 encrypted packages/keys, 4 unrecognized version, 5 copy failed,
+// 6 validation failed (nativeCheckRomfs set the failure), 7 non-1.9.0 folder picked for update, 8 no Base for update
 extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeImportDone(JNIEnv *, jclass, jint result) {
     if (result == 0) {
         g_android_imported = true;
@@ -1237,6 +1420,17 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
     g_fail_detail.clear();
     pthread_mutex_unlock(&g_lock);
     if (result == 1 || result == 6) return;
+    if (result == 7) {
+        set_job("BotW v1.9.0 update required", true,
+                detail.empty() ? "The selected folder does not contain an extracted v1.9.0 update." : detail);
+        return;
+    }
+    if (result == 8) {
+        set_job("Update-only v1.9.0 detected", true,
+                "Update-only v1.9.0 detected — select your Base game folder too, or select a fully merged v1.9.0 dump.");
+        set_job_detail(detail);
+        return;
+    }
     set_failure(result == 2 ? FAIL_NOT_FOUND : result == 3 ? FAIL_UNUSABLE : result == 4 ? FAIL_VERSION : FAIL_COPY);
     if (result == 5 && detail.rfind("can't read ", 0) == 0)  // (not the free space: issue #17 read it as 30 GB asked for)
         set_job("Setup didn't finish", true,
@@ -1354,177 +1548,6 @@ typedef void *GpuDevice;
 #endif
 static int g_bg_w, g_bg_h;
 
-// ------------------------------------------------------------------ banner (banner/README.md)
-// A picture above the version (lower right), put up or taken down without a new release: banner/banner.json in the
-// repository's main branch, read once per launch on a background thread - the start screen never waits for it, the
-// banner appears when it's ready. Offline, no manifest, switched off, outside its dates or a bad image: nothing shown.
-// The image is kept in <data>/cache/banner/ and downloaded again only when its name changes.
-#define BANNER_URL "https://raw.githubusercontent.com/mamcjr/BOTWRecompAndroid/main/banner/banner.json"
-static pthread_mutex_t g_banner_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<uint8_t> g_banner_px;  // decoded RGBA for the UI thread to upload, kept for a later start screen
-static int g_banner_w, g_banner_h;        // (g_banner_lock until g_banner_ready)
-static std::string g_banner_link;         // https:// page opened on a tap, "" for none
-static std::atomic<bool> g_banner_ready;
-#ifdef __APPLE__
-static id<MTLTexture> g_banner;
-#define BANNER_TEXID ((ImTextureID)(__bridge void *)g_banner)
-#else
-static uint64_t g_banner;
-#define BANNER_TEXID ((ImTextureID)g_banner)
-#endif
-
-// url (https, or file:// for tests) saved to dst, at most max_bytes; false on any failure, dst left as it was
-static bool banner_fetch(const std::string &url, const std::string &dst, int max_bytes) {
-#ifdef __ANDROID__
-    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();  // (attaches this thread)
-    jobject act = (jobject)SDL_GetAndroidActivity();
-    if (!env || !act) return false;
-    jclass c = env->GetObjectClass(act);
-    jmethodID m = env->GetStaticMethodID(c, "download", "(Ljava/lang/String;Ljava/lang/String;I)Z");  // (the activity)
-    bool ok = false;
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    else if (m) {
-        jstring ju = env->NewStringUTF(url.c_str()), jd = env->NewStringUTF(dst.c_str());
-        ok = env->CallStaticBooleanMethod(c, m, ju, jd, (jint)max_bytes);
-        if (env->ExceptionCheck()) { env->ExceptionClear(); ok = false; }
-        env->DeleteLocalRef(ju);
-        env->DeleteLocalRef(jd);
-    }
-    env->DeleteLocalRef(c);
-    env->DeleteLocalRef(act);
-    return ok;
-#else
-#ifdef _WIN32
-    const char *sr = getenv("SystemRoot");
-    std::string curl = std::string(sr ? sr : "C:\\Windows") + "\\System32\\curl.exe";
-#else
-    std::string curl = "/usr/bin/curl";
-#endif
-    std::string part = dst + ".part", max = std::to_string(max_bytes);
-    const char *av[] = {curl.c_str(), "-fsSL", "--max-time", "15", "--max-filesize", max.c_str(),
-                        "-A", "BOTWRecompAndroid/" LARECOMP_VERSION, url.c_str(), NULL};
-    PlatProc p = plat_spawn(av, part.c_str(), false);
-    if (!p || plat_proc_wait(p, true) != 0) { remove(part.c_str()); return false; }
-    remove(dst.c_str());
-    return rename(part.c_str(), dst.c_str()) == 0;
-#endif
-}
-
-// A field of the manifest's one flat object: a string's contents, or a bare value (true / false); "" when absent
-static std::string banner_field(const std::string &j, const char *key) {
-    std::string k = std::string("\"") + key + "\"";
-    size_t at = j.find(k);
-    if (at == std::string::npos || (at = j.find(':', at + k.size())) == std::string::npos) return "";
-    if ((at = j.find_first_not_of(" \t\r\n", at + 1)) == std::string::npos) return "";
-    if (j[at] == '"') {
-        size_t e = j.find('"', at + 1);
-        return e == std::string::npos ? "" : j.substr(at + 1, e - at - 1);
-    }
-    return j.substr(at, j.find_first_of(",} \t\r\n", at) - at);
-}
-
-static std::string read_small_file(const std::string &path) {
-    std::string s;
-    if (FILE *f = fopen(path.c_str(), "rb")) {
-        char buf[4096];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof buf, f)) > 0 && s.size() < (64u << 10)) s.append(buf, n);
-        fclose(f);
-    }
-    return s;
-}
-
-static void *banner_thread(void *) {
-    const char *u = getenv("LARECOMP_BANNER_URL");  // (test) another manifest, e.g. file:///sdcard/.../banner.json
-    std::string url = u && *u ? u : BANNER_URL;
-    std::string dir = std::string(rt_data_root()) + "/cache";
-    mkdir(dir.c_str(), 0755);
-    dir += "/banner";
-    mkdir(dir.c_str(), 0755);
-    std::string manifest = dir + "/banner.json";
-    if (!banner_fetch(url, manifest, 64 << 10)) {
-        fprintf(stderr, "[launcher] banner: no manifest at %s\n", url.c_str());
-        return NULL;
-    }
-    std::string j = read_small_file(manifest);
-    remove(manifest.c_str());
-    std::string image = banner_field(j, "image"), link = banner_field(j, "link");
-    std::string start = banner_field(j, "start"), end = banner_field(j, "end");
-    char today[16] = "";
-    time_t now = time(NULL);
-    struct tm tm;
-#ifdef _WIN32
-    localtime_s(&tm, &now);
-#else
-    localtime_r(&now, &tm);
-#endif
-    strftime(today, sizeof today, "%Y-%m-%d", &tm);
-    if (banner_field(j, "enabled") != "true" || image.empty() || (!start.empty() && today < start) ||
-        (!end.empty() && today > end)) {
-        fprintf(stderr, "[launcher] banner: off (enabled %s, %s to %s, today %s)\n", banner_field(j, "enabled").c_str(),
-                start.c_str(), end.c_str(), today);
-        return NULL;
-    }
-    // the image: a name beside the manifest, or a full https:// URL; kept under its name (image.name says which)
-    std::string name = image.substr(image.rfind('/') + 1), img_url = image;
-    if (image.find("://") == std::string::npos) img_url = url.substr(0, url.rfind('/') + 1) + image;
-    bool name_ok = !name.empty() && name.size() < 100;
-    for (char ch : name) name_ok &= isalnum((unsigned char)ch) || ch == '.' || ch == '-' || ch == '_';
-    if (!name_ok || (image.find("://") != std::string::npos && image.compare(0, 8, "https://") != 0)) {
-        fprintf(stderr, "[launcher] banner: bad image name %s\n", image.c_str());
-        return NULL;
-    }
-    std::string png = dir + "/image.png", tag = dir + "/image.name";
-    if (read_small_file(tag) != name || !file_exists(png)) {
-        remove(tag.c_str());
-        if (!banner_fetch(img_url, png, 4 << 20)) {
-            fprintf(stderr, "[launcher] banner: can't download %s\n", img_url.c_str());
-            return NULL;
-        }
-        if (FILE *f = fopen(tag.c_str(), "wb")) fputs(name.c_str(), f), fclose(f);
-    }
-    SDL_Surface *src = SDL_LoadPNG(png.c_str());
-    SDL_Surface *rgba = src ? SDL_ConvertSurface(src, SDL_PIXELFORMAT_RGBA32) : NULL;
-    if (src) SDL_DestroySurface(src);
-    if (!rgba || rgba->w < 16 || rgba->h < 16 || rgba->w > 4096 || rgba->h > 4096) {
-        fprintf(stderr, "[launcher] banner: %s isn't a usable PNG\n", name.c_str());
-        if (rgba) SDL_DestroySurface(rgba);
-        remove(png.c_str());
-        remove(tag.c_str());
-        return NULL;
-    }
-    pthread_mutex_lock(&g_banner_lock);
-    g_banner_px.resize((size_t)rgba->w * rgba->h * 4);
-    for (int y = 0; y < rgba->h; y++)
-        memcpy(g_banner_px.data() + (size_t)y * rgba->w * 4, (const uint8_t *)rgba->pixels + (size_t)y * rgba->pitch,
-               (size_t)rgba->w * 4);
-    g_banner_w = rgba->w, g_banner_h = rgba->h;
-    g_banner_link = link.compare(0, 8, "https://") == 0 ? link : "";  // (web pages only)
-    pthread_mutex_unlock(&g_banner_lock);
-    SDL_DestroySurface(rgba);
-    fprintf(stderr, "[launcher] banner: %s %dx%d%s%s\n", name.c_str(), g_banner_w, g_banner_h,
-            g_banner_link.empty() ? "" : ", link ", g_banner_link.c_str());
-    g_banner_ready = true;
-    return NULL;
-}
-
-static void banner_upload(GpuDevice dev) {  // (UI thread, outside a frame) once the thread has the picture
-    if (g_banner || !g_banner_ready) return;
-    pthread_mutex_lock(&g_banner_lock);
-#ifdef __APPLE__
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                  width:g_banner_w height:g_banner_h mipmapped:NO];
-    g_banner = [dev newTextureWithDescriptor:td];
-    [g_banner replaceRegion:MTLRegionMake2D(0, 0, g_banner_w, g_banner_h) mipmapLevel:0
-                  withBytes:g_banner_px.data() bytesPerRow:g_banner_w * 4];
-#else
-    (void)dev;
-    g_banner = vk_imgui_texture_rgba(g_banner_px.data(), g_banner_w, g_banner_h);
-#endif
-    pthread_mutex_unlock(&g_banner_lock);
-    if (!g_banner) g_banner_ready = false;  // (no texture: not tried again)
-}
-
 static void load_background(GpuDevice dev) {
     if (g_bg) return;
     char artwork[1100];
@@ -1622,87 +1645,9 @@ static float g_menu_gap = 0.35f;  // space under each item, in line heights
 // OK starts the game. Returns true once OK is pressed.
 static bool g_tip_test;  // (LARECOMP_LAUNCHER_SHOT=<frame>:tip)
 // First PLAY ever, before the menu note: authentic 16:9 or the unlocked (fill the window) aspect ratio.
-static bool aspect_prompt(float s) {
-    bool done = false;
-    ImVec2 ds = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(fminf(ds.x * 0.8f, 760 * s), 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(36 * s, 28 * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16 * s);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.03f, 0.04f, 0.05f, 0.94f));
-    bool open = ImGui::BeginPopupModal("##aspect", NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
-    if (open) {
-        ImGui::SetWindowFontScale(1.25f);
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(tr("How would you like to play?"));
-        ImGui::Spacing();
-        ImGui::TextDisabled("%s", tr("You can change this any time in Settings."));
-        ImGui::PopTextWrapPos();
-        ImGui::Dummy(ImVec2(0, 14 * s));
-        float bw = 300 * s, gap = 20 * s;
-        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 2 * bw - gap) * 0.5f);
-        int pick = -1;
-        ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(tr("Authentic 16:9"), ImVec2(bw, 44 * s))) pick = ASPECT_ORIGINAL;
-        ImGui::SameLine(0, gap);
-        if (ImGui::Button(tr("Unlocked (fill the screen)"), ImVec2(bw, 44 * s))) pick = ASPECT_UNLOCKED;
-        if (pick >= 0) {
-            g_settings.aspect = pick;
-            g_settings.aspect_asked = true;
-            settings_save();
-            ImGui::CloseCurrentPopup();
-            done = true;
-        }
-        ImGui::EndPopup();
-    }
-    return done;
-}
+static bool aspect_prompt(float s) { return launcher_glass_aspect_prompt(s); }
 
-static bool menu_tip(float s) {
-    bool go = false;
-    ImVec2 ds = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(fminf(ds.x * 0.8f, 760 * s), 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(36 * s, 28 * s));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16 * s);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.03f, 0.04f, 0.05f, 0.94f));
-    bool open = ImGui::BeginPopupModal("##menutip", NULL, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
-    if (open) {
-        ImGui::SetWindowFontScale(1.25f);
-        // the controller's home button first (what players reach for: the PS button on a DualSense), the combo second
-        static const char *const home[] = {"Home button", "Xbox button", "PlayStation button"};  // (bind_label_family)
-        static const char *const pad[] = {"Minus + Plus", "View + Menu", "Create + Options"};
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(tr("BOTWRecompAndroid has its own menu for settings and controls."));
-        ImGui::Spacing();
-        int fam = bind_label_family() % 3;
-#ifdef __ANDROID__
-        ImGui::Text(tr("Open it in game with the menu button on the screen or the back button, or on a controller with the "
-                       "%s (or %s together)."), tr(home[fam]), tr(pad[fam]));
-#else
-        ImGui::Text(tr("Open it in game with F1 or Esc, or on a controller with the %s (or %s together)."), tr(home[fam]), tr(pad[fam]));
-#endif
-        ImGui::PopTextWrapPos();
-        ImGui::Dummy(ImVec2(0, 14 * s));
-        ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 180 * s) * 0.5f);
-        ImGui::SetItemDefaultFocus();
-        if (ImGui::Button(tr("OK"), ImVec2(180 * s, 44 * s)) || ImGui::IsKeyPressed(ImGuiKey_Enter) ||
-            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown)) {
-            g_settings.menu_tip_seen = true;
-            settings_save();
-            ImGui::CloseCurrentPopup();
-            go = true;
-        }
-        ImGui::EndPopup();
-    }
-    return go;
-}
+static bool menu_tip(float s) { return launcher_glass_menu_tip(s); }
 
 // Start-screen text: a soft drop shadow, then the text with a top-to-bottom colour gradient (top == bottom: flat)
 static void text_fx(ImDrawList *dl, ImFont *font, float size, ImVec2 p, ImU32 top, ImU32 bottom, const char *t,
@@ -1899,9 +1844,16 @@ static void switch_to_version(int v) {
 #endif
 }
 
-// The setup's Game code (Native or Recompiled) into the version it set up: each version keeps its own settings, so a
-// setup of 1.8.2 from 1.9.0's page with Native chosen restarted into 1.8.2's - or a copy of 1.0.0's - with Recompiled,
-// and the start screen asked to build the game code the setup had just skipped (players' reports, 2026-10-28)
+static bool g_open_setup_modal = false;
+static bool g_close_setup_modal = false;
+
+static int detect_installed_or_current_older_version(void) {
+    int cur = main_version(g_root + "/exefs/main");
+    if (cur == 100 || cur == 160 || cur == 182) return cur;
+    return detect_installed_base_version();
+}
+
+// The setup's Game code (Native or Recompiled) and File handling into the version it set up.
 static void carry_game_code(int version) {
     char vr[1024], main_root[1024];
     if (!rt_version_root(version, vr, sizeof vr) || !rt_version_root(100, main_root, sizeof main_root)) return;
@@ -1912,44 +1864,129 @@ static void carry_game_code(int version) {
         for (int ch; (ch = fgetc(f)) != EOF;) {
             line += (char)ch;
             if (ch != '\n') continue;
-            if (line.compare(0, 11, "native_code")) text += line;
+            if (line.compare(0, 11, "native_code") && line.compare(0, 14, "files_in_place")) text += line;
             line.clear();
         }
-        if (!line.empty() && line.compare(0, 11, "native_code")) text += line + "\n";
+        if (!line.empty() && line.compare(0, 11, "native_code") && line.compare(0, 14, "files_in_place")) text += line + "\n";
         fclose(f);
     }
     text += std::string("native_code = ") + (g_settings.native_code ? "1" : "0") + "\n";
+    text += std::string("files_in_place = ") + (g_settings.files_in_place ? "1" : "0") + "\n";
     f = fopen(path.c_str(), "wb");
     if (f) fputs(text.c_str(), f), fclose(f);
 }
 
-// The Game Files page's game versions: the one running, the others set up (choosing one starts the app again in it),
-// the ones not set up yet greyed - the files folder below sets them up. focus: the running one takes the cursor.
+// BotW v1.9.0 is mandatory for launch; older installs stay on disk with their saves intact as Base folders
+// that can be upgraded by adding an extracted v1.9.0 update folder.
 static void version_rows(bool busy, bool focus) {
-    static const char *const notes[N_VERSIONS] = {
-        "The game's first release, without updates.",
-        "An update of the game.",
-        "An update of the game, in Brazilian Portuguese too. 60 fps and widescreen (Video settings) work in this one.",
-        "The game's last update (2025), in Brazilian Portuguese too. Being brought up: expect problems."};
-    opt_section("Game version");
-    int cur = rt_game_version();
-    for (int i = 0; i < N_VERSIONS; i++) {
-        int v = k_versions[i];
-        bool set_up = version_set_up(i);
-        std::string label = std::string(tr("Version")) + " " + version_name(v);
-        std::string desc = std::string(tr(notes[i])) + "\n\n" +
-                           tr(!set_up ? "Not set up yet: choose the folder with this version's game files below."
-                                      : "Which version PLAY starts. Each one keeps its own game files, saves and settings; "
-                                        "1.6.0, 1.8.2 and 1.9.0 start from a copy of 1.0.0's saves and settings. Choosing another "
-                                        "one starts BOTWRecompAndroid again with it.");
-        if (busy || g_switching_to || (!set_up && v != cur)) opt_disable_next();
-        if (opt_radio(label.c_str(), v == cur, desc.c_str(), focus && v == cur) && v != cur && set_up) switch_to_version(v);
-    }
+    (void)busy;
+    opt_section("Required game version");
+    bool v190_ok = version_set_up(3);
+    int base_v = detect_installed_base_version();
+    std::string st = v190_ok ? "BotW v1.9.0 — Verified & Ready"
+                   : base_v  ? (std::string("Detected BotW v") + version_name(base_v) + " (Base ready — needs v1.9.0 update)")
+                             : "BotW v1.9.0 Not Installed";
+    std::string desc =
+        "BotW v1.9.0 is mandatory to launch BOTWRecompAndroid. Select a fully merged v1.9.0 dump, or select your "
+        "Base game (v1.0.0 / v1.6.0 / v1.8.2) first and then add your extracted v1.9.0 update folder.\n\n"
+        "Encrypted .nsp / .xci packages and prod.keys are not supported. Existing saves from older versions are preserved.";
+    opt_info("Required version", st.c_str(), desc.c_str());
+    if (focus) ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
 }
 
 static SDL_Window *g_launcher_win;
 static bool g_files_deleted;  // set here: the start screen goes back to setting the game files up
 static bool g_open_files;     // Settings > Prelaunch: the Game Files page (versions, setup) instead
+static Page *g_glass_page_ptr = NULL;
+static bool *g_glass_play_ptr = NULL;
+
+static std::string v190_extracted_dir(void) {
+    char v190_vr[1024] = "";
+    return rt_version_root(190, v190_vr, sizeof v190_vr) ? std::string(v190_vr) + "/extracted" : g_root;
+}
+static void glass_android_call(const char *method) {
+#ifdef __ANDROID__
+    android_call(method);
+#else
+    (void)method;
+#endif
+}
+static void glass_pick_desktop_folder(void) {
+    SDL_ShowOpenFolderDialog(picked, NULL, g_launcher_win, NULL, false);
+}
+static void glass_start_recompiled_build(void) {
+    std::string dir = v190_extracted_dir();
+    pthread_mutex_lock(&g_lock);
+    g_src.clear();
+    g_dest = dir;
+    g_busy = true;
+    pthread_mutex_unlock(&g_lock);
+    pthread_t t;
+    pthread_create(&t, NULL, extract_thread, NULL);
+    pthread_detach(t);
+}
+static void glass_exit_app(void) { exit(0); }
+static void glass_open_url(const char *url) { SDL_OpenURL(url); }
+static void glass_open_settings(void) {
+    static bool opened;
+    menu_tabs_focus(!opened);
+    opened = true;
+    if (g_glass_page_ptr) *g_glass_page_ptr = SETTINGS;
+}
+static void glass_open_setup_details(void) { g_open_files = true; }
+
+static LauncherGlassHost make_glass_host(const std::string &status, bool busy, bool *status_dirty = NULL) {
+    LauncherGlassHost h = {};
+    h.status = status;
+    h.busy = busy;
+    pthread_mutex_lock(&g_lock);
+    h.job_failed = g_job_failed;
+    h.job = g_job;
+    h.job_hint = g_job_hint;
+    h.job_detail = g_job_detail;
+    h.hotfix_msg = g_hotfix_msg;
+    h.hotfix_restart = g_hotfix_restart;
+    pthread_mutex_unlock(&g_lock);
+    h.dlc_mixed = h.status.empty() && dlc_mixed_in(g_root);
+    h.v190_unreachable = g_v190_unreachable;
+    h.old_version = h.status.empty() ? 0 : detect_installed_or_current_older_version();
+    h.installed_base_version = detect_installed_base_version();
+    std::string vdir = v190_extracted_dir();
+    h.copied_v190_ready = check_copied_files(vdir).empty();
+    h.native_wanted = native_wanted();
+    h.gamelib_present = gamelib_present(vdir.c_str());
+    h.has_all_files_access = has_all_files_access();
+    h.extract_progress = extract_progress();
+    h.build_frac = g_build_frac;
+#ifdef __ANDROID__
+    h.searched_count = g_searched;
+    h.app_version = app_version();
+#else
+    h.searched_count = 0;
+    h.app_version = LARECOMP_VERSION;
+#endif
+    h.k_dlc_mixed = k_dlc_mixed;
+    h.k_dlc_mixed_hint = k_dlc_mixed_hint;
+    h.k_mod_code_off = k_mod_code_off;
+    h.version_name = version_name;
+    h.android_call = glass_android_call;
+    h.pick_desktop_folder = glass_pick_desktop_folder;
+    h.start_recompiled_build = glass_start_recompiled_build;
+    h.exit_app = glass_exit_app;
+    h.open_url = glass_open_url;
+    h.open_settings = glass_open_settings;
+    h.open_setup_details = glass_open_setup_details;
+    h.open_setup_modal = &g_open_setup_modal;
+    h.close_setup_modal = &g_close_setup_modal;
+    h.play = g_glass_play_ptr;
+    h.tip_test = &g_tip_test;
+    h.status_dirty = status_dirty;
+    h.refocus = &g_refocus;
+    h.refocus_setup_val = SETUP;
+    h.refocus_settings_val = SETTINGS;
+    return h;
+}
+
 static void prelaunch_tab(float sc) {
     opt_begin("##files-tab", sc);
     opt_page("Files", "Manage the game installation.");
@@ -1991,6 +2028,13 @@ static void prelaunch_tab(float sc) {
                 ui::actions_end();
             }
         }
+    }
+    {
+        pthread_mutex_lock(&g_lock);
+        bool pbusy = g_busy;
+        pthread_mutex_unlock(&g_lock);
+        LauncherGlassHost gh = make_glass_host("", pbusy);
+        launcher_glass_prelaunch_mods_hotfix(gh);
     }
     opt_section("Driver compatibility");
     {   // (runtime/settings.h gpu_heap / inplace_reads / turnip_lrz / log_file: for GPUs where a Turnip path draws wrong;
@@ -2115,10 +2159,15 @@ static void prelaunch_tab(float sc) {
         if (changed) settings_save();
     }
 #endif
-    opt_section("Game files");
-    opt_info("Game version", version_name(rt_game_version()),
-             "Versions 1.0.0, 1.6.0, 1.8.2 and 1.9.0 can be set up side by side, each with its own saves.");
-    if (opt_button("Versions and setup", NULL, "Manage")) g_open_files = true;
+    {
+        std::string vdir = v190_extracted_dir();
+        std::string v190_err = check_game_files(vdir);
+        pthread_mutex_lock(&g_lock);
+        bool pbusy = g_busy;
+        pthread_mutex_unlock(&g_lock);
+        LauncherGlassHost gh = make_glass_host(v190_err, pbusy);
+        launcher_glass_prelaunch_v190_files(gh, v190_err, check_copied_files(vdir).empty());
+    }
     static double gb = -1;
     if (gb < 0) gb = rt_game_files_size(g_root.c_str()) / 1e9;
 #ifdef __ANDROID__
@@ -2255,504 +2304,18 @@ static void prelaunch_tab(float sc) {
 }
 
 #ifdef __ANDROID__
-// ------------------------------------------------------------------ the start screen, BOTW Mobile UI v2.1
-// (design/mobile-menu-v2: TELA-INICIAL.md, CARROSSEL-INICIAL.md, home.css) The Great Plateau under two gradients; the
-// project's mark at the top, the game's name, PLAY (gold), SETTINGS and - while the game files aren't ready - SET UP
-// GAME FILES on the left; on the right a carousel of the banner and a newer release (both open the project's GitHub);
-// the installation, the game's and the app's versions and QUIT (asks first) along the bottom. The actions are the old
-// ones: PLAY's first-run questions, Settings' tab memory, Setup's busy state.
-static bool g_home_bg;  // the app is in the background (the carousel's timer waits)
-
-// A big action of the start screen: the approved icon, a name over a line of description, an arrow. kind 0 PLAY, 1
-// SETTINGS, 2 SET UP GAME FILES.
-static int g_home_left_frame = -1;  // the frame one of the home's buttons (PLAY, Settings, Set up) had the cursor
-static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char *name, const char *desc, bool enabled,
-                        float w) {
-    using namespace ui;
-    bool play = kind == 0;
-    Font nf = play ? F_PLAY : F_HOME_BUTTON;
-    float padx = (play ? 21 : 20) * k, pady = (play ? 16 : 14) * k, isz = play ? 34.0f : 30.0f, gap = (play ? 17 : 15) * k;
-    const char *n = tr(name), *d = tr(desc);
-    float tw = w - 2 * padx - isz * k - gap - (play ? 22 : 20) * k - 12 * k;
-    float dh, nh = size(nf);  // (the name's height: before the description's size override)
-    {
-        SizeOverride so(13);
-        dh = text_size(F_SESSION, d, tw, play ? 0 : 1.45f).y;
-    }
-    float th = nh + (play ? 3 : 4) * k + dh;
-    float h = fmaxf((play ? 77 : 72) * k, 2 * pady + fmaxf(th, isz * k));
-    ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + w, a.y + h);
-    ImGui::PushID(id);
-    ImGui::BeginDisabled(!enabled);
-    ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
-    bool hit = ImGui::InvisibleButton("##home", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
-    ImGui::PopStyleColor();
-    bool foc = nav_focused(), held = ImGui::IsItemActive();
-    if (ImGui::IsItemFocused()) g_home_left_frame = ImGui::GetFrameCount();
-    bool hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
-    ImGui::EndDisabled();
-    ImGui::PopID();
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    float al = enabled ? 1 : 0.4f, r = (play ? 13 : 12) * k;
-    ImU32 fill = play ? (hov || held ? UI_RGBA(0xE9, 0xD9, 0xA8, 0xFF) : col::primary_fill)
-                      : kind == 2 ? UI_RGBA(0x23, 0x3C, 0x36, 0xED) : UI_RGBA(0x1B, 0x37, 0x38, 0xC7);
-    if (!play && (hov || held)) fill = UI_RGBA(0x30, 0x4D, 0x45, 0xFF);
-    ImU32 border = play ? UI_RGBA(0xFF, 0xF0, 0xBD, 0x44) : kind == 2 ? UI_RGBA(0xD8, 0xC9, 0x95, 0x55) : UI_RGBA(0xAC, 0xBD, 0xA3, 0x2B);
-    dl->AddRectFilled(a, b, alpha(fill, al), r);
-    dl->AddRect(a, b, alpha(border, al), r, 0, fmaxf(1, k));
-    float cy = (a.y + b.y) * 0.5f, x = a.x + padx;
-    sicon(dl, ic, ImVec2(x + isz * k * 0.5f, cy), isz, al);
-    x += isz * k + gap;
-    float ty = cy - th * 0.5f;
-    text(dl, nf, ImVec2(x, ty), alpha(play ? col::primary_text : UI_RGBA(0xE8, 0xE8, 0xD5, 0xFF), al), n);
-    {
-        SizeOverride so(13);
-        text(dl, F_SESSION, ImVec2(x, ty + nh + (play ? 3 : 4) * k),
-             alpha(play ? UI_RGBA(0x34, 0x47, 0x3B, 0xFF) : UI_RGBA(0xA5, 0xBB, 0xAF, 0xFF), al), d, tw, play ? 0 : 1.45f);
-    }
-    // (the arrow: dark on the gold PLAY - the arrow's own tint, not the icon's - light on the others)
-    icon(dl, I_ARROW_RIGHT, ImVec2(b.x - padx - (play ? 11 : 10) * k, cy), play ? 22 : 20,
-         play ? alpha(IM_COL32(40, 44, 36, 255), 0.75f * al) : alpha(IM_COL32_WHITE, 0.8f * al));
-    if (foc) focus_ring(dl, a, b, r);
-    return hit && enabled;
-}
-
-// The carousel (banner + a newer release): one slide at a time, 5 s each while there are two, a single timer that
-// waits while a finger is on it, the cursor is in it, a dialog is open or the app is away, and starts over after any
-// manual change. A horizontal swipe changes the slide (never opens it); a tap opens the slide's GitHub page.
-static void home_carousel(ImVec2 p, float w, bool draw_only_measure, float *out_h) {
-    using namespace ui;
-    enum { BANNER, UPDATE };
-    int slides[2], n = 0;
-    if (g_banner && g_banner_w > 0 && g_banner_h > 0) slides[n++] = BANNER;
-    pthread_mutex_lock(&g_update_lock);
-    std::string upd = g_update_tag;
-    pthread_mutex_unlock(&g_update_lock);
-    if (!upd.empty()) slides[n++] = UPDATE;
-    *out_h = 0;
-    if (!n) return;
-    static int shown = BANNER;  // (the slide on screen, by what it is: kept when the other one comes or goes)
-    static double next_at;
-    static bool paused, swiped, touching;
-    static ImVec2 press_at;
-    int idx = 0;
-    for (int i = 0; i < n; i++) if (slides[i] == shown) idx = i;
-    shown = slides[idx];
-    // the slide's content: its height decides the card's (at least 258)
-    float pad = 24 * k, main_h;
-    float img_w = w, img_h = w * 9 / 16;  // (the banner: a 16:9 area, contained)
-    char title[160];
-    snprintf(title, sizeof title, tr("Version %s is available."), tag_label(upd, false).c_str());
-    const char *body = tr("See what changed and download the latest version.");
-    // (each slide's own height; the card takes the tallest present, so it doesn't jump when the slides turn, and the
-    // shorter one's content sits in its middle - the preview's justify-content: center)
-    float banner_h = img_h + 2 * 15 * k + size(F_SESSION) * 1.2f + 7 * k + size(F_BUTTON) * 1.2f, update_h;
-    {
-        SizeOverride so(10);
-        update_h = pad + size(F_SECTION);
-    }
-    update_h += 14 * k + text_size(F_PROMO_TITLE, title, w - 2 * pad, 1.2f).y + 10 * k +
-                text_size(F_HELP, body, w - 2 * pad, 1.5f).y + 16 * k + 48 * k + pad;
-    main_h = 258 * k;
-    for (int i = 0; i < n; i++) main_h = fmaxf(main_h, slides[i] == BANNER ? banner_h : update_h);
-    float nav_h = n > 1 ? 48 * k : 0, h = main_h + nav_h;
-    *out_h = h;
-    if (draw_only_measure) return;
-
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec2 a = p, b(p.x + w, p.y + h);
-    dl->AddRectFilled(a, b, UI_RGBA(0x10, 0x28, 0x2B, 0xEF), 16 * k);
-    ImGuiIO &io = ImGui::GetIO();
-    double now = ImGui::GetTime();
-    bool focus_in = false;
-    int step = 0;
-    // the slide: one link over its whole area
-    ImGui::SetCursorScreenPos(a);
-    ImGui::PushID("carousel");
-    // Up and down between the buttons on the left stay there: to ImGui the tall card beside them is nearer than the
-    // button above (up on Settings went to the card, PLAY could not be reached; the user, 2026-12-01)
-    ImGuiContext &gc = *ImGui::GetCurrentContext();
-    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, g_home_left_frame == ImGui::GetFrameCount() && gc.NavMoveScoringItems &&
-                                                  (gc.NavMoveDir == ImGuiDir_Up || gc.NavMoveDir == ImGuiDir_Down));
-    ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
-    bool open = ImGui::InvisibleButton("##slide", ImVec2(w, main_h), ImGuiButtonFlags_EnableNav);
-    ImGui::PopStyleColor();
-    ImGuiID slide_id = ImGui::GetItemID();
-    bool sfoc = nav_focused();
-    focus_in |= sfoc;
-    if (ImGui::IsItemActivated()) press_at = io.MousePos, swiped = false, touching = true;
-    if (ImGui::IsItemActive()) {
-        float dx = io.MousePos.x - press_at.x, dy = io.MousePos.y - press_at.y;
-        if (!swiped && fabsf(dx) > 40 * k && fabsf(dx) > fabsf(dy) * 1.25f) swiped = true, step = dx < 0 ? 1 : -1;
-    } else touching = false;
-    if (open && swiped) open = false, swiped = false;  // (a swipe never opens the page)
-    if (sfoc && n > 1) {
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) step = -1;
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow)) step = 1;
-        for (ImGuiKey key : {ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight, ImGuiKey_LeftArrow, ImGuiKey_RightArrow})
-            ImGui::SetKeyOwner(key, slide_id);
-    }
-    if (open) SDL_OpenURL(shown == BANNER ? "https://github.com/mamcjr/BOTWRecompAndroid" : (RELEASE_PAGE + upd).c_str());
-    dl->PushClipRect(a, ImVec2(b.x, a.y + main_h), true);
-    if (shown == BANNER) {
-        dl->AddRectFilled(a, ImVec2(b.x, a.y + img_h), UI_RGBA(0x10, 0x21, 0x26, 0xFF), 16 * k, ImDrawFlags_RoundCornersTop);
-        float s = fminf(img_w / g_banner_w, img_h / g_banner_h), bw = g_banner_w * s, bh = g_banner_h * s;
-        ImVec2 i0(a.x + (img_w - bw) * 0.5f, a.y + (img_h - bh) * 0.5f);
-        dl->AddImage(BANNER_TEXID, i0, ImVec2(i0.x + bw, i0.y + bh));
-        float y = a.y + img_h + 15 * k + (main_h - banner_h) * 0.5f;
-        {
-            SizeOverride so(13);
-            text(dl, F_SESSION, ImVec2(a.x + 18 * k, y), UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), tr("Made with the community's support"));
-        }
-        y += size(F_SESSION) * 1.2f + 7 * k;
-        SizeOverride so(14);
-        const char *cta = tr("See on GitHub");
-        float cw = text_size(F_BUTTON, cta).x;
-        text(dl, F_BUTTON, ImVec2(a.x + 18 * k, y), col::gold, cta);
-        icon(dl, I_ARROW_OUT, ImVec2(a.x + 18 * k + cw + 8 * k + 9 * k, y + size(F_BUTTON) * 0.5f), 18);
-    } else {
-        float y = a.y + pad + (main_h - update_h) * 0.5f, x = a.x + pad, tw = w - 2 * pad;
-        {
-            SizeOverride so(10);
-            y += text(dl, F_SECTION, ImVec2(x, y), col::gold_text, ui_upper(tr("New version")).c_str(), 0, 0, 1.7f);
-        }
-        y += 14 * k;
-        y += text(dl, F_PROMO_TITLE, ImVec2(x, y), col::text_primary, title, tw, 1.2f, -0.4f) + 10 * k;
-        y += text(dl, F_HELP, ImVec2(x, y), UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), body, tw, 1.5f) + 16 * k;
-        dl->AddLine(ImVec2(x, y), ImVec2(x + tw, y), UI_RGBA(0xA8, 0xB9, 0xA5, 0x30), fmaxf(1, k));
-        SizeOverride so(14);
-        const char *cta = tr("See the update on GitHub");
-        float cy = y + 15 * k + (48 * k - 15 * k) * 0.5f;
-        text(dl, F_BUTTON, ImVec2(x, cy - size(F_BUTTON) * 0.5f), col::gold, cta);
-        icon(dl, I_ARROW_OUT, ImVec2(x + tw - 9 * k, cy), 18);
-    }
-    dl->PopClipRect();
-    if (sfoc) focus_ring(dl, ImVec2(a.x + 7.5f * k, a.y + 7.5f * k), ImVec2(b.x - 7.5f * k, a.y + main_h - 7.5f * k), 12 * k);
-    if (n > 1) {  // prev, the dots, Pause / Resume, next - each a 48 target
-        float ny = a.y + main_h;
-        dl->AddLine(ImVec2(a.x, ny), ImVec2(b.x, ny), UI_RGBA(0xA8, 0xB9, 0xA5, 0x22), fmaxf(1, k));
-        auto nav_button = [&](const char *bid, ImVec2 at, float bw) {
-            ImGui::SetCursorScreenPos(at);
-            ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
-            bool c = ImGui::InvisibleButton(bid, ImVec2(bw, 48 * k), ImGuiButtonFlags_EnableNav);
-            ImGui::PopStyleColor();
-            bool f = nav_focused();
-            focus_in |= f;
-            if (f) focus_ring(dl, ImVec2(at.x + 6 * k, at.y + 6 * k), ImVec2(at.x + bw - 6 * k, at.y + 42 * k), 8 * k);
-            return c;
-        };
-        const char *pl = tr(paused ? "Resume" : "Pause");
-        float pw;
-        {
-            SizeOverride so(12);
-            pw = fmaxf(64 * k, text_size(F_BUTTON, pl).x + 20 * k);
-        }
-        float dots_w = n * 44 * k, inner = w - 16 * k, free = inner - 48 * k * 2 - dots_w - pw;
-        float gap = free / 3, x = a.x + 8 * k;
-        if (nav_button("##prev", ImVec2(x, ny), 48 * k)) step = -1;
-        icon(dl, I_ARROW_LEFT, ImVec2(x + 24 * k, ny + 24 * k), 18);
-        x += 48 * k + gap;
-        for (int i = 0; i < n; i++) {
-            ImGui::PushID(i);
-            if (nav_button("##dot", ImVec2(x, ny + 2 * k), 44 * k) && i != idx) step = i - idx;
-            ImGui::PopID();
-            dl->AddCircleFilled(ImVec2(x + 21.5f * k, ny + 24 * k), 3.5f * k,
-                                i == idx ? UI_RGBA(0xDF, 0xC9, 0x8A, 0xFF) : UI_RGBA(0x82, 0x9B, 0x8B, 0x66), 12);
-            x += 44 * k;
-        }
-        x += gap;
-        if (nav_button("##pause", ImVec2(x, ny), pw)) paused = !paused, next_at = now + 5;
-        {
-            SizeOverride so(12);
-            float tw = text_size(F_BUTTON, pl).x;
-            text(dl, F_BUTTON, ImVec2(x + (pw - tw) * 0.5f, ny + 24 * k - size(F_BUTTON) * 0.5f), UI_RGBA(0xD8, 0xC9, 0x95, 0xFF), pl);
-        }
-        x = b.x - 8 * k - 48 * k;
-        if (nav_button("##next", ImVec2(x, ny), 48 * k)) step = 1;
-        icon(dl, I_ARROW_RIGHT, ImVec2(x + 24 * k, ny + 24 * k), 18);
-    }
-    dl->AddRect(a, b, UI_RGBA(0xC7, 0xC6, 0xA6, 0x38), 16 * k, 0, fmaxf(1, k));
-    ImGui::PopItemFlag();
-    ImGui::PopID();
-    // the timer: one, 5 s from the last change; it doesn't run while waiting (it starts over when it may again)
-    bool waits = n < 2 || paused || touching || focus_in || g_home_bg || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
-    if (step && n > 1) idx = ((idx + step) % n + n) % n, shown = slides[idx], next_at = now + 5;
-    else if (waits || next_at <= 0) next_at = now + 5;
-    else if (now >= next_at) idx = (idx + 1) % n, shown = slides[idx], next_at = now + 5;
-    ImGui::SetCursorScreenPos(ImVec2(a.x, b.y));
-    ImGui::Dummy(ImVec2(0, 0));
-}
-
 static void home_draw(ImVec2 ds, const std::string &status, bool busy, Page *page, bool *play, float s) {
-    using namespace ui;
-    frame_begin(ds.y);
-    {   // the art, then home.css's gradients: one from the bottom (header / footer), one from the left (the actions)
-        ImDrawList *bg = ImGui::GetBackgroundDrawList();
-        background_art(bg, ImVec2(0, 0), ds);
-        const struct { float at; ImU32 c; } v[] = {{0, UI_RGBA(0x0B, 0x20, 0x27, 0xEF)}, {0.35f, UI_RGBA(0x0E, 0x22, 0x25, 0x42)},
-                                                   {0.75f, UI_RGBA(0x0A, 0x1B, 0x24, 0x40)}, {1, UI_RGBA(0x10, 0x21, 0x2B, 0xC2)}};
-        for (int i = 0; i < 3; i++) {  // (0deg: from the bottom up)
-            float y0 = ds.y * (1 - v[i + 1].at), y1 = ds.y * (1 - v[i].at);
-            bg->AddRectFilledMultiColor(ImVec2(0, y0), ImVec2(ds.x, y1), v[i + 1].c, v[i + 1].c, v[i].c, v[i].c);
-        }
-        const struct { float at; ImU32 c; } hz[] = {{0, UI_RGBA(0x0A, 0x1A, 0x20, 0xF5)}, {0.31f, UI_RGBA(0x0C, 0x20, 0x26, 0xE8)},
-                                                    {0.64f, UI_RGBA(0x10, 0x26, 0x2A, 0x73)}, {1, UI_RGBA(0x11, 0x2C, 0x32, 0x2B)}};
-        for (int i = 0; i < 3; i++)
-            bg->AddRectFilledMultiColor(ImVec2(ds.x * hz[i].at, 0), ImVec2(ds.x * hz[i + 1].at, ds.y), hz[i].c, hz[i + 1].c,
-                                        hz[i + 1].c, hz[i].c);
-    }
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec4 in = insets();
-    ImVec2 A(in.x, in.y), B(ds.x - in.z, ds.y - in.w);
-    float W = B.x - A.x, H = B.y - A.y;
-    bool low = H / k < 650;  // (home.css: max-height 650, the compact composition)
-    {   // the whole composition fits the screen's height, as the reference's does: a landscape phone is ~480 units tall
-        // against its 730, and scrolling hid the game's name and cut the banner. Everything is drawn a little smaller
-        // together (never the text alone) - the compact header, body and footer, the hero and the actions
-        bool setup = !status.empty() || busy;
-        float need = low ? 75 + 10 + 20 + 60 + (25 + 94 + 49.5f + 42 + 159 + 3) : 95 + 18 + 30 + 66 + (25 + 127.4f + 64.5f + 42 + 159 + 3);
-        if (setup) need += 82;
-        k = fminf(k, H / need);
-    }
-    bool mid = W / k <= 1050;  // (701-1050: the narrower text column)
-
-    // ---- header: the mark (crest, BOTW Recomp, ANDROID) and BETA for a beta build
-    // (side margins tighter than home.css's 38 / 54 / 36: on a phone they ate the screen - the user, 2026-11-28)
-    float hx = 22 * k, hy = (low ? 16 : 26) * k, mark = 43 * k;
-    {
-        ImVec2 m0(A.x + hx, A.y + hy);
-        dl->AddRectFilled(m0, ImVec2(m0.x + mark, m0.y + mark), UI_RGBA(0x11, 0x28, 0x31, 0x66), 12 * k);
-        dl->AddRect(m0, ImVec2(m0.x + mark, m0.y + mark), UI_RGBA(0xC4, 0xAC, 0x66, 0x55), 12 * k, 0, fmaxf(1, k));
-        icon(dl, I_CREST, ImVec2(m0.x + mark * 0.5f, m0.y + mark * 0.5f), 25);
-        float tx = m0.x + mark + 13 * k, l1 = size(F_BRAND), l2;
-        {
-            SizeOverride so(9);
-            l2 = size(F_BADGE);
-        }
-        float ty = m0.y + (mark - (l1 + 7 * k + l2)) * 0.5f;
-        float bw = text_size(F_BRAND, "BOTW", 0, 0, -0.4f).x;
-        text(dl, F_BRAND, ImVec2(tx, ty), col::text_primary, "BOTW", 0, 0, -0.4f);
-        {
-            SizeOverride so(21);
-            text(dl, F_VALUE, ImVec2(tx + bw, ty), UI_RGBA(0xD0, 0xD9, 0xCD, 0xFF), "Recomp", 0, 0, -0.4f);
-        }
-        SizeOverride so(9);
-        text(dl, F_BADGE, ImVec2(tx, ty + l1 + 7 * k), UI_RGBA(0xC3, 0xCB, 0xB4, 0xFF), "ANDROID", 0, 0, 4.4f);
-    }
-    // the project's Discord server, at the right end (then BETA before it)
-    float right_x = B.x - hx;
-    {
-        float dh = 40 * k;
-        ImVec2 dsz = discord_size(dh);
-        if (discord_button(ImVec2(right_x - dsz.x, A.y + hy + (mark - dh) * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
-        right_x -= dsz.x + 14 * k;
-    }
-    std::string ver = app_version();
-    if (ver.find("beta") != std::string::npos) {
-        SizeOverride so(11);
-        const char *t = "BETA";
-        ImVec2 ts = text_size(F_BADGE, t, 0, 0, 1.8f);
-        ImVec2 b1(right_x, A.y + hy + mark * 0.5f + (ts.y + 14 * k) * 0.5f), b0(b1.x - ts.x - 24 * k, b1.y - ts.y - 14 * k);
-        dl->AddRectFilled(b0, b1, UI_RGBA(0x15, 0x2C, 0x35, 0x4D), 6 * k);
-        dl->AddRect(b0, b1, UI_RGBA(0xE4, 0xCC, 0x89, 0x45), 6 * k, 0, fmaxf(1, k));
-        text(dl, F_BADGE, ImVec2(b0.x + 12 * k, b0.y + 7 * k), UI_RGBA(0xEA, 0xD8, 0xA1, 0xFF), t, 0, 0, 1.8f);
-    }
-    float head_h = 2 * hy + mark;
-
-    // ---- footer: the installation and versions on the left, the app's version and QUIT on the right
-    float foot_h = (low ? 60 : 66) * k, foot_y = B.y - foot_h;
-    pthread_mutex_lock(&g_lock);
-    bool failed = g_job_failed;
-    std::string job = g_job;
-    pthread_mutex_unlock(&g_lock);
-    bool ready = status.empty();
-    int state = busy ? 2 : ready ? 0 : failed ? 3 : 1;  // ready, missing, preparing, failed
-    {
-        dl->AddRectFilled(ImVec2(0, foot_y), ImVec2(ds.x, ds.y), UI_RGBA(0x0E, 0x24, 0x2B, 0xD9));
-        dl->AddLine(ImVec2(0, foot_y), ImVec2(ds.x, foot_y), UI_RGBA(0xBD, 0xC8, 0xAC, 0x22), fmaxf(1, k));
-        float x = A.x + 22 * k, cy = foot_y + foot_h * 0.5f;
-        dl->AddCircleFilled(ImVec2(x + 3 * k, cy), 3 * k, state == 0 ? UI_RGBA(0xA5, 0xC4, 0x9B, 0xFF) : state == 3 ? UI_RGBA(0xDF, 0x9E, 0x88, 0xFF)
-                                                                                                 : UI_RGBA(0xD4, 0xBB, 0x76, 0xFF), 12);
-        x += 6 * k + 9 * k;
-        const char *inst = tr(state == 0 ? "Installation ready" : state == 1 ? "Game files not set up"
-                              : state == 2 ? "Setting up the game files" : "Check the game files");
-        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), UI_RGBA(0xB1, 0xC3, 0xB6, 0xFF), inst);
-        x += text_size(F_APP, inst).x + 15 * k;
-        dl->AddLine(ImVec2(x, cy - 6.5f * k), ImVec2(x, cy + 6.5f * k), UI_RGBA(0xA6, 0xB9, 0xA5, 0x33), fmaxf(1, k));
-        x += 15 * k;
-        char gv[64];
-        if (ready) snprintf(gv, sizeof gv, tr("Game %s"), version_name(rt_game_version()));
-        else snprintf(gv, sizeof gv, "%s", tr("Game not set up"));
-        text(dl, F_APP, ImVec2(x, cy - size(F_APP) * 0.5f), UI_RGBA(0xB1, 0xC3, 0xB6, 0xFF), gv);
-        // QUIT (asks first), its approved icon after it
-        const char *q = tr("Quit");
-        float qw;
-        {
-            SizeOverride so(14);
-            qw = text_size(F_SESSION, q).x + 12 * k + 24 * k + 8 * k;
-        }
-        ImVec2 q0(B.x - 22 * k - qw, cy - 24 * k);
-        ImGui::SetCursorScreenPos(q0);
-        ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
-        if (ImGui::InvisibleButton("##quit", ImVec2(qw, 48 * k), ImGuiButtonFlags_EnableNav)) ImGui::OpenPopup("##quit_app");
-        ImGui::PopStyleColor();
-        bool qf = nav_focused();
-        {
-            SizeOverride so(14);
-            text(dl, F_SESSION, ImVec2(q0.x + 4 * k, cy - size(F_SESSION) * 0.5f), UI_RGBA(0xC6, 0xD0, 0xB9, 0xFF), q);
-        }
-        sicon(dl, S_EXIT, ImVec2(q0.x + qw - 4 * k - 12 * k, cy), 24);
-        if (qf) focus_ring(dl, q0, ImVec2(q0.x + qw, q0.y + 48 * k), 8 * k);
-        if (!ver.empty()) {
-            char vl_b[96];
-            snprintf(vl_b, sizeof vl_b, tr("Version %s"), tag_label(ver, false).c_str());
-            std::string vl = vl_b;
-            SizeOverride so(11);
-            float vw = text_size(F_APP, vl.c_str()).x;
-            text(dl, F_APP, ImVec2(q0.x - 24 * k - vw, cy - size(F_APP) * 0.5f), UI_RGBA(0x8E, 0xA7, 0x9A, 0xFF), vl.c_str());
-        }
-        if (confirm("##quit_app", "Close the app?", "BOTWRecompAndroid closes. Your saves stay as they are.", "Close") == 1) exit(0);
-    }
-
-    // ---- the body: the game's name and the actions on the left, the carousel on the right; it scrolls when low
-    float body_y = A.y + head_h, body_h = foot_y - body_y;
-    float bx = (mid ? 24 : 28) * k, bt = (low ? 10 : 18) * k, bb = (low ? 20 : 30) * k;
-    ImGui::SetCursorScreenPos(ImVec2(A.x, body_y));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(bx, bt));
-    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6 * k);
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, 0);
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, UI_RGBA(0x65, 0x86, 0x7A, 0xFF));
-    // (no scrolling: the composition is fitted to the height above)
-    ImGui::BeginChild("##home_body", ImVec2(W, body_h), ImGuiChildFlags_AlwaysUseWindowPadding,
-                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NavFlattened | ImGuiWindowFlags_NoScrollbar |
-                          ImGuiWindowFlags_NoScrollWithMouse);
-    ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(2);  // (ItemSpacing 0 stays for the body)
-    ImGui::SetScrollY(0);  // (nor does a focus move scroll it)
-    dl = ImGui::GetWindowDrawList();
-    ImVec2 c0 = ImGui::GetCursorScreenPos();
-    float cw = ImGui::GetContentRegionAvail().x, ch = body_h - bt - bb;
-    float hero_w = fminf(mid ? 400 * k : 470 * k, cw), act_w = fminf(360 * k, hero_w);
-    // the hero's height, to centre it (margin-block: auto)
-    float hero_size = low ? 48 : 65;
-    float eyebrow_h = size(F_TAB) * 12 / 17 + 13 * k, title_h = 2 * 0.98f * hero_size * k;
-    float intro_h = (low ? 12 : 17) * k + 1.5f * 17 * k + (low ? 12 : 22) * k, status_h = 24 * k + 18 * k;
-    bool setup_shown = !ready || busy;
-    float acts_h = 77 * k + 10 * k + 72 * k + (setup_shown ? 10 * k + 72 * k : 0);
-    float hero_h = eyebrow_h + title_h + intro_h + status_h + acts_h + 3 * k;
-    float y = c0.y + fmaxf(0, (ch - hero_h) * 0.5f), x = c0.x;
-    {   // THE LEGEND OF ZELDA, with a short line before it
-        SizeOverride so(12);
-        dl->AddLine(ImVec2(x, y + size(F_TAB) * 0.5f), ImVec2(x + 27 * k, y + size(F_TAB) * 0.5f), UI_RGBA(0xD1, 0xC1, 0x8D, 0xFF), fmaxf(1, k));
-        text(dl, F_TAB, ImVec2(x + 39 * k, y), UI_RGBA(0xD1, 0xC1, 0x8D, 0xFF), "THE LEGEND OF ZELDA", 0, 0, 3.4f);
-        y += size(F_TAB) + 13 * k;
-    }
-    {
-        SizeOverride so(hero_size);
-        y += text(dl, F_HERO, ImVec2(x, y), UI_RGBA(0xF0, 0xED, 0xDB, 0xFF), "Breath of\nthe Wild", 0, 0.98f, -2.3f);
-    }
-    y += (low ? 12 : 17) * k;
-    y += text(dl, F_VALUE, ImVec2(x, y), UI_RGBA(0xB5, 0xC5, 0xB9, 0xFF), tr("Hyrule in the palm of your hand."), hero_w, 1.5f);
-    y += (low ? 12 : 22) * k;
-    {   // the installation's state: ready, what's missing, setting up (a pulsing dot), the failure
-        bool dlc = state == 0 && dlc_mixed_in(g_root);  // (#632)
-        const char *code_off = codemods_turned_off();
-        char off_line[300] = "";
-        if (state == 0 && !dlc && *code_off) snprintf(off_line, sizeof off_line, tr(k_mod_code_off), code_off);
-        dlc |= *off_line != 0;  // (shown the same way: a notice in the status line)
-        std::string st = *off_line ? std::string(off_line)
-                       : dlc ? std::string(tr(k_dlc_mixed)) + ". " + tr(k_dlc_mixed_hint)
-                       : state == 0 ? tr("Everything is ready to start.") : state == 2 ? tr("Setting up the game files...")
-                       : state == 3 && !job.empty() ? tr(job.c_str()) : tr(status.c_str());
-        ImU32 c = dlc ? col::notice_text : state == 0 ? UI_RGBA(0xBD, 0xCE, 0xBD, 0xFF) : state == 3 ? col::error_text : col::notice_text;
-        SizeOverride so(13);
-        float sh = text_size(F_SESSION, st.c_str(), hero_w - 14 * k, 1.5f).y, cy = y + fmaxf(24 * k, sh) * 0.5f;
-        ImU32 dot = dlc ? col::status_connecting : state == 0 ? UI_RGBA(0xA7, 0xC8, 0xA3, 0xFF) : state == 3 ? col::error_text : col::status_connecting;
-        if (state == 2) dot = alpha(dot, 0.3f + 0.7f * (0.5f + 0.5f * cosf((float)ImGui::GetTime() * 6.2832f)));
-        dl->AddCircleFilled(ImVec2(x + 3 * k, cy), 3 * k, dot, 12);
-        text(dl, F_SESSION, ImVec2(x + 14 * k, cy - sh * 0.5f), c, st.c_str(), hero_w - 14 * k, 1.5f);
-        y += fmaxf(24 * k, sh) + 18 * k;
-    }
-    ImGui::SetCursorScreenPos(ImVec2(x, y));
-    static bool focused_once;
-    if (!focused_once) ImGui::SetKeyboardFocusHere(), focused_once = true;
-    bool pressed = home_button("play", 0, S_PLAY, "Play", "Start the game", ready && !busy, act_w);
-    // first PLAY ever: the aspect ratio question, then how to reach our menu, then the game
-    if (pressed) {
-        if (!g_settings.aspect_asked) ImGui::OpenPopup("##aspect");
-        else if (!g_settings.menu_tip_seen) ImGui::OpenPopup("##menutip");
-        else *play = true;
-    }
-    if (g_tip_test) ImGui::OpenPopup(g_settings.aspect_asked ? "##menutip" : "##aspect"), g_tip_test = false;
-    if (aspect_prompt(s)) {
-        if (g_settings.menu_tip_seen) *play = true;
-        else ImGui::OpenPopup("##menutip");
-    }
-    if (menu_tip(s)) *play = true;
-    ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y + 10 * k));
-    if (g_refocus == SETTINGS) ImGui::SetKeyboardFocusHere(), g_refocus = MAIN;  // (back from Settings: it stays selected)
-    if (home_button("settings", 1, S_SETTINGS, "Settings", "Picture, audio, controls and files", true, act_w)) {
-        static bool opened;
-        menu_tabs_focus(!opened);  // (first time this session: Files; later: the selected tab)
-        opened = true;
-        *page = SETTINGS;
-    }
-    if (setup_shown) {  // (once set up, the game files are kept up in Settings > Files)
-        ImGui::SetCursorScreenPos(ImVec2(x, ImGui::GetCursorScreenPos().y + 10 * k));
-        if (g_refocus == SETUP) ImGui::SetKeyboardFocusHere(), g_refocus = MAIN;
-        if (home_button("setup", 2, S_FILES, "Set up game files", "Pick your copy and prepare the installation", !busy, act_w))
-            *page = SETUP;
-    }
-    float left_bottom = ImGui::GetCursorScreenPos().y;
-    {   // the carousel, at the bottom right of the body (and its caption under it)
-        float aside_x = c0.x + hero_w + (mid ? 24 : 32) * k, aside_w = c0.x + cw - aside_x;
-        float pw = fminf(460 * k, aside_w), ph = 0;
-        if (pw >= 300 * k) {
-            home_carousel(ImVec2(0, 0), pw, true, &ph);
-            if (ph > 0) {
-                float cap_h = low ? 0 : 9 * k * 1.3f;
-                float py = fmaxf(c0.y, c0.y + ch - 8 * k - cap_h - (cap_h > 0 ? 32 * k : 0) - ph);
-                home_carousel(ImVec2(c0.x + cw - pw, py), pw, false, &ph);
-                left_bottom = fmaxf(left_bottom, py + ph);
-            }
-            if (!low) {  // (decorative: dropped first on a low screen)
-                SizeOverride so(9);
-                const char *cap = tr("EXPLORE. DISCOVER. ADVENTURE.");
-                float tw = text_size(F_SESSION, cap, 0, 0, 2.2f).x, cy = c0.y + ch - 8 * k - size(F_SESSION) * 0.5f;
-                text(dl, F_SESSION, ImVec2(c0.x + cw - tw, cy - size(F_SESSION) * 0.5f), UI_RGBA(0xE2, 0xE2, 0xCA, 0x9C), cap, 0, 0, 2.2f);
-                dl->AddLine(ImVec2(c0.x + cw - tw - 13 * k - 42 * k, cy), ImVec2(c0.x + cw - tw - 13 * k, cy), UI_RGBA(0xD1, 0xC1, 0x8D, 0x88),
-                            fmaxf(1, k));
-            }
-        }
-    }
-    // (the child adds its top padding again under the content: the content ends bb - bt above the box's bottom, so
-    // nothing scrolls while it fits)
-    ImGui::SetCursorScreenPos(ImVec2(c0.x, fmaxf(left_bottom + bb, c0.y + ch + bb) - bt - 1));
-    ImGui::Dummy(ImVec2(0, 1));
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
-    toast_draw();
+    g_glass_page_ptr = page;
+    g_glass_play_ptr = play;
+    LauncherGlassHost gh = make_glass_host(status, busy);
+    launcher_glass_home_draw(gh, ds, s);
 }
 #endif
 
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
-    // (once per launch, not again after a "Title screen" reboot; on Android this app's own releases, for the start
-    // screen's carousel)
-    static bool update_checked;
-    if (!update_checked && !getenv("LARECOMP_NO_UPDATE_CHECK")) {
-        update_checked = true;
-        pthread_t t;
-        if (pthread_create(&t, NULL, update_thread, NULL) == 0) pthread_detach(t);
-    }
-    static bool banner_asked;  // (also once per launch)
-    if (!banner_asked && !getenv("LARECOMP_NO_BANNER")) {
-        banner_asked = true;
-        pthread_t t;
-        if (pthread_create(&t, NULL, banner_thread, NULL) == 0) pthread_detach(t);
-    }
+    botw_font_reload();
     ui_window_init();
     codemods_recover();  // (#656, after ui_window_init's settings_load: a mod's code that hung the last start is off)
     SDL_Window *win = ui_window();
@@ -2811,6 +2374,9 @@ extern "C" void launcher_run(const char *root) {
     st.Colors[ImGuiCol_HeaderActive] = ImVec4(1, 1, 1, 0.14f);
     st.Colors[ImGuiCol_NavCursor] = ImVec4(0.95f, 0.78f, 0.35f, 1);
     st.FrameRounding = st.WindowRounding = 10;
+    st.WindowBorderSize = 0.0f;
+    st.PopupBorderSize = 0.0f;
+    st.ChildBorderSize = 0.0f;
 #ifdef __APPLE__
     ImGui_ImplSDL3_InitForMetal(win);
     ImGui_ImplMetal_Init(dev);
@@ -2830,7 +2396,7 @@ extern "C" void launcher_run(const char *root) {
     if (status.empty()) android_prune_loose();
 #endif
     load_background(dev);
-    Page page = status.empty() ? MAIN : SETUP;
+    Page page = MAIN;
     bool play = false;
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: settings[:<tab>] / askdelete / setup
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
@@ -2907,13 +2473,19 @@ extern "C" void launcher_run(const char *root) {
         }
 #endif
         SDL_Event e;
+        int lwin_w = 1280, lwin_h = 720;
+        SDL_GetWindowSize(win, &lwin_w, &lwin_h);
+        ImVec2 lds((float)(lwin_w > 0 ? lwin_w : 1280), (float)(lwin_h > 0 ? lwin_h : 720));
         while (SDL_PollEvent(&e)) {
             if (page == SETTINGS && bind_capture_event(&e)) continue;  // (waiting for a new binding: controls_ui.mm)
+            if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
+                e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
+                opt_touch_feed_finger(e.type, e.tfinger.x * lds.x, e.tfinger.y * lds.y);
+            }
             if (!launcher_pad_event(e)) ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) exit(0);
 #ifdef __ANDROID__
-            if (e.type == SDL_EVENT_DID_ENTER_BACKGROUND) g_home_bg = true;  // (the start screen's carousel waits)
-            if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) g_home_bg = false;
+            if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) status = check_game_files(g_root);
 #endif
         }
         // extraction finished: re-check, load the background
@@ -2927,18 +2499,22 @@ extern "C" void launcher_run(const char *root) {
             g_set_up_version = 0;
             bool failed = g_job_failed;
             pthread_mutex_unlock(&g_lock);
-            if (set_up && set_up != rt_game_version()) {  // (set up beside this one: played now)
-                carry_game_code(set_up);
-                switch_to_version(set_up);
+            if (set_up == 190 && set_up != rt_game_version()) {  // (v1.9.0 ready beside an older folder: switch to it)
+                carry_game_code(190);
+                switch_to_version(190);
+            } else if (set_up == 100 || set_up == 160 || set_up == 182) {
+                ui::toast(tr("Base game ready! Tap Add v1.9.0 Update Folder to continue."));
             }
             status = check_game_files(g_root);
-            // (a failure stays on the page with its cause: with this version's files ready, a setup of another folder
-            // that failed went back to the start screen without a word)
-            // (the DLC's files mixed in: it stays too, saying so)
-            if (status.empty() && !g_switching_to && !failed) { load_background(dev); if (!dlc_mixed_in(g_root, true)) page = MAIN; }
+            if (status.empty() && !g_switching_to && !failed) {
+                botw_font_reload();
+                load_background(dev);
+                android_prune_loose();
+                g_close_setup_modal = true;
+                if (!dlc_mixed_in(g_root, true)) page = MAIN;
+            }
         }
         was_busy = busy;
-        banner_upload(dev);
 
 #ifdef __APPLE__
         int w, h;
@@ -3012,8 +2588,11 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(ds);
             ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
             ImGui::Begin("##launcher", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                                                 ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+                                                 ImGuiWindowFlags_NoBringToFrontOnFocus);
             ImGui::SetScrollX(0);  // (the start screen never scrolls; a stray nav move mustn't shift it)
             ImGui::SetScrollY(0);
             float x0 = 90 * s;
@@ -3156,6 +2735,7 @@ extern "C" void launcher_run(const char *root) {
                 if (back) {
                     bind_capture_cancel();
                     settings_save();
+                    status = check_game_files(g_root);
                     page = MAIN, g_refocus = SETTINGS;
                 }
             } else {
@@ -3174,7 +2754,7 @@ extern "C" void launcher_run(const char *root) {
                 ImGui::PopStyleVar(3);
                 ImGui::PopStyleColor();
                 ImGui::PushFont(g_font_small);
-                ui::background(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ds.x, wp.y + ds.y));
+                ui::background_blurred(ImGui::GetWindowDrawList(), wp, ImVec2(wp.x + ds.x, wp.y + ds.y));
                 bool back = false;
                 // the scrolling content (a column up to 760 wide, centred) and, under it, the footer with Back
                 const ImVec4 in = ui::insets();
@@ -3225,17 +2805,14 @@ extern "C" void launcher_run(const char *root) {
 #ifdef __ANDROID__
                 {   // how the game's code runs - chosen before the folder (picking it sets the game up at once): built
                     // from the files (recompiled) or the game's own on the CPU (native: no build; runtime/native.c)
-                    static const char *const modes[] = {"Recompiled", "Native (experimental)"};
-                    int m = g_settings.native_code ? 1 : 0;
+                    static const char *const modes[] = {"Native Mode (Fast / No Build)", "Recompiled (Build Once)"};
+                    int m = g_settings.native_code ? 0 : 1;
                     if (busy) opt_disable_next();
-                    opt_choice("Game code", &m, modes, 2, 0,
-                               "Recompiled: the setup rebuilds the game's code for this phone from your files (once, it may "
-                               "take a while). Set up this way, the game can still run natively: Video > Native game code.\n\n"
-                               "Native: the game's own code runs directly on the phone's CPU, so the setup only copies the "
-                               "files - no build. An experiment. Switching to Recompiled later means building the game code "
-                               "then.");
-                    if ((m == 1) != g_settings.native_code) {
-                        g_settings.native_code = m == 1;
+                    opt_choice("Game code", &m, modes, 2, 1,
+                               "Native Mode (Fast / No Build): runs the game's own code directly on the CPU so setup finishes without building.\n\n"
+                               "Recompiled (Build Once): rebuilds the game's code once on-device from your files.");
+                    if ((m == 0) != g_settings.native_code) {
+                        g_settings.native_code = (m == 0);
                         settings_save();
                         status = check_game_files(g_root);
                     }
@@ -3258,8 +2835,17 @@ extern "C" void launcher_run(const char *root) {
 #endif
                 if (busy) opt_disable_next();
 #ifdef __ANDROID__
-                if (opt_button("Game files folder", src_d.c_str(), src.empty() ? "Select" : "Change"))
+                if (opt_button("Select Full v1.9.0 Folder", src_d.c_str(), src.empty() ? "Select" : "Change"))
                     android_call(g_settings.files_in_place ? "pickGameFolderInPlace" : "pickGameFolder");
+                if (busy) opt_disable_next();
+                if (opt_button("Add v1.9.0 Update Folder",
+                               "Select an extracted v1.9.0 update folder (exefs + romfs) to merge/layer onto Base.", "Add"))
+                    android_call(g_settings.files_in_place ? "pickGameUpdateFolderInPlace" : "pickGameUpdateFolder");
+                if (g_v190_unreachable && !has_all_files_access()) {
+                    if (opt_button("Grant All Files Access",
+                                   "Required for reading extracted game folders directly in place.", "Grant"))
+                        android_call("requestAllFilesAccess");
+                }
 #else
                 if (opt_button("Game files folder", src_d.c_str(), src.empty() ? "Select" : "Change"))
                     SDL_ShowOpenFolderDialog(picked, NULL, win, NULL, false);
@@ -3317,9 +2903,9 @@ extern "C" void launcher_run(const char *root) {
                 }
                 opt_end();
                 ImGui::EndChild();  // ##setup_body
-                {   // the footer: Back (not while the setup runs: input waits)
+                {   // the footer: Liquid Glass Back bar
                     ImVec2 fa(wp.x, wp.y + ds.y - foot_h), fb(wp.x + ds.x, wp.y + ds.y);
-                    ImGui::GetWindowDrawList()->AddRectFilled(fa, fb, ui::col::footer_fill);
+                    ui::glass_rect(ImGui::GetWindowDrawList(), fa, fb, 0.0f, ui::GLASS_DOCK, wp, ds, ui::kDefaultBgFocusX, false);
                     ImGui::SetCursorScreenPos(ImVec2(wp.x + fmaxf(in.x, 0) + 16 * ui::k, fa.y + (foot_h - in.w - 48 * ui::k) * 0.5f));
                     if (!busy && ui::button("Back", ui::B_BACK, ui::I_ARROW_LEFT)) back = true;
                 }
@@ -3334,50 +2920,12 @@ extern "C" void launcher_run(const char *root) {
                     g_confirm_delete = false;
                     page = MAIN, g_refocus = SETUP;
                 }
-                static bool test_busy = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":extracting");
-                if (busy || test_busy) {  // extracting: everything dimmed, a progress bar in front (input waits)
-                    ImDrawList *fg = ImGui::GetForegroundDrawList();
-                    ImVec2 o = ImGui::GetMainViewport()->Pos;
-                    fg->AddRectFilled(o, ImVec2(o.x + ds.x, o.y + ds.y), IM_COL32(0, 0, 0, 170));
-                    float f = test_busy ? 0.42f : extract_progress();
-                    // (while the game code is built: what's happening, on whose files - runtime/gamebuild.c)
-                    bool recompiling = g_build_frac >= 0;
-                    const char *title = tr(recompiling ? "Recompiling the game" : "Setting up the game files");
-                    const char *notes[2];
-                    int nnotes = 0;
-                    if (recompiling) notes[nnotes++] = tr("This only needs to be done once and may take a while.");
-                    if (g_dlc_mixed) notes[nnotes++] = tr(k_dlc_mixed);
-                    float tfs = g_font_menu->FontSize * 0.75f, sfs = g_font_small->FontSize * 0.85f;
-                    ImVec2 ts = g_font_menu->CalcTextSizeA(tfs, FLT_MAX, 0, title);
-                    float line_h = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, "A").y;
-                    float pw = fminf(ds.x * 0.6f, 900 * sc), bar_y = 36 * sc + ts.y + 30 * sc;
-                    for (int i = 0; i < nnotes; i++)  // (wide enough for its text, within the window)
-                        pw = fmaxf(pw, g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, notes[i]).x + 96 * sc);
-                    pw = fminf(fmaxf(pw, ts.x + 96 * sc), ds.x - 32 * sc);
-                    float ph = bar_y + 24 * sc + 26 * sc + line_h + (nnotes ? 14 * sc + nnotes * line_h : 0) + 40 * sc;
-                    ImVec2 a(o.x + (ds.x - pw) * 0.5f, o.y + (ds.y - ph) * 0.5f), b(a.x + pw, a.y + ph);
-                    fg->AddRectFilled(a, b, IM_COL32(15, 23, 20, 250), 14 * sc);
-                    fg->AddRect(a, b, IM_COL32(236, 194, 84, 140), 14 * sc, 0, 1.5f * sc);
-                    fg->AddText(g_font_menu, tfs, ImVec2((a.x + b.x - ts.x) * 0.5f, a.y + 36 * sc), IM_COL32(236, 194, 84, 255), title);
-                    ImVec2 ba(a.x + 48 * sc, a.y + bar_y), bb(b.x - 48 * sc, a.y + bar_y + 24 * sc);
-                    fg->AddRectFilled(ba, bb, IM_COL32(255, 255, 255, 25), 12 * sc);
-                    if (f > 0) fg->AddRectFilled(ba, ImVec2(ba.x + (bb.x - ba.x) * f, bb.y), IM_COL32(236, 194, 84, 255), 12 * sc);
-                    char line[200];
-#ifdef __ANDROID__
-                    if (!test_busy && job == "Looking for the game files..." && g_searched > 0)  // (#373)
-                        snprintf(line, sizeof line, "%s   (%d)", tr(job.c_str()), (int)g_searched);
-                    else
-#endif
-                    snprintf(line, sizeof line, "%s   %d%%", tr(test_busy ? "Setting up the game files..." : job.c_str()),
-                             (int)(f * 100));
-                    ImVec2 ls = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, line);
-                    fg->AddText(g_font_small, sfs, ImVec2((a.x + b.x - ls.x) * 0.5f, bb.y + 26 * sc), IM_COL32(220, 216, 205, 255), line);
-                    for (int i = 0; i < nnotes; i++) {
-                        ImVec2 ns = g_font_small->CalcTextSizeA(sfs, FLT_MAX, 0, notes[i]);
-                        fg->AddText(g_font_small, sfs, ImVec2((a.x + b.x - ns.x) * 0.5f, bb.y + 26 * sc + (i + 1) * line_h + 14 * sc),
-                                    IM_COL32(150, 148, 140, 255), notes[i]);
-                    }
-                }
+            }
+
+            static bool test_busy = getenv("LARECOMP_LAUNCHER_SHOT") && strstr(getenv("LARECOMP_LAUNCHER_SHOT"), ":extracting");
+            if (busy || test_busy) {
+                LauncherGlassHost pgh = make_glass_host(status, busy);
+                launcher_glass_progress_overlay(pgh, ds, test_busy);
             }
 
             if (g_switching_to) {  // (Android) starting again in another game version: everything dimmed, saying so
@@ -3432,66 +2980,34 @@ extern "C" void launcher_run(const char *root) {
                     if (bold) dl->AddText(font, size, ImVec2(p.x + 0.7f * s, p.y), col, t);
                 };
 #ifdef __ANDROID__
-                std::string ver = app_version();  // this app's versionName, not the PC version's tag
-                if (!ver.empty()) ver = tag_label(ver, true);  // "Version 0.2.0-beta", as the PC version shows its own
+                std::string ver = app_version();
+                if (!ver.empty() && ver[0] == 'v') ver = ver.substr(1);
+                if (!ver.empty()) ver = "Version " + ver;
 #else
-                std::string ver = tag_label(LARECOMP_VERSION, true);
+                std::string ver = std::string("Version ") + LARECOMP_VERSION;
 #endif
                 float vs = fs * 1.4f, y = ImGui::GetWindowPos().y + ds.y - 134 * s;
-                if (g_banner) {  // the banner (banner/README.md) above the version: up to a third of the width, in the
-                                 // right half (clear of the menu), below the top margin, its corner on the version's
-                    float bw = fminf(ds.x / 3, ds.x * 0.5f - 60 * s), bh = bw * g_banner_h / g_banner_w;
-                    float bottom = y - 14 * s, max_h = bottom - (ImGui::GetWindowPos().y + 40 * s);
-                    if (bh > max_h) bh = max_h, bw = bh * g_banner_w / g_banner_h;
-                    if (bw > 120 * s) {
-                        ImVec2 b0(right - bw, bottom - bh), b1(right, bottom);
-                        float r = 12 * s;
-                        for (float d : {7.0f, 4.0f, 2.0f})  // (a soft shadow, as the text's)
-                            dl->AddRectFilled(ImVec2(b0.x + d * s, b0.y + d * s), ImVec2(b1.x + d * s, b1.y + d * s),
-                                              IM_COL32(4, 8, 30, 60), r + d * s);
-                        ImGui::SetCursorScreenPos(b0);
-                        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);  // (not a stop for the controller's menu moves)
-                        bool click = ImGui::InvisibleButton("banner", ImVec2(bw, bh));
-                        ImGui::PopItemFlag();
-                        bool link = !g_banner_link.empty(), hover = link && ImGui::IsItemHovered();
-                        dl->AddImageRounded(BANNER_TEXID, b0, b1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, r);
-                        dl->AddRect(b0, b1, hover ? IM_COL32(255, 214, 64, 255) : IM_COL32(236, 194, 84, 150), r, 0,
-                                    (hover ? 2.5f : 1.5f) * s);
-                        if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                        if (click && link) SDL_OpenURL(g_banner_link.c_str());
-                    }
-                }
                 ImVec2 vsz = font->CalcTextSizeA(vs, FLT_MAX, 0, ver.c_str());
                 text(ImVec2(right - vsz.x, y), vs, IM_COL32(255, 255, 255, 255), ver.c_str(), false);
-                pthread_mutex_lock(&g_update_lock);
-                std::string upd = g_update_tag;
-                pthread_mutex_unlock(&g_update_lock);
-                if (!upd.empty()) {
-                    const char *arrow = font->FindGlyphNoFallback(0x2192) ? " \xe2\x86\x92" : " \xe2\x96\xb8";
-                    std::string pre = "Update available!  ", link = "DOWNLOAD " + tag_label(upd, false) + arrow;
-                    float wp = font->CalcTextSizeA(fs, FLT_MAX, 0, pre.c_str()).x;
-                    ImVec2 lsz = font->CalcTextSizeA(fs, FLT_MAX, 0, link.c_str());
-                    ImVec2 lp(right - lsz.x, y + vsz.y + 2 * s);
-                    text(ImVec2(lp.x - wp, lp.y), fs, IM_COL32(200, 214, 250, 255), pre.c_str(), false);
-                    ImGui::SetCursorScreenPos(lp);
-                    bool click = ImGui::InvisibleButton("update", lsz);
-                    bool hover = ImGui::IsItemHovered();
-                    // the menu's hover colours (yellow to orange), lighter while the link itself is hovered
-                    ImU32 col = hover ? IM_COL32(255, 238, 150, 255) : IM_COL32(255, 214, 64, 255);
-                    ImU32 col_b = hover ? IM_COL32(255, 196, 110, 255) : IM_COL32(255, 160, 50, 255);
-                    text_fx(dl, font, fs, lp, col, col_b, link.c_str(), 1.5f * s);
-                    text_fx(dl, font, fs, ImVec2(lp.x + 0.7f * s, lp.y), col, col_b, link.c_str(), 0);  // (faux bold)
-                    if (hover) {
-                        dl->AddLine(ImVec2(lp.x, lp.y + lsz.y), ImVec2(lp.x + lsz.x, lp.y + lsz.y), col, 1.5f * s);
-                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    }
-                    if (click) SDL_OpenURL((RELEASE_PAGE + upd).c_str());
-                }
             }
             ImGui::PopFont();
             }
+            if (g_open_setup_modal) {
+                ImGui::OpenPopup("##game_setup");
+                g_open_setup_modal = false;
+                g_close_setup_modal = false;
+            }
+            {
+                bool status_dirty = false;
+                ui::frame_begin(ds.y);
+                LauncherGlassHost sgh = make_glass_host(status, busy, &status_dirty);
+                launcher_glass_setup_modal_draw(sgh);
+                if (status_dirty) status = check_game_files(g_root);
+            }
             ImGui::End();
+            ImGui::PopStyleVar(2);
             ImGui::PopStyleColor();
+            /* RUN4: cloud_ui account pill & login/sync modals will attach here; offline Play starts immediately cleanly. */
             osk_draw(g_font_menu, s * 0.7f);  // (a text field activated with the controller)
             typed_before = ui_text_busy();
 
@@ -3536,6 +3052,5 @@ extern "C" void launcher_run(const char *root) {
     ImGui::DestroyContext(ctx);
     ImGui::SetCurrentContext(prev_ctx);
     g_bg = 0;
-    g_banner = 0;  // (its pixels stay: uploaded again by a later start screen)
     g_start_screen = 0;
 }

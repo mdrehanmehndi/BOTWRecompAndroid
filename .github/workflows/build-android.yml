@@ -89,7 +89,7 @@ jobs:
             exit 1
           fi
 
-      - name: Stage standard release APK and arm64-v8a libmain.so
+      - name: Stage standard release APK and arm64-v8a libmain.so hotfix bundle
         run: |
           mkdir -p dist
           STD_APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
@@ -97,7 +97,25 @@ jobs:
           SO=$(find android/botwrecompandroid/app/build -path "*/standardRelease/*/arm64-v8a/libmain.so" -o -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
           echo "Found standalone libmain.so: $SO"
           cp "$SO" dist/libmain.so
+          SHA=$(sha256sum dist/libmain.so | awk '{print $1}')
+          SIZE=$(wc -c < dist/libmain.so | tr -d ' ')
+          printf "%s  libmain.so\n" "$SHA" > dist/libmain.so.sha256
+          cat > dist/hotfix_manifest.json <<EOF
+          {
+            "arch": "arm64-v8a",
+            "file": "libmain.so",
+            "sha256": "$SHA",
+            "size": $SIZE,
+            "abi_magic": "0x42534231",
+            "abi_major": 1,
+            "abi_minor": 0,
+            "commit": "${{ github.sha }}",
+            "branch": "${{ github.ref_name }}",
+            "run_id": "${{ github.run_id }}"
+          }
+          EOF
           ls -lh dist/
+          cat dist/hotfix_manifest.json
           NDK_READELF="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           test -x "$NDK_READELF" || NDK_READELF="$(command -v llvm-readelf || command -v readelf)"
           echo "Checking 16 KB ELF page alignment with: $NDK_READELF"
@@ -138,10 +156,12 @@ jobs:
           done
           echo "Verified all required Recompiled Mode binaries and 6 custom UI/Title .bps patches."
 
-      - name: Upload APK and libmain.so artifacts
+      - name: Upload APK and hotfix libmain.so artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-widescreen-cam-test
+          name: BOTWRecompAndroid-v082-shell-test
           path: |
             dist/BOTWRecompAndroid-standard-release.apk
             dist/libmain.so
+            dist/libmain.so.sha256
+            dist/hotfix_manifest.json

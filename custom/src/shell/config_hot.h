@@ -53,6 +53,7 @@ typedef struct {
 void config_hot_init(void);
 void config_hot_reload(void);
 void config_hot_sync_hub(void);
+void mods_clear_synced(void);
 const char *config_hotfix_dir(void);
 void config_hot_save_ui_hud_buttons(const float pos[25][2], const float rad[25]);
 const UiHudConfig *config_ui_hud(void);

@@ -369,7 +369,7 @@ static uint8_t *read_font_sbfarc_sized(size_t *out_sz, std::string &out_path, bo
             return d;
         }
     }
-    const char *dirs[2] = {g_romfs_link, g_romfs_dir};
+    const char *dirs[3] = {g_romfs_link, g_romfs_update_link, g_romfs_dir};
     for (const char *dir_base : dirs) {
         if (!dir_base || !*dir_base) continue;
         std::string fdir = std::string(dir_base) + "/Font";

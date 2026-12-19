@@ -1,10 +1,5 @@
-// BOTW Mobile UI v2.1 (the design package in design/mobile-menu-v2, never shipped itself): the menus' tokens, Karla fonts,
-// icons, background and the shared pieces the option rows (option_rows.mm), the menu's frame (menu.mm), the start
-// screen's settings (launcher.mm) and the Multiplayer page (coop_menu.mm) are made of.
-//
-// Measures are the package's logical units (Android dp): ui::k is how many of the target's pixels one is, set once a
-// frame by ui::frame_begin (the screen's density, the swapchain's share of the screen and Android's font scale).
-// Colours are theme.tokens.json's (#RRGGBBAA, straight alpha) in ImGui's packing.
+// BOTW Mobile UI v3 — Liquid Glass theme: tokens, Karla fonts, icons, Kawase-blurred wallpaper backdrop,
+// true screen-space Liquid Glass surfaces, touch press-fade ripples, and shared controls.
 #pragma once
 #include <stddef.h>
 
@@ -12,52 +7,51 @@
 
 namespace ui {
 
-// ------------------------------------------------------------------ tokens (theme.tokens.json)
+// ------------------------------------------------------------------ tokens (Liquid Glass + Meadow Gold palette)
 #define UI_RGBA(r, g, b, a) ((ImU32)(((ImU32)(a) << 24) | ((ImU32)(b) << 16) | ((ImU32)(g) << 8) | (ImU32)(r)))
 namespace col {
-constexpr ImU32 background_start = UI_RGBA(0x10, 0x21, 0x26, 0xF5), background_end = UI_RGBA(0x14, 0x28, 0x2B, 0xF7);
-constexpr ImU32 text_primary = UI_RGBA(0xED, 0xF1, 0xE9, 0xFF), text_secondary = UI_RGBA(0xA3, 0xB7, 0xB1, 0xFF);
-constexpr ImU32 gold = UI_RGBA(0xE0, 0xCD, 0x95, 0xFF), gold_text = UI_RGBA(0xD8, 0xC9, 0x95, 0xFF);
-constexpr ImU32 icon = UI_RGBA(0xD9, 0xC9, 0x92, 0xFF), focus = UI_RGBA(0x7E, 0xE0, 0xD3, 0xFF);
-constexpr ImU32 panel_fill = UI_RGBA(0xE3, 0xEE, 0xE6, 0x05), panel_border = UI_RGBA(0xB0, 0xCE, 0xC3, 0x1B);
-constexpr ImU32 row_divider = UI_RGBA(0xAC, 0xC8, 0xB3, 0x13);
-constexpr ImU32 choice_fill = UI_RGBA(0x30, 0x47, 0x42, 0xFF), choice_border = UI_RGBA(0x91, 0xB9, 0xA1, 0x2B);
-constexpr ImU32 choice_text = UI_RGBA(0xE9, 0xE3, 0xC7, 0xFF);
-constexpr ImU32 primary_fill = UI_RGBA(0xE0, 0xCD, 0x95, 0xFF), primary_text = UI_RGBA(0x1D, 0x30, 0x2B, 0xFF);
-constexpr ImU32 secondary_fill = UI_RGBA(0x31, 0x4A, 0x44, 0xFF), secondary_text = UI_RGBA(0xE9, 0xE7, 0xD2, 0xFF);
-constexpr ImU32 secondary_border = UI_RGBA(0x76, 0x95, 0x86, 0x55);
-constexpr ImU32 danger_fill = UI_RGBA(0xAD, 0x68, 0x5A, 0x20), danger_text = UI_RGBA(0xEF, 0xB4, 0x9F, 0xFF);
-constexpr ImU32 danger_border = UI_RGBA(0xBB, 0x7C, 0x66, 0x55);
-constexpr ImU32 field_fill = UI_RGBA(0x0D, 0x21, 0x1E, 0xFF), field_border = UI_RGBA(0x78, 0x9A, 0x82, 0x44);
-constexpr ImU32 field_text = UI_RGBA(0xEE, 0xE9, 0xD6, 0xFF);
-constexpr ImU32 notice_fill = UI_RGBA(0xD4, 0xBE, 0x66, 0x10), notice_border = UI_RGBA(0xDB, 0xC5, 0x7D, 0x30);
-constexpr ImU32 notice_text = UI_RGBA(0xE0, 0xCD, 0xA0, 0xFF);
-constexpr ImU32 error_fill = UI_RGBA(0xAE, 0x65, 0x58, 0x0D), error_border = UI_RGBA(0xAE, 0x65, 0x58, 0x45);
-constexpr ImU32 error_text = UI_RGBA(0xF0, 0xB5, 0xA5, 0xFF);
-constexpr ImU32 modal_fill = UI_RGBA(0x18, 0x2D, 0x29, 0xFF), modal_border = UI_RGBA(0x82, 0x9A, 0x76, 0x60);
-constexpr ImU32 modal_backdrop = UI_RGBA(0x02, 0x0D, 0x10, 0xC9);
-constexpr ImU32 switch_off_track = UI_RGBA(0x40, 0x56, 0x51, 0xFF), switch_off_thumb = UI_RGBA(0xB9, 0xC6, 0xBC, 0xFF);
-constexpr ImU32 switch_on_track = UI_RGBA(0xD5, 0xC1, 0x86, 0xFF), switch_on_thumb = UI_RGBA(0x23, 0x3C, 0x35, 0xFF);
-constexpr ImU32 slider_track = UI_RGBA(0x40, 0x56, 0x51, 0xFF), slider_thumb = UI_RGBA(0xD8, 0xC6, 0x89, 0xFF);
-constexpr ImU32 tab_idle = UI_RGBA(0xA7, 0xBB, 0xB8, 0xFF), tab_selected = UI_RGBA(0xED, 0xDF, 0xB0, 0xFF);
-constexpr ImU32 tab_underline = UI_RGBA(0xDF, 0xC9, 0x8A, 0xFF);
-constexpr ImU32 footer_fill = UI_RGBA(0x0F, 0x24, 0x23, 0xFF), footer_back_fill = UI_RGBA(0x30, 0x45, 0x3C, 0xFF);
-constexpr ImU32 status_online = UI_RGBA(0x8E, 0xD2, 0xB6, 0xFF), status_connecting = UI_RGBA(0xDF, 0xCA, 0x94, 0xFF);
-// (style.css values the token list leaves out)
-constexpr ImU32 header_border = UI_RGBA(0xB6, 0xAE, 0x76, 0x24), app_label = UI_RGBA(0xB7, 0xBC, 0xA4, 0xFF);
-constexpr ImU32 crest_border = UI_RGBA(0x95, 0x86, 0x58, 0xFF), crest_fill = UI_RGBA(0xD3, 0xBD, 0x65, 0x10);
-constexpr ImU32 session_text = UI_RGBA(0xA9, 0xC4, 0xBD, 0xFF), page_sub = UI_RGBA(0x9E, 0xB4, 0xB0, 0xFF);
-constexpr ImU32 tag_fill = UI_RGBA(0x9D, 0xC9, 0xBE, 0x14), tag_border = UI_RGBA(0x8F, 0xB7, 0xA9, 0x36);
-constexpr ImU32 tag_text = UI_RGBA(0xB9, 0xD7, 0xCA, 0xFF), tab_glow = UI_RGBA(0xE6, 0xD4, 0x93, 0x12);
-constexpr ImU32 chevron = UI_RGBA(0x9C, 0xB8, 0xA7, 0xFF), range_value = UI_RGBA(0xE0, 0xD3, 0xAD, 0xFF);
-constexpr ImU32 footer_back_text = UI_RGBA(0xE9, 0xE3, 0xC8, 0xFF), footer_subtle = UI_RGBA(0xD4, 0xC3, 0x90, 0xFF);
-constexpr ImU32 footer_note = UI_RGBA(0x8F, 0xA6, 0x9C, 0xFF), subgroup_line = UI_RGBA(0xD1, 0xBA, 0x74, 0x44);
-constexpr ImU32 room_hover = UI_RGBA(0xD8, 0xE0, 0xC9, 0x09), avatar_fill = UI_RGBA(0x60, 0x8B, 0x74, 0x20);
-constexpr ImU32 avatar_border = UI_RGBA(0xA7, 0xC9, 0xAE, 0x3B), room_right = UI_RGBA(0xB9, 0xC6, 0xB9, 0xFF);
-constexpr ImU32 empty_text = UI_RGBA(0xB8, 0xC4, 0xB7, 0xFF), modal_text = UI_RGBA(0xF3, 0xEE, 0xE0, 0xFF);
-constexpr ImU32 modal_body = UI_RGBA(0xB7, 0xC7, 0xB7, 0xFF), option_selected = UI_RGBA(0xA8, 0xBC, 0x7C, 0x22);
-constexpr ImU32 option_selected_text = UI_RGBA(0xEA, 0xD9, 0xA5, 0xFF), toast_fill = UI_RGBA(0xE2, 0xD4, 0xAA, 0xFF);
-constexpr ImU32 toast_text = UI_RGBA(0x1F, 0x30, 0x29, 0xFF), field_placeholder = UI_RGBA(0x75, 0x87, 0x7F, 0xFF);
+constexpr ImU32 background_start = UI_RGBA(0x0A, 0x12, 0x14, 0x7A), background_end = UI_RGBA(0x0E, 0x18, 0x1A, 0x8C);
+constexpr ImU32 text_primary = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF), text_secondary = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF);
+constexpr ImU32 gold = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF), gold_text = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF);
+constexpr ImU32 icon = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF), focus = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF);
+constexpr ImU32 panel_fill = UI_RGBA(0x0E, 0x18, 0x1A, 0x76), panel_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x36);
+constexpr ImU32 row_divider = UI_RGBA(0xFF, 0xFF, 0xFF, 0x18);
+constexpr ImU32 choice_fill = UI_RGBA(0xFF, 0xFF, 0xFF, 0x1C), choice_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x3C);
+constexpr ImU32 choice_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF);
+constexpr ImU32 primary_fill = UI_RGBA(0xC9, 0xA4, 0x52, 0xC8), primary_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF);
+constexpr ImU32 secondary_fill = UI_RGBA(0xFF, 0xFF, 0xFF, 0x1C), secondary_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF);
+constexpr ImU32 secondary_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x3D);
+constexpr ImU32 danger_fill = UI_RGBA(0xB8, 0x4E, 0x46, 0x48), danger_text = UI_RGBA(0xFF, 0xC6, 0xBE, 0xFF);
+constexpr ImU32 danger_border = UI_RGBA(0xE8, 0x7A, 0x70, 0x78);
+constexpr ImU32 field_fill = UI_RGBA(0x0A, 0x12, 0x14, 0xA8), field_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x38);
+constexpr ImU32 field_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF);
+constexpr ImU32 notice_fill = UI_RGBA(0xF2, 0xB8, 0x4B, 0x22), notice_border = UI_RGBA(0xF2, 0xB8, 0x4B, 0x66);
+constexpr ImU32 notice_text = UI_RGBA(0xF7, 0xDB, 0x99, 0xFF);
+constexpr ImU32 error_fill = UI_RGBA(0xC8, 0x52, 0x4A, 0x2B), error_border = UI_RGBA(0xE8, 0x7A, 0x70, 0x72);
+constexpr ImU32 error_text = UI_RGBA(0xFF, 0xC2, 0xBA, 0xFF);
+constexpr ImU32 modal_fill = UI_RGBA(0x0A, 0x12, 0x14, 0xC4), modal_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x3D);
+constexpr ImU32 modal_backdrop = UI_RGBA(0x04, 0x0A, 0x0C, 0xB8);
+constexpr ImU32 switch_off_track = UI_RGBA(0xFF, 0xFF, 0xFF, 0x28), switch_off_thumb = UI_RGBA(0xD8, 0xE2, 0xE0, 0xFF);
+constexpr ImU32 switch_on_track = UI_RGBA(0xE2, 0xC3, 0x75, 0xE0), switch_on_thumb = UI_RGBA(0x12, 0x1E, 0x1B, 0xFF);
+constexpr ImU32 slider_track = UI_RGBA(0xFF, 0xFF, 0xFF, 0x28), slider_thumb = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF);
+constexpr ImU32 tab_idle = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF), tab_selected = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF);
+constexpr ImU32 tab_underline = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF);
+constexpr ImU32 footer_fill = UI_RGBA(0x0A, 0x12, 0x14, 0x9E), footer_back_fill = UI_RGBA(0xFF, 0xFF, 0xFF, 0x1E);
+constexpr ImU32 status_online = UI_RGBA(0x5F, 0xD3, 0x8D, 0xFF), status_connecting = UI_RGBA(0xF2, 0xB8, 0x4B, 0xFF);
+constexpr ImU32 header_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x26), app_label = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF);
+constexpr ImU32 crest_border = UI_RGBA(0xE2, 0xC3, 0x75, 0x72), crest_fill = UI_RGBA(0xFF, 0xFF, 0xFF, 0x0C);
+constexpr ImU32 session_text = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF), page_sub = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF);
+constexpr ImU32 tag_fill = UI_RGBA(0xFF, 0xFF, 0xFF, 0x1A), tag_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x3C);
+constexpr ImU32 tag_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF), tab_glow = UI_RGBA(0xE2, 0xC3, 0x75, 0x22);
+constexpr ImU32 chevron = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF), range_value = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF);
+constexpr ImU32 footer_back_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF), footer_subtle = UI_RGBA(0xE2, 0xC3, 0x75, 0xFF);
+constexpr ImU32 footer_note = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF), subgroup_line = UI_RGBA(0xE2, 0xC3, 0x75, 0x66);
+constexpr ImU32 room_hover = UI_RGBA(0xFF, 0xFF, 0xFF, 0x14), avatar_fill = UI_RGBA(0xFF, 0xFF, 0xFF, 0x18);
+constexpr ImU32 avatar_border = UI_RGBA(0xFF, 0xFF, 0xFF, 0x3C), room_right = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF);
+constexpr ImU32 empty_text = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF), modal_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF);
+constexpr ImU32 modal_body = UI_RGBA(0xC8, 0xD4, 0xD2, 0xFF), option_selected = UI_RGBA(0xE2, 0xC3, 0x75, 0x2B);
+constexpr ImU32 option_selected_text = UI_RGBA(0xF5, 0xE6, 0xB8, 0xFF), toast_fill = UI_RGBA(0x0E, 0x18, 0x1A, 0xE6);
+constexpr ImU32 toast_text = UI_RGBA(0xF5, 0xF8, 0xF7, 0xFF), field_placeholder = UI_RGBA(0x98, 0xA8, 0xA6, 0xFF);
 }  // namespace col
 
 // ------------------------------------------------------------------ fonts (Karla: Regular / Text 550 / SemiBold / Bold)
@@ -130,12 +124,34 @@ enum SheikahIcon { S_VIDEO, S_AUDIO, S_TOUCH, S_FILES, S_MODS, S_MULTIPLAYER, S_
                    S_COPY, S_NONE };
 void sicon(ImDrawList *dl, SheikahIcon i, ImVec2 c, float size, float alpha = 1);
 
-// ------------------------------------------------------------------ the background: the Great Plateau art, covering,
-// under the 115° gradient (#102126F5 -> #14282BF7)
+// ------------------------------------------------------------------ Liquid Glass background & surfaces
+// Default horizontal focal point: ~63% right-of-center so Link on Epona & mossy spires stay framed on narrow screens.
+constexpr float kDefaultBgFocusX = 0.63f;
+
+// Computes aspect-fill (cover) UV bounds for a full-screen background rect a..b.
+void background_uvs(ImVec2 a, ImVec2 b, float focus_x, ImVec2 *uv0, ImVec2 *uv1);
+// Draws crisp wallpaper covering a..b with zero distortion / zero black bars.
+void background_art(ImDrawList *dl, ImVec2 a, ImVec2 b, float focus_x = kDefaultBgFocusX);
+// Draws crisp wallpaper + subtle directional left/bottom edge vignette (keeps artwork bright & open on right).
 void background(ImDrawList *dl, ImVec2 a, ImVec2 b);
-// The art alone, covering a..b (focus_x: which part of a wider picture stays, 0.5 the middle) - the start screen lays
-// its own gradients over it
-void background_art(ImDrawList *dl, ImVec2 a, ImVec2 b, float focus_x = 0.5f);
+// Draws the pre-blurred Kawase wallpaper covering a..b with a slate-pine scrim (for Settings & full-screen overlays).
+void background_blurred(ImDrawList *dl, ImVec2 a, ImVec2 b, float focus_x = kDefaultBgFocusX,
+                        ImU32 scrim = UI_RGBA(0x0A, 0x12, 0x14, 0x6A));
+
+enum GlassKind { GLASS_HERO, GLASS_PANEL, GLASS_DOCK, GLASS_MODAL, GLASS_GOLD, GLASS_MIST, GLASS_AMBER };
+// Draws a true frosted Liquid Glass surface at rect a..b using screen-space UVs of the blurred wallpaper,
+// layered with glass tint, top specular sheen, crisp 1px luminous border, and optional soft outer drop shadow.
+void glass_rect(ImDrawList *dl, ImVec2 a, ImVec2 b, float rounding, GlassKind kind,
+                ImVec2 screen_origin = ImVec2(0, 0), ImVec2 screen_size = ImVec2(0, 0),
+                float focus_x = kDefaultBgFocusX, bool drop_shadow = true);
+// Draws only the blurred backdrop sample mapped to screen-space UVs behind rect a..b (for custom tints/clipping).
+void glass_backdrop(ImDrawList *dl, ImVec2 a, ImVec2 b, float rounding,
+                    ImVec2 screen_origin = ImVec2(0, 0), ImVec2 screen_size = ImVec2(0, 0),
+                    float focus_x = kDefaultBgFocusX);
+
+// ------------------------------------------------------------------ Touch press & fade-out ripple
+void press_ripple_update(ImGuiID id, bool pressed_now, bool triggered, bool cancelled, ImVec2 touch_pos);
+void press_ripple_draw(ImDrawList *dl, ImGuiID id, ImVec2 a, ImVec2 b, float rounding, bool warm_tint = false);
 
 // ------------------------------------------------------------------ shared controls
 enum ButtonKind { B_PRIMARY, B_SECONDARY, B_DANGER, B_BACK, B_SUBTLE };
@@ -157,7 +173,7 @@ bool nav_focused(void);  // the last item has the controller's cursor (visible)
 
 // Modals (max 500 wide, 12 from the screen's edges, padding 26, radius 22, the backdrop): between modal_begin (true:
 // open) and modal_end. Open one with ImGui::OpenPopup(id).
-bool modal_begin(const char *id);
+bool modal_begin(const char *id, float max_w_dp = 520.0f);
 void modal_end(void);
 void modal_title(const char *t);
 void modal_body(const char *t);

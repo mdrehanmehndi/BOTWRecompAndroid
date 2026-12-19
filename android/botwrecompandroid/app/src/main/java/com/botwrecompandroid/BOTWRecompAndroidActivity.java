@@ -42,6 +42,10 @@ import android.view.MotionEvent;
 
 import org.libsdl.app.SDLActivity;
 
+import com.botwrecompandroid.shell.BaseUpdateRomfsHelper;
+import com.botwrecompandroid.shell.HotfixSoManager;
+import com.botwrecompandroid.shell.ShellAssetUnpacker;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -204,6 +208,10 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeImportDone(int result);
     private static native void nativeImportDetail(String what);  // (a failure's cause, shown under it)
     private native String nativeBuildRomfs(String[] paths, long[] sizes);
+    private static native String nativeFindBaseForV190();
+    private static native boolean nativeCheckLayeredDirs(int version, String baseDir, String updDir);
+    private static native boolean nativeCheckMergedRomfs(int version, String basePath, String[] updPaths, String versionTxt);
+    private native String nativeMergeRomfs(String basePath, String[] updPaths, long[] updSizes);
     private static native boolean nativeCheckRomfs(int version, String[] paths, String versionTxt);
     private static native boolean nativeCheckRomfsImage(int version, int fd);  // (fd: closed by the native side)
     private static native String nativeImageLoose(int fd);
@@ -222,7 +230,11 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42, REQ_MOD = 0x4c46, REQ_LOG = 0x4c47,
             REQ_DRIVER_RECOVER = 0x4c48, REQ_SAVE_IN = 0x4c49, REQ_SAVE_OUT = 0x4c4a, REQ_SAVE_IN_TREE = 0x4c4c,
             REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50,
-            REQ_CHEAT = 0x4c51;
+            REQ_CHEAT = 0x4c51,
+            REQ_HOTFIX_SO = HotfixSoManager.REQ_HOTFIX_SO,
+            REQ_GAME_UPDATE = BaseUpdateRomfsHelper.REQ_GAME_UPDATE_DIR;
+    private static native boolean nativeVerifyHotfixAbi();
+    private static native void nativeHotfixImported(int result, String detail);
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
@@ -237,11 +249,35 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     }
 
     @Override
+    public String getMainSharedObject() {
+        return HotfixSoManager.getMainSharedObject(super.getMainSharedObject());
+    }
+
+    private final HotfixSoManager.HostCallbacks hotfixCallbacks = new HotfixSoManager.HostCallbacks() {
+        @Override public void onHotfixImported(int result, String detail) { nativeHotfixImported(result, detail); }
+        @Override public boolean verifyHotfixAbi() { return nativeVerifyHotfixAbi(); }
+        @Override public void callSuperLoadLibraries() { BOTWRecompAndroidActivity.super.loadLibraries(); }
+        @Override public String[] getLibraries() { return BOTWRecompAndroidActivity.this.getLibraries(); }
+    };
+
+    @Override
+    public void loadLibraries() {
+        self = this;
+        HotfixSoManager.loadLibraries(this, hotfixCallbacks);
+    }
+
+    public static void markHotfixBootOk() { HotfixSoManager.markHotfixBootOk(self); }
+    public static boolean hasAllFilesAccess() { return HotfixSoManager.hasAllFilesAccess(); }
+    public static void requestHotfixFolderAccess() { HotfixSoManager.requestHotfixFolderAccess(self, self != null ? self.hotfixCallbacks : null); }
+    public static void pickHotfixSo() { HotfixSoManager.pickHotfixSo(self, self != null ? self.hotfixCallbacks : null); }
+    public static void resetHotfixSo() { HotfixSoManager.resetHotfixSo(self, self != null ? self.hotfixCallbacks : null); }
+
+    @Override
     protected void onCreate(Bundle state) {
         try {
             File res = new File(getFilesDir(), "res");
             copyAssets("res", res);
-            com.botwrecompandroid.shell.ShellAssetUnpacker.unpackIfNeeded(this, res);
+            ShellAssetUnpacker.unpackIfNeeded(this, res);
             File games = new File(getExternalFilesDir(null), "extracted");
             copyIfChanged(new File(games, "botwgame.so"), new File(res, "botwgame.so"));
             copyIfChanged(new File(games, "botwgame.so.id"), new File(res, "botwgame.so.id"));
@@ -470,10 +506,22 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         });
     }
 
+    public static void pickGameUpdateFolder() {
+        BaseUpdateRomfsHelper.pickGameUpdateFolder(self, self != null ? self.updateHostBridge : null);
+    }
+
+    public static void requestAllFilesAccess() {
+        BaseUpdateRomfsHelper.requestAllFilesAccess(self);
+    }
+
+    public static void pickGameUpdateFolderInPlace() {
+        BaseUpdateRomfsHelper.pickGameUpdateFolderInPlace(self, self != null ? self.updateHostBridge : null);
+    }
+
     // The access to all files (Android 11+), what reads game files used in place (runtime/ui/launcher.mm): HyperOS can
     // take it back after an update (#712)
     public static boolean allFilesAccess() {
-        return android.os.Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager();
+        return HotfixSoManager.hasAllFilesAccess();
     }
 
     // Android's page for it, the app's own where the system has one
@@ -594,6 +642,18 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri tree = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (tree == null) nativeImportDone(1);
             else new Thread(() -> importGame(tree), "import").start();
+            return;
+        }
+        if (req == REQ_GAME_UPDATE) {
+            Uri tree = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (tree == null) nativeImportDone(1);
+            else new Thread(() -> BaseUpdateRomfsHelper.importGameUpdate(this, tree, updateHostBridge), "import-update").start();
+            return;
+        }
+        if (req == REQ_HOTFIX_SO) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f == null) nativeHotfixImported(1, "");
+            else new Thread(() -> HotfixSoManager.importHotfixSo(this, f, hotfixCallbacks), "hotfix-so-import").start();
             return;
         }
         if (req == REQ_MOD) {
@@ -1330,7 +1390,9 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         if (anyRomfs || dir == exefs) return;
         for (Doc k : kids) {
             String n = k.name == null ? "" : k.name.toLowerCase();
-            if (n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nca") || n.endsWith(".nsz") || n.endsWith(".xcz")) packages = true;
+            if (n.endsWith(".nsp") || n.endsWith(".xci") || n.endsWith(".nca") || n.endsWith(".nsz") || n.endsWith(".xcz") ||
+                n.endsWith(".zip") || n.equals("prod.keys") || n.endsWith(".keys"))
+                packages = true;
             if (k.dir && !"Pack".equals(k.name)) find(tree, k, depth + 1);
         }
     }
@@ -1548,6 +1610,78 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         }
         nativeImportDone(result);
     }
+
+    private final BaseUpdateRomfsHelper.HostBridge updateHostBridge = new BaseUpdateRomfsHelper.HostBridge() {
+        @Override public void setImportInPlace(boolean inPlace) { importInPlace = inPlace; }
+        @Override public boolean isImportInPlace() { return importInPlace; }
+        @Override public void nativeImportLooking() { BOTWRecompAndroidActivity.nativeImportLooking(); }
+        @Override public void nativeImportDone(int result) { BOTWRecompAndroidActivity.nativeImportDone(result); }
+        @Override public void nativeImportDetail(String what) { BOTWRecompAndroidActivity.nativeImportDetail(what); }
+        @Override public int nativeGameVersion(byte[] head) { return BOTWRecompAndroidActivity.nativeGameVersion(head); }
+        @Override public String nativeImportBegin(String name, int version) { return BOTWRecompAndroidActivity.nativeImportBegin(name, version); }
+        @Override public void nativeImportProgress(long c, long t) { BOTWRecompAndroidActivity.nativeImportProgress(c, t); }
+        @Override public String nativeFindBaseForV190() { return BOTWRecompAndroidActivity.nativeFindBaseForV190(); }
+        @Override public boolean nativeCheckLayeredDirs(int v, String b, String u) { return BOTWRecompAndroidActivity.nativeCheckLayeredDirs(v, b, u); }
+        @Override public boolean nativeCheckMergedRomfs(int v, String b, String[] p, String vt) { return BOTWRecompAndroidActivity.nativeCheckMergedRomfs(v, b, p, vt); }
+        @Override public boolean nativeCheckRomfs(int v, String[] p, String vt) { return BOTWRecompAndroidActivity.nativeCheckRomfs(v, p, vt); }
+        @Override public String nativeBuildRomfs(String[] p, long[] s) { return BOTWRecompAndroidActivity.this.nativeBuildRomfs(p, s); }
+        @Override public String nativeMergeRomfs(String b, String[] p, long[] s) { return BOTWRecompAndroidActivity.this.nativeMergeRomfs(b, p, s); }
+
+        @Override public void scanTree(Uri tree) {
+            exefs = romfs = romfsImage = romfsImageDir = null;
+            preLib = preId = preGame = null;
+            listedTwice = 0;
+            searched = 0;
+            packages = false;
+            Doc root = new Doc();
+            root.id = DocumentsContract.getTreeDocumentId(tree);
+            root.dir = true;
+            find(tree, root, 0);
+        }
+        @Override public boolean hasExefs() { return exefs != null; }
+        @Override public boolean hasRomfsDir() { return romfs != null; }
+        @Override public boolean hasRomfsImage() { return romfsImage != null; }
+        @Override public boolean sawPackages() { return packages; }
+        @Override public String getExefsMainDocId(Uri tree) {
+            Doc m = exefs != null ? named(children(tree, exefs.id), "main") : null;
+            return m != null ? m.id : null;
+        }
+        @Override public String getRomfsDirDocId() { return romfs != null ? romfs.id : null; }
+        @Override public long getExefsTotalBytes(Uri tree) { return exefs != null ? treeBytes(tree, exefs) : 0; }
+        @Override public void copyExefs(Uri tree, File dstDir) throws IOException { copyTree(tree, exefs, dstDir); }
+        @Override public void resetProgress(long totalBytes) { copied = reported = 0; total = totalBytes; }
+        @Override public void reportProgressComplete() { BOTWRecompAndroidActivity.nativeImportProgress(copied, total); }
+        @Override public void importImageV190(Uri tree) throws IOException { importImage(tree, 190); }
+        @Override public void listRomfsFiles(Uri tree) throws IOException {
+            romfsTree = tree;
+            romfsFiles.clear();
+            romfsPaths.clear();
+            listFiles(tree, romfs, "");
+        }
+        @Override public int getListedTwiceCount() { return listedTwice; }
+        @Override public String[] getRomfsPathsArray() { return romfsPaths.toArray(new String[0]); }
+        @Override public long[] getRomfsSizesArray() {
+            long[] sizes = new long[romfsFiles.size()];
+            for (int i = 0; i < sizes.length; i++) sizes[i] = romfsFiles.get(i).size;
+            return sizes;
+        }
+        @Override public long getRomfsTotalBytes() {
+            long bytes = 0;
+            for (Doc d : romfsFiles) bytes = Math.addExact(bytes, d.size);
+            return bytes;
+        }
+        @Override public String readRomfsVersionTxt(Uri tree) {
+            int vt = romfsPaths.indexOf("System/Version.txt");
+            return vt >= 0 ? readText(tree, romfsFiles.get(vt)) : "";
+        }
+        @Override public void clearRomfsLists() {
+            romfsFiles.clear();
+            romfsPaths.clear();
+        }
+        @Override public void closeRomfsClient() { BOTWRecompAndroidActivity.this.closeRomfsClient(); }
+        @Override public String getRomfsOpenError() { return romfsOpenError; }
+        @Override public String documentPath(String docId) { return BOTWRecompAndroidActivity.documentPath(docId); }
+    };
 
     // A document's data as a descriptor the native side reads and closes
     private int docFd(Uri tree, Doc d) throws IOException {

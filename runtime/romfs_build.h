@@ -32,9 +32,19 @@ bool romfs_build_entries(const RomfsEntry *entries, int n, int (*open_fd)(void *
 // (a few kept open). NULL = failed (why).
 typedef struct RomfsVirtual RomfsVirtual;
 RomfsVirtual *romfs_virtual_open(const char *dir, char *why, size_t why_size);
+RomfsVirtual *romfs_virtual_open_layered(const char *base_dir, const char *update_dir, char *why, size_t why_size);
 int64_t romfs_virtual_read(RomfsVirtual *v, void *dst, uint64_t n, uint64_t off);
 uint64_t romfs_virtual_size(const RomfsVirtual *v);
 void romfs_virtual_close(RomfsVirtual *v);
+
+// Base + extracted v1.9.0 update helpers (validate merged set, merge into romfs.bin)
+int romfs_check_merged(int version, const char *base_path, const char *const *upd_paths, int n_upd,
+                       const char *upd_version_txt, char *why, size_t why_size);
+int romfs_check_layered_dirs(int version, const char *base_dir, const char *upd_dir, char *why, size_t why_size);
+bool romfs_build_merged(const char *base_path, const RomfsEntry *upd_entries, int n_upd,
+                        int (*open_upd_fd)(void *ctx, int index), void *ctx, const char *out_path,
+                        const char *keep_dir, bool (*keep)(const char *rel),
+                        void (*progress)(uint64_t done, uint64_t total), char *why, size_t why_size);
 
 // Whether the image at `path` is whole: its header, and the file as long as the tables the header points at (they
 // end the image, so a copy cut short loses them while its header still looks right). false = why says what's wrong.

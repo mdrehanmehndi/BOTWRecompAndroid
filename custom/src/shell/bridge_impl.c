@@ -1,6 +1,9 @@
 #include "shell_bridge.h"
 
 #include <string.h>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 
 extern void config_hot_init(void);
 extern void config_hot_reload(void);
@@ -51,3 +54,12 @@ void botw_shell_bind_engine_api(const ShellEngineApi *api) {
 const ShellEngineApi *botw_shell_engine_api(void) {
     return g_engine_api_bound ? &g_engine_api : NULL;
 }
+
+#ifdef __ANDROID__
+__attribute__((visibility("default"))) JNIEXPORT jboolean JNICALL
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeVerifyHotfixAbi(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return shell_bridge_validate_abi(botw_shell_get_abi_stamp()) ? JNI_TRUE : JNI_FALSE;
+}
+#endif

@@ -400,7 +400,8 @@ void config_hot_sync_hub(void) {
         if (mkdir(hub, 0755) != 0) return;
     }
     char sub[1100];
-    const char *dirs[] = {"config", "mods", "mods/romfs", "skins", "logs"};
+    const char *dirs[] = {"config", "mods", "mods/romfs", "skins", "logs",
+                          "reshade", "reshade/Shaders", "reshade/Presets", "reshade/Textures"};
     for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
         snprintf(sub, sizeof sub, "%s/%s", hub, dirs[i]);
         mkdir(sub, 0755);
@@ -411,10 +412,11 @@ void config_hot_sync_hub(void) {
     set_ui_defaults(&udef);
     set_ws_defaults(&wdef);
 
-    char h_ui[1100], h_ws[1100], h_ini[1100];
+    char h_ui[1100], h_ws[1100], h_ini[1100], h_cust_ini[1100];
     snprintf(h_ui, sizeof h_ui, "%s/config/ui_hud.json", hub);
     snprintf(h_ws, sizeof h_ws, "%s/config/widescreen.json", hub);
     snprintf(h_ini, sizeof h_ini, "%s/config/botwrecompandroid.ini", hub);
+    snprintf(h_cust_ini, sizeof h_cust_ini, "%s/config/custom_settings.ini", hub);
 
     const char *res_dir = getenv("LARECOMP_RES_DIR");
     if (res_dir && *res_dir) {
@@ -432,11 +434,19 @@ void config_hot_sync_hub(void) {
     write_ws_defaults_if_missing(h_ws, &wdef);
     copy_file_if_diff(h_ui, "config/ui_hud.json");
     copy_file_if_diff(h_ws, "config/widescreen.json");
-    // App-storage botwrecompandroid.ini is authoritative so setup/mode flags are never clobbered by stale hub copies
+    // App-storage botwrecompandroid.ini and custom_settings.ini are authoritative so setup/mode flags are never clobbered
     if (access("botwrecompandroid.ini", F_OK) != 0) {
         if (access(h_ini, R_OK) == 0) copy_file_if_diff(h_ini, "botwrecompandroid.ini");
     } else if (access("botwrecompandroid.ini", R_OK) == 0) {
         copy_file_if_diff("botwrecompandroid.ini", h_ini);
+    }
+    const char *cust_ini = custom_settings_file();
+    if (cust_ini && *cust_ini) {
+        if (access(cust_ini, F_OK) != 0) {
+            if (access(h_cust_ini, R_OK) == 0) copy_file_if_diff(h_cust_ini, cust_ini);
+        } else if (access(h_cust_ini, R_OK) != 0 || access(cust_ini, R_OK) == 0) {
+            copy_file_if_diff(cust_ini, h_cust_ini);
+        }
     }
 
     // Clean any stale/renamed mod folders and sync ONLY exact mods/romfs if enabled

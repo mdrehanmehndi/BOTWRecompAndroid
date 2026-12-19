@@ -69,8 +69,8 @@ void opt_group_end(void) {
     g_group.split.SetCurrentChannel(g_group.dl, 0);
     if (g_group.rows > 0 || y1 > g_group.y0 + 1) {
         ImVec2 a(g_group.x0, g_group.y0), b(g_group.x1, y1);
-        g_group.dl->AddRectFilled(a, b, col::panel_fill, 16 * k);
-        g_group.dl->AddRect(a, b, col::panel_border, 16 * k, 0, fmaxf(1, k));
+        glass_rect(g_group.dl, a, b, 16 * k, GLASS_PANEL, ImVec2(0, 0), ImGui::GetIO().DisplaySize,
+                   kDefaultBgFocusX, true);
     }
     g_group.split.Merge(g_group.dl);
 }
@@ -261,15 +261,25 @@ void opt_page(const char *title, const char *subtitle, const char *tag) {
     g_page_has_title = true;
 }
 
-void opt_section(const char *title) {
+void opt_section_sub(const char *title, const char *subtitle) {
     opt_group_end();
     if (!g_first_section) ImGui::Dummy(ImVec2(0, 25 * k));
     g_first_section = false;
     std::string up = ui_upper(tr(title));
+    ImDrawList *dl = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
-    float h = text(ImGui::GetWindowDrawList(), F_SECTION, p, col::gold_text, up.c_str(), ImGui::GetContentRegionAvail().x, 0, 2);
+    float w = ImGui::GetContentRegionAvail().x;
+    float h = text(dl, F_SECTION, p, col::gold_text, up.c_str(), w, 0, 2);
+    if (subtitle && *subtitle) {
+        float sh = text(dl, F_HELP, ImVec2(p.x, p.y + h + 4 * k), col::page_sub, tr(subtitle), w);
+        h += 4 * k + sh;
+    }
     ImGui::Dummy(ImVec2(0, h + 10 * k));
     group_open();
+}
+
+void opt_section(const char *title) {
+    opt_section_sub(title, NULL);
 }
 
 void ui_sheikah_heading(const char *title, float scale) {
@@ -367,7 +377,9 @@ static bool row_item(Row &r, bool *hovered = NULL, bool *focused = NULL) {
         ImGui::SetScrollHereY(0.2f);
     }
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    if (held || hov) dl->AddRectFilled(r.a, r.b, held ? IM_COL32(216, 224, 201, 14) : col::room_hover);
+    press_ripple_update(r.id, held, clicked && !r.off, scroll_cancel, ImGui::GetIO().MousePos);
+    if (hov) dl->AddRectFilled(r.a, r.b, col::room_hover, 10 * k, ImDrawFlags_RoundCornersAll);
+    press_ripple_draw(dl, r.id, r.a, r.b, 10 * k, false);
     if (foc) {
         float in = 6 * k;
         focus_ring(dl, ImVec2(r.a.x + in + 4.5f * k, r.a.y + in + 4.5f * k), ImVec2(r.b.x - in - 4.5f * k, r.b.y - in - 4.5f * k), 10 * k);
@@ -412,11 +424,16 @@ static void draw_switch(ImDrawList *dl, ImVec2 p, bool on, float al, ImGuiID id)
     st->SetFloat(id, t);
     ImVec2 ta(p.x + 3 * k, p.y + 8 * k), tb(ta.x + 48 * k, ta.y + 28 * k);
     ImVec4 off = ImGui::ColorConvertU32ToFloat4(col::switch_off_track), onc = ImGui::ColorConvertU32ToFloat4(col::switch_on_track);
-    ImVec4 tc(off.x + (onc.x - off.x) * t, off.y + (onc.y - off.y) * t, off.z + (onc.z - off.z) * t, 1);
-    dl->AddRectFilled(ta, tb, alpha(ImGui::ColorConvertFloat4ToU32(tc), al), 14 * k);
+    ImVec4 tc(off.x + (onc.x - off.x) * t, off.y + (onc.y - off.y) * t, off.z + (onc.z - off.z) * t,
+              off.w + (onc.w - off.w) * t);
+    dl->AddRectFilled(ta, tb, alpha(ImGui::ColorConvertFloat4ToU32(tc), al), 14 * k, ImDrawFlags_RoundCornersAll);
+    ImU32 brd = UI_RGBA(0xFF, 0xFF, 0xFF, (int)((0x36 + (0x85 - 0x36) * t)));
+    dl->AddRect(ta, tb, alpha(brd, al), 14 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.55f));
     ImVec4 fo = ImGui::ColorConvertU32ToFloat4(col::switch_off_thumb), fn = ImGui::ColorConvertU32ToFloat4(col::switch_on_thumb);
     ImVec4 fc(fo.x + (fn.x - fo.x) * t, fo.y + (fn.y - fo.y) * t, fo.z + (fn.z - fo.z) * t, 1);
-    dl->AddCircleFilled(ImVec2(p.x + (7 + 10 + 20 * t) * k, p.y + 22 * k), 10 * k, alpha(ImGui::ColorConvertFloat4ToU32(fc), al), 24);
+    ImVec2 ctr(p.x + (17 + 20 * t) * k, p.y + 22 * k);
+    dl->AddCircleFilled(ImVec2(ctr.x, ctr.y + 1.0f * k), 10.2f * k, alpha(IM_COL32(0, 0, 0, 55), al), 24);
+    dl->AddCircleFilled(ctr, 10 * k, alpha(ImGui::ColorConvertFloat4ToU32(fc), al), 24);
 }
 
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc) {
@@ -496,8 +513,8 @@ static float choice_width(const char *value) {
 }
 static void draw_choice(ImDrawList *dl, ImVec2 p, float w, const char *value, float al) {
     ImVec2 b(p.x + w, p.y + 49 * k);
-    dl->AddRectFilled(p, b, alpha(col::choice_fill, al), 10 * k);
-    dl->AddRect(p, b, alpha(col::choice_border, al), 10 * k, 0, fmaxf(1, k));
+    dl->AddRectFilled(p, b, alpha(col::choice_fill, al), 12 * k, ImDrawFlags_RoundCornersAll);
+    dl->AddRect(p, b, alpha(col::choice_border, al), 12 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.55f));
     float cy = p.y + 24.5f * k, vw = text_size(F_VALUE, value).x;
     float vx = b.x - 16 * k - 18 * k - 18 * k - vw;
     text(dl, F_VALUE, ImVec2(vx, cy - size(F_VALUE) * 0.5f), alpha(col::choice_text, al), value);
@@ -528,18 +545,26 @@ static int choice_list(const char *title, const char *const *names, int n, int c
         ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
         bool hit = ImGui::InvisibleButton("##o", ImVec2(w, opt_h), ImGuiButtonFlags_EnableNav);
         ImGui::PopStyleColor();
+        ImGuiID oid = ImGui::GetItemID();
         bool scroll_cancel = opt_touch_scroll_active();
         if (scroll_cancel) hit = false;
         if (hit) picked = i;
         if (i == cur && ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus(), ImGui::SetScrollHereY(0.5f);
         bool foc = nav_focused(), sel = i == cur, held = ImGui::IsItemActive() && !scroll_cancel;
         bool hov = ImGui::IsItemHovered() && io.MouseSource == ImGuiMouseSource_Mouse;
-        if (sel || hov || held) dl->AddRectFilled(a, b, held ? IM_COL32(168, 188, 124, 0x30) : col::option_selected, 9 * k);
+        press_ripple_update(oid, held, hit, scroll_cancel, io.MousePos);
+        if (sel) {
+            dl->AddRectFilled(a, b, col::option_selected, 10 * k, ImDrawFlags_RoundCornersAll);
+            dl->AddRect(a, b, UI_RGBA(0xE2, 0xC3, 0x75, 0x66), 10 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.55f));
+        } else if (hov) {
+            dl->AddRectFilled(a, b, col::room_hover, 10 * k, ImDrawFlags_RoundCornersAll);
+        }
+        press_ripple_draw(dl, oid, a, b, 10 * k, sel);
         const char *t = tr(names[i]);
         text(dl, F_MODAL_OPTION, ImVec2(a.x + 16 * k, a.y + (opt_h - size(F_MODAL_OPTION)) * 0.5f),
              sel || hov ? col::option_selected_text : col::modal_text, t, w - 60 * k);
-        if (sel) icon(dl, I_CHECK, ImVec2(b.x - 16 * k - 11 * k, (a.y + b.y) * 0.5f), 22);
-        if (foc) focus_ring(dl, ImVec2(a.x + 5 * k, a.y + 5 * k), ImVec2(b.x - 5 * k, b.y - 5 * k), 9 * k);
+        if (sel) icon(dl, I_CHECK, ImVec2(b.x - 16 * k - 11 * k, (a.y + b.y) * 0.5f), 22, col::gold);
+        if (foc) focus_ring(dl, ImVec2(a.x + 5 * k, a.y + 5 * k), ImVec2(b.x - 5 * k, b.y - 5 * k), 10 * k);
         ImGui::Dummy(ImVec2(0, 4 * k));
         ImGui::PopID();
     }
@@ -593,7 +618,6 @@ static float slider_row(const char *label, const char *desc, const char *value, 
     float vw = fmaxf(45 * k, text_size(F_VALUE, value).x);
     float tx0 = r.ctl.x + 10 * k, tx1 = r.ctl.x + r.ctl_w - 16 * k - vw - 10 * k, cy = r.ctl.y + r.ctl_h * 0.5f;
     if (!nar) tx1 = r.ctl.x + 165 * k - 10 * k;
-    dl->AddRectFilled(ImVec2(tx0, cy - 2 * k), ImVec2(tx1, cy + 2 * k), alpha(col::slider_track, al), 2 * k);
     ImGuiIO &io = ImGui::GetIO();
     float drag = -1;
     bool on_track = !r.off && io.MousePos.x >= r.ctl.x - 6 * k && io.MousePos.x <= tx1 + 14 * k &&
@@ -617,7 +641,13 @@ static float slider_row(const char *label, const char *desc, const char *value, 
         }
     }
     float f = drag >= 0 ? drag : frac;
-    dl->AddCircleFilled(ImVec2(tx0 + (tx1 - tx0) * f, cy), 10 * k, alpha(col::slider_thumb, al), 24);
+    float kx = tx0 + (tx1 - tx0) * f;
+    dl->AddRectFilled(ImVec2(tx0, cy - 3 * k), ImVec2(tx1, cy + 3 * k), alpha(col::slider_track, al), 3 * k, ImDrawFlags_RoundCornersAll);
+    if (kx > tx0 + 1.0f)
+        dl->AddRectFilled(ImVec2(tx0, cy - 3 * k), ImVec2(kx, cy + 3 * k), alpha(col::gold, al), 3 * k, ImDrawFlags_RoundCornersAll);
+    dl->AddCircleFilled(ImVec2(kx, cy + 1 * k), 10.5f * k, alpha(IM_COL32(0, 0, 0, 65), al), 24);
+    dl->AddCircleFilled(ImVec2(kx, cy), 10 * k, alpha(col::slider_thumb, al), 24);
+    dl->AddCircle(ImVec2(kx, cy), 10 * k, alpha(IM_COL32(255, 248, 224, 170), al), 24, fmaxf(1.0f, 0.7f * k));
     text(dl, F_VALUE, ImVec2(tx1 + 10 * k + 16 * k, cy - size(F_VALUE) * 0.5f), alpha(col::range_value, al), value);
     row_end(r);
     return drag;
@@ -674,8 +704,8 @@ bool opt_button(const char *label, const char *desc, const char *btn, int sheika
         ImDrawList *dl = ImGui::GetWindowDrawList();
         float al = r.off ? 0.4f : 1;
         ImVec2 a = r.ctl, b(a.x + bs.x, a.y + bs.y);
-        dl->AddRectFilled(a, b, alpha(col::secondary_fill, al), 10 * k);
-        dl->AddRect(a, b, alpha(col::secondary_border, al), 10 * k, 0, fmaxf(1, k));
+        dl->AddRectFilled(a, b, alpha(col::secondary_fill, al), 12 * k, ImDrawFlags_RoundCornersAll);
+        dl->AddRect(a, b, alpha(col::secondary_border, al), 12 * k, ImDrawFlags_RoundCornersAll, fmaxf(1, k * 0.55f));
         const char *t = tr(bl);
         float tw = text_size(F_BUTTON, t).x, cy = (a.y + b.y) * 0.5f;
         if (sheikah >= 0) {
@@ -762,6 +792,7 @@ bool opt_card(const char *name, const char *detail, int ic, const char *count, c
     ImGui::PushStyleColor(ImGuiCol_NavCursor, 0);
     bool hit = ImGui::InvisibleButton("##card", ImVec2(x1 - x0, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
+    ImGuiID cid = ImGui::GetItemID();
     bool scroll_cancel = opt_touch_scroll_active();
     if (scroll_cancel) hit = false;
     bool foc = nav_focused(), hov = ImGui::IsItemHovered() && ImGui::GetIO().MouseSource == ImGuiMouseSource_Mouse;
@@ -769,14 +800,16 @@ bool opt_card(const char *name, const char *detail, int ic, const char *count, c
     ImGui::EndDisabled();
     if (g_take_first && !off) {
         g_take_first = false;
-        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        ImGui::SetFocusID(cid, ImGui::GetCurrentWindow());
         ImGui::SetNavCursorVisible(true);
     }
     ImGui::PopID();
     ImGui::PopID();
     ImVec2 a(x0, p.y), b(x1, p.y + h);
     float al = off ? 0.4f : 1, cy = p.y + h * 0.5f;
-    if (held || hov) dl->AddRectFilled(a, b, held ? IM_COL32(216, 224, 201, 14) : col::room_hover);
+    press_ripple_update(cid, held, hit && !off, scroll_cancel, ImGui::GetIO().MousePos);
+    if (hov) dl->AddRectFilled(a, b, col::room_hover, 10 * k, ImDrawFlags_RoundCornersAll);
+    press_ripple_draw(dl, cid, a, b, 10 * k, false);
     ImVec2 ava(x0 + px, cy - av * 0.5f);
     if (ic >= 100) sicon(dl, (SheikahIcon)(ic - 100), ImVec2(ava.x + av * 0.5f, cy), 28, al);  // (its own gold frame)
     else {
