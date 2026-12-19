@@ -886,6 +886,7 @@ float widescreen_hud_shift_text(float x, float y) { return hud_shift_wide(x, y, 
 // On ultrawide screens (wide > 1.001f), the adapted 2D UI projection compresses X by 1/wide, pulling those
 // widgets inward toward screen center. Return `wide` to multiply ONLY horizontal translation (tx *= wide)
 // while keeping local shape/glyph width unstretched; return 1.0f for fixed/corner/menu HUD draws.
+bool widescreen_is_real_loading(void);
 bool widescreen_world_hud_play(void) {
     if (!in_world()) return false;
     if (g_game_version >= 190) {
