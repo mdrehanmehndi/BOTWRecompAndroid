@@ -574,9 +574,15 @@ bool cam_pov_190_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_
     }
 
     memcpy((void *)(uintptr_t)target_dst, mat, sizeof mat);
-    // Do NOT overwrite cam + 0x08 when dst is a caller scratch buffer, so BotW's orbit solver never reads
-    // tilted pitch_off/shoulder_off back during active yaw/pitch rotation (Stamina Wheel reads g_cam_state.view_mat).
+    // Sync the main CameraMgr LookAtCamera::mMatrix (cam + 0x08) when dst is a caller scratch buffer so
+    // sead::Camera::projectByMatrix (EnemyGauge, EnergyGauge, world prompts) consumes the exact same modified
+    // view matrix as the 3D scene pass. Strictly gated on is_mgr_cam so shadow/reflection cameras are untouched.
+    // BotW's orbit solver reads/writes mPos/mAt/mUp (+0x38..+0x5c), which are never modified.
     if (is_mgr_cam) {
+        uint64_t cam_mtx = cam + 0x08ull;
+        if (cam_mtx != target_dst && !(cam & 3ull)) {
+            memcpy((void *)(uintptr_t)cam_mtx, mat, sizeof mat);
+        }
         uint64_t sf_snap = vk_scene_frame();
         pthread_mutex_lock(&g_cam_state_mu);
         memcpy(g_cam_state.view_mat, mat, sizeof mat);

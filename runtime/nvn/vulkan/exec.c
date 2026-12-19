@@ -3394,6 +3394,7 @@ static VkRect2D scissor_rect(void) {
                              !framepace_screen_active_190(46) && !framepace_screen_active_190(44);
         bool comp_arrow_unclip = false;
         bool comp_clip_554 = false;
+        bool inv_clip_grid = false;
         bool comp_grid_on = (g_game_version >= 190) && framepace_screen_active_190(33);
         bool album_grid_on = (g_game_version >= 190) && framepace_screen_active_190(32) && !dt_native_album_detail_open();
         bool inv_grid_on = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(46) &&
@@ -3404,20 +3405,37 @@ static VkRect2D scissor_rect(void) {
             float ly_lo = inv_grid_on ? -240.0f : -265.0f;
             float ly_hi = inv_grid_on ? 215.0f : 255.0f;
             if (st.ubuf[0][0].size >= 0x230 && uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0) {
-                bool is_arrow_quad = inv_grid_on
-                    ? (uf[132] <= 80.0f && uf[133] <= 100.0f && fabsf(fabsf(uf[19]) - 595.0f) < 35.0f &&
-                       uf[23] >= -120.0f && uf[23] <= 120.0f)
-                    : (((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
-                        (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
-                       fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] - ay) < 6.0f);
-                if (is_arrow_quad)
-                    comp_arrow_unclip = true;
-                else if (uf[132] < 750.0f && uf[23] >= ly_lo && uf[23] <= ly_hi)
-                    comp_clip_554 = true;
+                if (inv_grid_on) {
+                    // Inventory 5-column grid lives strictly on the left half (item slots ~[-521, -39]).
+                    // Keep < / > arrows, Link's 3D model, status icons, and the right-side description card unclipped.
+                    bool is_inv_arrow = (uf[132] <= 80.0f && uf[133] <= 100.0f && uf[23] >= -120.0f && uf[23] <= 120.0f &&
+                                         (uf[19] < -535.0f || (uf[19] > -24.0f && uf[19] < 45.0f)));
+                    if (is_inv_arrow)
+                        comp_arrow_unclip = true;
+                    else if (uf[132] < 600.0f && uf[19] >= -590.0f && uf[19] <= 40.0f &&
+                             uf[23] >= ly_lo && uf[23] <= ly_hi)
+                        inv_clip_grid = true;
+                } else {
+                    bool is_arrow_quad =
+                        ((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
+                         (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
+                        fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] - ay) < 6.0f;
+                    if (is_arrow_quad)
+                        comp_arrow_unclip = true;
+                    else if (uf[132] < 750.0f && uf[23] >= ly_lo && uf[23] <= ly_hi)
+                        comp_clip_554 = true;
+                }
             } else if (uf[15] > 1.0f && uf[0] > 0.0f) {
                 float ly_t = uf[7] / uf[15] * 360.0f;
-                if (isfinite(ly_t) && ly_t >= ly_lo && ly_t <= ly_hi)
-                    comp_clip_554 = true;
+                float lx_t = uf[3] / uf[15] * ((g > 1.001f) ? g : 1.0f) * 640.0f;
+                if (isfinite(ly_t) && ly_t >= ly_lo && ly_t <= ly_hi) {
+                    if (inv_grid_on) {
+                        if (isfinite(lx_t) && lx_t >= -590.0f && lx_t <= 40.0f)
+                            inv_clip_grid = true;
+                    } else {
+                        comp_clip_554 = true;
+                    }
+                }
             }
         }
         bool unclip_sheikah_ui = (g_game_version >= 190) &&
@@ -3444,11 +3462,18 @@ static VkRect2D scissor_rect(void) {
             if (y <= b0 + pad) { sh += y; y = 0; }
             if (y + sh >= b1 - pad) { sh = h - y; }
         }
-        if (t0 && comp_clip_554 && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
+        if (t0 && (comp_clip_554 || inv_clip_grid) && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
             vk_texture_scale_group(t0) == RS_OUT) {
             float ui_w_px = (g > 1.001f) ? ((float)w / g) : (float)w;
-            int half_px = (int)ceilf((554.0f / 640.0f) * ui_w_px * 0.5f);
-            int c0 = w / 2 - half_px, c1 = w / 2 + half_px;
+            int c0, c1;
+            if (inv_clip_grid) {
+                c0 = w / 2 + (int)floorf((-538.0f / 640.0f) * ui_w_px * 0.5f);
+                c1 = w / 2 + (int)ceilf((-24.0f / 640.0f) * ui_w_px * 0.5f);
+            } else {
+                int half_px = (int)ceilf((554.0f / 640.0f) * ui_w_px * 0.5f);
+                c0 = w / 2 - half_px;
+                c1 = w / 2 + half_px;
+            }
             if (x < c0) { sw -= c0 - x; x = c0; }
             if (x + sw > c1) sw = c1 - x;
             if (sw < 0) sw = 0;
@@ -6557,6 +6582,14 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 }
                 return ubo_span(c, size);
             } else if (size >= 0x230 && f[15] == 0 && f[0] > 0 && fabsf(a - 16.0f / 9.0f * g) < 0.01f) {
+                extern float widescreen_world_hud_tx_scale(float lx, float ly, float pw, float ph, bool is_text);
+                float ws_tx = widescreen_world_hud_tx_scale(f[19], f[23], f[132], f[133], false);
+                if (ws_tx > 1.001f && fabsf(f[19]) > 0.01f) {
+                    panefix_log("world-hud-tx", f);
+                    VkSpan c = vk_transient_copy(f, size, 256);
+                    ((float *)c.ptr)[19] *= ws_tx;
+                    return ubo_span(c, size);
+                }
                 float d = widescreen_hud_shift(f[19], f[23]);
                 if (d == 0 && title_sub_w && fabsf(f[16]) * f[132] >= 320.0f && fabsf(f[21]) * f[133] >= 220.0f) {
                     float td = 640.0f * (g - 1.0f);
@@ -6585,7 +6618,15 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 return ubo_span(c, size);
             } else if (f[15] > 1.0f) {
                 extern float widescreen_hud_shift_text(float x, float y);
-                float d = widescreen_hud_shift_text(f[3] / f[15] * g * 640.0f, f[7] / f[15] * 360.0f);  // (layout x, y of the origin)
+                extern float widescreen_world_hud_tx_scale(float lx, float ly, float pw, float ph, bool is_text);
+                float lx_t = f[3] / f[15] * g * 640.0f, ly_t = f[7] / f[15] * 360.0f;  // (layout x, y of the origin)
+                float ws_tx = widescreen_world_hud_tx_scale(lx_t, ly_t, 0.0f, 0.0f, true);
+                if (ws_tx > 1.001f && fabsf(f[3]) > 1e-5f) {
+                    VkSpan c = vk_transient_copy(f, size, 256);
+                    ((float *)c.ptr)[3] *= ws_tx;
+                    return ubo_span(c, size);
+                }
+                float d = widescreen_hud_shift_text(lx_t, ly_t);
                 if (d != 0) {
                     VkSpan c = vk_transient_copy(f, size, 256);
                     float *m = (float *)c.ptr, k = d / (640.0f * g);  // (that many NDC units)

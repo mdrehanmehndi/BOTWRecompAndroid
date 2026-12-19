@@ -42,6 +42,7 @@ static struct { int aspect, res_mode, out_lines; bool center_world_map; } g_sett
 static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
 static bool mock_hud_on = true, mock_talk = false;
+static bool mock_inv46 = false, mock_inv47 = false;
 static uint64_t frame = 100, scene = 100;
 volatile int g_movie_playing = 0;
 
@@ -52,7 +53,11 @@ uint32_t framepace_pause_mask(void) { return menu ? 1u : 0u; }
 bool framepace_is_movie_state(void) { return false; }
 bool framepace_fade_active_190(void) { return false; }
 bool framepace_hud_active_190(void) { return mock_hud_on && !menu && !title; }
-bool framepace_screen_active_190(int sid) { return (sid == 44 && menu) || (sid == 17 && mock_talk); }
+bool framepace_screen_active_190(int sid) {
+    if (sid == 46) return mock_inv46;
+    if (sid == 47) return mock_inv47;
+    return (sid == 44 && menu && !mock_inv46 && !mock_inv47) || (sid == 17 && mock_talk);
+}
 bool framepace_screen_visible_190(int sid) { (void)sid; return false; }
 bool framepace_map_screen_active_190(void) { return false; }
 int framepace_slate_tab_190(void) { return -1; }
@@ -946,7 +951,70 @@ int main(int argc, char **argv) {
         widescreen_reset();
     }
 
-    puts("PASS: output_scale, device shape, widescreen Vert+/Hor-/20:9/16:9, PROT_NONE guard, map/band/cover/scissor/fovy + Run2 camera tests");
+    /* 7. Polish Pass 2: 7:5 inv_top padding, Inventory left-half grid clip, 21:9 world-HUD tx un-compression */
+    {
+        /* 7a. 7:5 full-screen Inventory top header keeps clean padding (e_top - 40.0f) */
+        boot(0.7875f, ASPECT_UNLOCKED);
+        scene = frame;
+        menu = true; title = false; mock_talk = false; mock_inv46 = true; mock_inv47 = true;
+        float e_top_75 = 360.0f * (1.0f / 0.7875f - 1.0f);
+        eqf(widescreen_hud_anchor(0.0f, 320.0f), e_top_75 - 40.0f);
+        assert(widescreen_hud_anchor(0.0f, 320.0f) < e_top_75 - 30.0f);
+
+        /* 7b. Inventory (sid=46) clips ONLY left-half grid ([-538, -24]), leaving right card & > arrow unclipped */
+        pass_w = 3000; pass_h = 2120;
+        vp_sx = 1.0f; vp_sy = 1.0f; vp_ox = 0.0f; vp_oy = 0.0f;
+        g_off_layout = false;
+        st.scissor[0][0] = 0; st.scissor[0][1] = 0; st.scissor[0][2] = 3000; st.scissor[0][3] = 2120;
+        float uf_inv[140];
+        init_f_defaults(uf_inv, 16.0f / 9.0f * 0.7875f);
+        uf_inv[19] = -280.0f; uf_inv[23] = 0.0f; uf_inv[132] = 100.0f; uf_inv[133] = 100.0f;
+        st.ubuf[0][0] = (MockRange){(uint64_t)(uintptr_t)uf_inv, 0x230};
+        VkRect2D r_grid = run_scissor_blocks();
+        int want_c0 = 1500 + (int)floorf((-538.0f / 640.0f) * 1500.0f);
+        int want_c1 = 1500 + (int)ceilf((-24.0f / 640.0f) * 1500.0f);
+        assert(r_grid.offset.x == want_c0);
+        assert((int)(r_grid.offset.x + r_grid.extent.width) == want_c1);
+
+        /* Right arrow quad near x=-10 stays unclipped */
+        uf_inv[19] = -10.0f; uf_inv[23] = 0.0f; uf_inv[132] = 48.0f; uf_inv[133] = 72.0f;
+        VkRect2D r_arr = run_scissor_blocks();
+        assert(r_arr.offset.x == 0 && r_arr.extent.width == 3000);
+
+        /* Description card on right half (x=+320) stays unclipped */
+        uf_inv[19] = 320.0f; uf_inv[23] = 0.0f; uf_inv[132] = 320.0f; uf_inv[133] = 180.0f;
+        VkRect2D r_card = run_scissor_blocks();
+        assert(r_card.offset.x == 0 && r_card.extent.width == 3000);
+        mock_inv46 = false; mock_inv47 = false;
+
+        /* 7c. 21:9 world-projected HUD widgets un-compress tx by g (canceling 1/g compression) */
+        const float g219 = 1.3122f;
+        boot(g219, ASPECT_UNLOCKED);
+        scene = frame;
+        menu = false; title = false; mock_talk = false;
+        /* Enemy HP bar at far left (~4% width, lx=-589) & right (~69% width, lx=+243) */
+        eqf(widescreen_world_hud_tx_scale(-589.0f, 60.0f, 96.0f, 20.0f, false), g219);
+        eqf(widescreen_world_hud_tx_scale(243.0f, 40.0f, 96.0f, 20.0f, false), g219);
+        /* Verify cbuf_info wide branch scales ONLY f[19] (tx), keeping local width f[16] unstretched */
+        float uf_hp[140];
+        init_f_defaults(uf_hp, 16.0f / 9.0f * g219);
+        uf_hp[19] = -589.0f; uf_hp[23] = 60.0f; uf_hp[132] = 96.0f; uf_hp[133] = 20.0f;
+        assert(run_cbuf(uf_hp, 0x230, &target));
+        eqf(copied[19], -589.0f * g219);
+        eqf(copied[16], 1.0f);
+        /* Corner HUD & full-screen overlays must NOT be multiplied by g */
+        eqf(widescreen_world_hud_tx_scale(-520.0f, 290.0f, 120.0f, 40.0f, false), 1.0f);  /* hearts */
+        eqf(widescreen_world_hud_tx_scale(510.0f, -240.0f, 160.0f, 160.0f, false), 1.0f); /* minimap */
+        eqf(widescreen_world_hud_tx_scale(-520.0f, -290.0f, 140.0f, 36.0f, false), 1.0f); /* autosave */
+        eqf(widescreen_world_hud_tx_scale(-540.0f, 180.0f, 80.0f, 80.0f, false), 1.0f);   /* divine beast */
+        eqf(widescreen_world_hud_tx_scale(0.0f, 0.0f, 1280.0f, 720.0f, false), 1.0f);     /* fullscreen */
+        menu = true;
+        eqf(widescreen_world_hud_tx_scale(-589.0f, 60.0f, 96.0f, 20.0f, false), 1.0f);    /* paused */
+        menu = false;
+        widescreen_reset();
+    }
+
+    puts("PASS: output_scale, device shape, widescreen Vert+/Hor-/20:9/16:9, PROT_NONE guard, map/band/cover/scissor/fovy + Run2 camera + Polish2 tests");
     return 0;
 }
 '''

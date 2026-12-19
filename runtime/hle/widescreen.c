@@ -728,10 +728,12 @@ static float hud_anchor_wide(float x, float y, float row, float wide) {
         }
         {
             float e_top = 360.0f * (1.0f / wide - 1.0f);
+            // Keep clean top padding on tall screens (7:5, 4:3) so Hearts / Inventory title / Rupees are never clipped at the top edge
+            float e_inv = fmaxf(0.0f, e_top - 40.0f);
             bool inv_top = framepace_screen_active_190(47) && widescreen_is_inventory_tab() && !framepace_screen_active_190(44);
             bool shop_top = framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
                             framepace_screen_active_190(21) || framepace_screen_active_190(23);
-            if (inv_top && y >= 260.0f && y <= 360.0f) return e_top;
+            if (inv_top && y >= 260.0f && y <= 360.0f) return e_inv;
             if (shop_top && x >= 340.0f && y >= 255.0f && y <= 360.0f) return e_top;
         }
         if (framepace_is_movie_state() || framepace_screen_active_190(11) ||
@@ -878,6 +880,56 @@ static float hud_shift_wide(float x, float y, float row, float wide) {
 }
 float widescreen_hud_shift(float x, float y) { return hud_shift_wide(x, y, -316.5f, load_wide()); }       // (a pane's centre, a scissor's)
 float widescreen_hud_shift_text(float x, float y) { return hud_shift_wide(x, y, -290.0f, load_wide()); }  // (a text's origin)
+
+// World-projected gameplay HUD widgets (EnemyGauge, EnergyGauge, lock-on markers, world DoCommand prompts)
+// already receive full-aspect NDC coordinates from sead::Camera::projectByMatrix via rt_persp_update.
+// On ultrawide screens (wide > 1.001f), the adapted 2D UI projection compresses X by 1/wide, pulling those
+// widgets inward toward screen center. Return `wide` to multiply ONLY horizontal translation (tx *= wide)
+// while keeping local shape/glyph width unstretched; return 1.0f for fixed/corner/menu HUD draws.
+bool widescreen_world_hud_play(void) {
+    if (!in_world()) return false;
+    if (g_game_version >= 190) {
+        extern bool framepace_paused(void), framepace_is_movie_state(void), framepace_fade_active_190(void),
+            framepace_screen_active_190(int);
+        extern uint32_t framepace_pause_mask(void);
+        if (framepace_paused() || framepace_pause_mask() != 0u || framepace_is_movie_state() ||
+            framepace_fade_active_190() || widescreen_is_title_active() || widescreen_is_real_loading() ||
+            widescreen_is_modal_eui_active() || widescreen_is_scope_active() || widescreen_talk() ||
+            framepace_screen_active_190(4) || framepace_screen_active_190(11) ||
+            framepace_screen_active_190(17) || framepace_screen_active_190(18) ||
+            framepace_screen_active_190(19) || framepace_screen_active_190(20) ||
+            framepace_screen_active_190(21) || framepace_screen_active_190(23) ||
+            framepace_screen_active_190(44) || framepace_screen_active_190(46) ||
+            framepace_screen_active_190(47) || framepace_screen_active_190(51) ||
+            framepace_screen_active_190(52) || framepace_screen_active_190(55) ||
+            framepace_screen_active_190(56) || framepace_screen_active_190(57) ||
+            framepace_screen_active_190(62) || framepace_screen_active_190(68) ||
+            framepace_screen_active_190(69) || framepace_screen_active_190(74) ||
+            framepace_screen_active_190(75) || framepace_screen_active_190(76) ||
+            framepace_screen_active_190(85) || framepace_screen_active_190(86) ||
+            framepace_screen_active_190(89))
+            return false;
+    } else {
+        if (widescreen_in_menu() || widescreen_talk() || widescreen_is_scope_active()) return false;
+    }
+    return true;
+}
+
+static float world_hud_tx_scale_wide(float lx, float ly, float pw, float ph, bool is_text, float wide) {
+    if (!isfinite(wide) || wide <= 1.001f || !ui_centred_wide(wide)) return 1.0f;
+    if (!isfinite(lx) || !isfinite(ly) || fabsf(lx) > 640.0f || ly <= -200.0f || ly >= 240.0f) return 1.0f;
+    // Exclude screen-anchored corner HUD stacks (Divine Beasts top-left, minimap/gauges bottom-right, location/autosave bottom-left)
+    if (lx <= -460.0f && ly >= 145.0f) return 1.0f;
+    if (lx >= 290.0f && ly <= -140.0f) return 1.0f;
+    if (lx <= -230.0f && ly <= -180.0f) return 1.0f;
+    if (!is_text && (!(pw > 0.0f && pw <= 360.0f && ph > 0.0f && ph <= 220.0f))) return 1.0f;
+    return wide;
+}
+
+float widescreen_world_hud_tx_scale(float lx, float ly, float pw, float ph, bool is_text) {
+    if (!widescreen_world_hud_play()) return 1.0f;
+    return world_hud_tx_scale_wide(lx, ly, pw, ph, is_text, load_wide());
+}
 
 bool widescreen_is_loading_tip_active(void);
 bool widescreen_is_real_loading(void) {
