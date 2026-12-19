@@ -308,6 +308,11 @@ static void ex_set_data_source(Cpu *c) {
     while (rel && *rel == '/') rel++;
     char host[1024];
     snprintf(host, sizeof host, "%s/%s", g_romfs_dir, rel ? rel : "");
+    if (g_romfs_update_link && *g_romfs_update_link && (!path || strncmp(path, "aoc:", 4) != 0)) {
+        char uhost[1024];
+        snprintf(uhost, sizeof uhost, "%s/%s", g_romfs_update_link, rel ? rel : "");
+        if (access(uhost, R_OK) == 0) snprintf(host, sizeof host, "%s", uhost);
+    }
     {   // the DLC's ("aoc:/Movie/..."): loose beside its data image (services/fs.c fs_aoc_image: <dir>/aoc.bin -> <dir>/romfs)
         extern const char *fs_aoc_image(void);
         const char *aoc = path && !strncmp(path, "aoc:", 4) ? fs_aoc_image() : NULL;

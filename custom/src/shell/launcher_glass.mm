@@ -534,6 +534,14 @@ static bool home_button(const char *id, int kind, ui::SheikahIcon ic, const char
     return hit && enabled;
 }
 
+static float g_pill_anchor_k = 1.0f, g_pill_anchor_y = 0.0f, g_pill_anchor_x = 0.0f;
+
+void launcher_glass_get_pill_anchor(float *out_k, float *out_y, float *out_right_x) {
+    if (out_k) *out_k = g_pill_anchor_k;
+    if (out_y) *out_y = g_pill_anchor_y;
+    if (out_right_x) *out_right_x = g_pill_anchor_x;
+}
+
 void launcher_glass_home_draw(const LauncherGlassHost &h, ImVec2 ds, float s) {
     using namespace ui;
     frame_begin(ds.y);
@@ -575,11 +583,13 @@ void launcher_glass_home_draw(const LauncherGlassHost &h, ImVec2 ds, float s) {
 
     // Top-right pills: Discord (preserved from v0.8.2-beta), [HOTFIX]/[BUNDLED], and BETA
     float badge_right = B.x - hx;
+    float pill_bottom = A.y + hy + mark;
     {
         float dh = 36 * k;
         ImVec2 dsz = discord_size(dh);
         if (discord_button(ImVec2(badge_right - dsz.x, A.y + hy + (mark - dh) * 0.5f), dh) && h.open_url)
             h.open_url(DISCORD_INVITE);
+        pill_bottom = fmaxf(pill_bottom, A.y + hy + (mark + dh) * 0.5f);
         badge_right -= dsz.x + 8 * k;
     }
     {
@@ -593,6 +603,7 @@ void launcher_glass_home_draw(const LauncherGlassHost &h, ImVec2 ds, float s) {
         glass_rect(dl, hb0, hb1, (hb1.y - hb0.y) * 0.5f, is_hf ? GLASS_GOLD : GLASS_MIST, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
         text(dl, F_BADGE, ImVec2(hb0.x + 11 * k, hb0.y + 7 * k),
              is_hf ? col::gold : col::text_primary, ht, 0, 0, 1.3f);
+        pill_bottom = fmaxf(pill_bottom, hb1.y);
         badge_right = hb0.x - 8 * k;
     }
     if (h.app_version.find("beta") != std::string::npos) {
@@ -603,8 +614,11 @@ void launcher_glass_home_draw(const LauncherGlassHost &h, ImVec2 ds, float s) {
         ImVec2 b0(b1.x - ts.x - 22 * k, b1.y - ts.y - 14 * k);
         glass_rect(dl, b0, b1, (b1.y - b0.y) * 0.5f, GLASS_MIST, ImVec2(0, 0), ds, kDefaultBgFocusX, false);
         text(dl, F_BADGE, ImVec2(b0.x + 11 * k, b0.y + 7 * k), col::gold, t, 0, 0, 1.6f);
+        pill_bottom = fmaxf(pill_bottom, b1.y);
     }
-    /* RUN4: Cloud Account Pill will anchor cleanly below the top-right badge stack in Run 4. */
+    g_pill_anchor_k = k;
+    g_pill_anchor_y = pill_bottom + 8 * k;
+    g_pill_anchor_x = B.x - hx;
     float head_h = hy + mark + (low ? 8 : 14) * k;
 
     // Bottom frosted glass dock

@@ -197,7 +197,7 @@ val prepareBotwRecompAndroid by tasks.registering {
             val cfgOut = out.resolve("assets/config")
             cfgOut.deleteRecursively()
             cfgOut.mkdirs()
-            for (n in listOf("ui_hud.json", "widescreen.json")) {
+            for (n in listOf("ui_hud.json", "widescreen.json", "cloud_sync.json")) {
                 val cf = bundledCfg.resolve(n)
                 if (cf.exists()) cf.copyTo(cfgOut.resolve(n), overwrite = true)
             }

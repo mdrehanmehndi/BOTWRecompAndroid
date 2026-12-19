@@ -142,6 +142,13 @@ float aspect_7_5_map_top_bar_y_offset(void) {
     return cfg ? cfg->map_top_bar_y_offset : 0.0f;
 }
 
+bool aspect_7_5_movie_ambient_config(float *out_intensity) {
+    const WidescreenConfig *cfg = config_widescreen();
+    if (!cfg || !cfg->movie_ambient_fill) return false;
+    if (out_intensity) *out_intensity = cfg->movie_ambient_intensity;
+    return true;
+}
+
 void aspect_7_5_reset(void) {
     // Aspect state is driven cleanly by boot_aspect in widescreen.c + config_hot.
 }

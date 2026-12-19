@@ -18,6 +18,9 @@
 #include "option_rows.h"
 #include "ui_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
+#ifdef __ANDROID__
+#include "custom_hud.h"
+#endif
 #include "osk.h"
 #include "coop_menu.h"
 extern "C" bool coop_draw_pending(void);  // (ui/coop_draw.mm: co-op names over heads, map arrows)
@@ -831,17 +834,20 @@ static void tab_display(void) {
 #endif
 
     custom_menu_draw_camera_pov_section();
+#ifndef __APPLE__
+    custom_menu_draw_reshade_section();
+#endif
 
     opt_section("Rendering");
     // display order -> RES_* (the ini / enum order predates the menu order)
     // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
     // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
 #ifdef __ANDROID__  // (3x / 4x: 4K / 8K, beyond a phone)
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2};
+    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "1.25x", "1.5x", "1.75x", "2x"};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, RES_125, RES_150, RES_175, 2};
 #else
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "2x", "3x", "4x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, 2, 3, 4};
+    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "1x", "1.25x", "1.5x", "1.75x", "2x", "3x", "4x"};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, 1, RES_125, RES_150, RES_175, 2, 3, 4};
 #endif
     enum { RES_MATCH_AT = 3 };
     enum { NRES = sizeof res_mode / sizeof res_mode[0] };
@@ -1806,7 +1812,11 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #else
     bool touch = false;
 #endif
+#ifdef __ANDROID__
+    if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending() && !custom_hud_cloud_indicator_visible()) {
+#else
     if (!open && !kbd && !g_settings.show_fps && !touch && !coop_draw_pending()) {
+#endif
         if (g_inited) { pthread_mutex_lock(&q_lock); q_events.clear(); pthread_mutex_unlock(&q_lock); }
         return;
     }
@@ -1874,6 +1884,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
 #ifdef __ANDROID__
     {   // (on top of the game, under the menu: hidden while it is open)
         touch_controls_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
+        if (!open) custom_hud_draw_cloud_indicator(ImGui::GetForegroundDrawList(), io.DisplaySize);
     }
 #endif
     if (!open && !kbd) coop_draw_overlay();  // (the other players' names and map arrows, under the menu)

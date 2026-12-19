@@ -2,8 +2,13 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string>
+#include <vector>
 
 #include "custom_settings.h"
+#define RESHADE_UI_ONLY
+#include "reshade.h"
 extern "C" {
 #include "settings.h"
 }
@@ -138,4 +143,111 @@ void custom_menu_draw_camera_pov_section(void) {
         custom_settings_camera_reset_defaults();
         custom_settings_save();
     }
+}
+
+void custom_menu_draw_reshade_section(void) {
+#ifndef __APPLE__
+    CustomSettings *cs = custom_settings_get_mut();
+    opt_section("ReShade");
+#ifdef __ANDROID__
+    {
+        void launcher_pick_graphics_mod(void);
+        std::string launcher_gfx_mod_import_msg(void);
+        std::string imp_msg = launcher_gfx_mod_import_msg();
+        if (opt_button("Import ReShade (.zip / .fx / .ini)",
+                       imp_msg.empty()
+                           ? "Import a ReShade .zip pack, .fx shader, or .ini preset directly into reshade/."
+                           : imp_msg.c_str(),
+                       "Import"))
+            launcher_pick_graphics_mod();
+    }
+#endif
+    bool rs_changed = false;
+    if (opt_toggle("Enable ReShade", &cs->gfx_mods_enabled, false,
+                   "Applies the selected ReShade preset and stacked effects to the 3D scene before the HUD.")) {
+        rs_changed = true;
+    }
+    if (cs->gfx_mods_enabled) {
+        if (opt_toggle("Bypass ReShade (Before/After)", &cs->gfx_mods_bypass, false,
+                       "Temporarily bypasses ReShade for instant Before/After comparison."))
+            rs_changed = true;
+        int np = vk_reshade_preset_count();
+        if (np > 0) {
+            std::vector<const char *> pnames(np);
+            for (int i = 0; i < np; i++) pnames[i] = vk_reshade_preset_name(i);
+            int cur_p = vk_reshade_active_preset();
+            if (cur_p < 0 || cur_p >= np) cur_p = 0;
+            if (opt_choice("Active preset", &cur_p, pnames.data(), np, 0,
+                           "Preset .ini in reshade/Presets/.")) {
+                vk_reshade_select_preset(cur_p);
+                rs_changed = true;
+            }
+        }
+        static const char *const clarity_presets[] = {
+            "Off (Preset only)", "Serfrost", "Bruz", "Jamie", "Cellhunter", "Filmic"
+        };
+        int cl = cs->gfx_clarity_stack;
+        if (cl < 0 || cl > 5) cl = 0;
+        if (opt_choice("Clarity stack", &cl, clarity_presets, 6, 0,
+                       "Optionally stacks a built-in BOTW Clarity color grading pass on top of the active preset.")) {
+            cs->gfx_clarity_stack = cl;
+            rs_changed = true;
+        }
+        if (opt_toggle("Screen-space reflections (SSR)", &cs->gfx_ssr_stack, false,
+                       "Stacks built-in qUINT SSR reflections using the 3D scene depth snapshot.")) {
+            rs_changed = true;
+        }
+        if (cs->gfx_ssr_stack) {
+            float ssr_i = cs->gfx_ssr_intensity;
+            if (ssr_i < 0.0f) ssr_i = 0.0f;
+            if (ssr_i > 2.0f) ssr_i = 2.0f;
+            if (opt_slider("SSR intensity", &ssr_i, 0.0f, 2.0f, 0.05f, 0.50f, "%.2fx",
+                           "Strength of stacked screen-space reflections (0.50x default).")) {
+                cs->gfx_ssr_intensity = ssr_i;
+                rs_changed = true;
+            }
+        }
+        if (opt_toggle("Reversed depth buffer", &cs->gfx_depth_reversed, true,
+                       "BOTW uses a reversed-Z depth buffer (enabled by default). Reloads shaders when changed.")) {
+            rs_changed = true;
+            vk_reshade_reload();
+        }
+        if (opt_toggle("Flip depth vertically", &cs->gfx_depth_upside_down, false,
+                       "Flips the depth buffer Y coordinate for shaders that expect top-down depth.")) {
+            rs_changed = true;
+            vk_reshade_reload();
+        }
+        float dfar = cs->gfx_depth_far;
+        if (dfar < 100.0f) dfar = 100.0f;
+        if (dfar > 5000.0f) dfar = 5000.0f;
+        if (opt_slider("Depth far plane", &dfar, 100.0f, 5000.0f, 100.0f, 1000.0f, "%.0f",
+                       "Linearization far plane distance for depth-based ReShade effects.")) {
+            cs->gfx_depth_far = dfar;
+            rs_changed = true;
+        }
+        if (opt_toggle("Depth debug view", &cs->gfx_depth_debug, false,
+                       "Visualizes the linearized scene depth snapshot to verify depth alignment.")) {
+            rs_changed = true;
+        }
+        const char *rs_err = vk_reshade_last_error();
+        if (rs_err && *rs_err) opt_info("Shader error", "", rs_err);
+        if (opt_button("Reset Graphics Mods",
+                       "Disables ReShade overrides and restores Clarity, SSR, and depth settings to defaults.",
+                       "Reset")) {
+            cs->gfx_mods_enabled = false;
+            cs->gfx_mods_bypass = false;
+            cs->gfx_clarity_stack = 0;
+            cs->gfx_ssr_stack = false;
+            cs->gfx_ssr_intensity = 0.50f;
+            snprintf(cs->gfx_mods_preset, sizeof cs->gfx_mods_preset, "Clarity_Serfrost.ini");
+            cs->gfx_depth_reversed = true;
+            cs->gfx_depth_upside_down = false;
+            cs->gfx_depth_far = 1000.0f;
+            cs->gfx_depth_debug = false;
+            rs_changed = true;
+            vk_reshade_reload();
+        }
+    }
+    if (rs_changed) custom_settings_save();
+#endif
 }

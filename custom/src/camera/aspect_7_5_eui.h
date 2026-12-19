@@ -20,6 +20,7 @@ float aspect_7_5_dimmer_min_h(void);
 float aspect_7_5_dimmer_max_center_x(void);
 float aspect_7_5_map_bottom_bar_y_offset(void);
 float aspect_7_5_map_top_bar_y_offset(void);
+bool aspect_7_5_movie_ambient_config(float *out_intensity);
 void aspect_7_5_reset(void);
 
 #ifdef __cplusplus

@@ -57,3 +57,4 @@ void launcher_glass_prelaunch_v190_files(const LauncherGlassHost &h, const std::
 bool launcher_glass_setup_modal_draw(const LauncherGlassHost &h);
 void launcher_glass_home_draw(const LauncherGlassHost &h, ImVec2 ds, float s);
 void launcher_glass_progress_overlay(const LauncherGlassHost &h, ImVec2 ds, bool test_busy);
+void launcher_glass_get_pill_anchor(float *out_k, float *out_y, float *out_right_x);

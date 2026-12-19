@@ -34,6 +34,7 @@
 #include "shader_meta_cache.h"
 #include "aspect_7_5_eui.h"
 #include "vk.h"
+#include "reshade.h"
 #include "gp_attachments.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
@@ -2880,7 +2881,59 @@ static int rt_kind(uint32_t f);
 // The frame the 3D scene's G-buffer was last drawn in (a pass of 3+ scene-sized targets with depth): widescreen.c
 // keeps the title screen and loading screens - no scene - at 16:9
 static volatile uint64_t g_scene_frame;
+static NvnTexture *g_scene_depth_tex;
+static TexBackend g_scene_depth_snap;
+static bool g_scene_depth_snap_valid;
+static uint64_t g_reshade_frame = UINT64_MAX;
 uint64_t vk_scene_frame(void) { return g_scene_frame; }
+
+RT_ON_RESET(reshade_depth_snap_reset) {
+    g_scene_depth_tex = NULL;
+    g_scene_depth_snap_valid = false;
+    g_reshade_frame = UINT64_MAX;
+}
+
+static void snapshot_scene_depth_if_needed(void) {
+    if (!g_scene_depth_tex || g_scene_depth_snap_valid || !vk_reshade_needs_depth()) return;
+    if (g_scene_frame != renderer_present_count()) return;
+    TexBackend *src = vk_tex(g_scene_depth_tex, false);
+    if (!src || !src->image || !(src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    if (g_scene_depth_snap.image &&
+        (g_scene_depth_snap.width != src->width || g_scene_depth_snap.height != src->height ||
+         g_scene_depth_snap.format != src->format)) {
+        vk_views_forget(&g_scene_depth_snap);
+        vk_defer_image(g_scene_depth_snap.image, g_scene_depth_snap.mem);
+        g_scene_depth_snap = (TexBackend){0};
+    }
+    if (!g_scene_depth_snap.image) {
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                .format = src->format, .extent = {src->width, src->height, 1}, .mipLevels = 1,
+                                .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(g_vk.vma, &ci, &ai, &g_scene_depth_snap.image, &g_scene_depth_snap.mem, NULL) != VK_SUCCESS)
+            return;
+        g_scene_depth_snap.format = src->format;
+        g_scene_depth_snap.width = src->width;
+        g_scene_depth_snap.height = src->height;
+        g_scene_depth_snap.depth = 1;
+        g_scene_depth_snap.layers = 1;
+        g_scene_depth_snap.levels = 1;
+        g_scene_depth_snap.samples = 1;
+        g_scene_depth_snap.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+        g_scene_depth_snap.base_type = VK_IMAGE_VIEW_TYPE_2D;
+        vk_image_init_layout(cb, g_scene_depth_snap.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    vk_full_barrier(cb);
+    VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+                      .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+                      .extent = {src->width, src->height, 1}};
+    vkCmdCopyImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, g_scene_depth_snap.image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+    vk_full_barrier(cb);
+    g_scene_depth_snap_valid = true;
+}
 bool vk_gcopy_mode(void) {
 #ifdef __ANDROID__
     return atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
@@ -2911,6 +2964,8 @@ static void begin_pass(void) {
     vk_end_pass();
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
+        g_scene_depth_tex = st.rt.depth;
+        g_scene_depth_snap_valid = false;
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") != NULL;
@@ -11246,14 +11301,15 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 }
 
 // ================================================================== present helpers (device.c)
-static VkPipelineLayout present_layout;
-static VkDescriptorSetLayout present_set_layout;
+static VkPipelineLayout present_layout, present_movie_layout;
+static VkDescriptorSetLayout present_set_layout, present_movie_set_layout;
 
 // fs: present.frag, present_a.frag (the texture's own alpha: debug pass dumps) or present_bicubic.frag (Scaling filter)
 static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
-    static struct { VkFormat f; const char *fs; VkPipeline p; } cache[8];
-    for (int i = 0; i < 8; i++) if (cache[i].p && cache[i].f == fmt && !strcmp(cache[i].fs, fs)) return cache[i].p;
-    if (!present_layout) {
+    static struct { VkFormat f; const char *fs; VkPipeline p; } cache[12];
+    for (int i = 0; i < 12; i++) if (cache[i].p && cache[i].f == fmt && !strcmp(cache[i].fs, fs)) return cache[i].p;
+    bool is_movie = !strcmp(fs, "present_movie.frag");
+    if (!is_movie && !present_layout) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &present_set_layout));
@@ -11261,6 +11317,17 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                          .pSetLayouts = &present_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_layout));
+    }
+    if (is_movie && !present_movie_layout) {
+        VkDescriptorSetLayoutBinding bm[2] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bm};
+        VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &present_movie_set_layout));
+        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
+        VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                         .pSetLayouts = &present_movie_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
+        VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_movie_layout));
     }
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
@@ -11286,7 +11353,7 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2,
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
-                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = present_layout};
+                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = is_movie ? present_movie_layout : present_layout};
     if (!g_vk.dyn_render) {  // (no dynamic rendering: against a compatible render pass, rpcompat.c)
         VkRenderPass crp = vk_rp_compat(1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, ms.rasterizationSamples);
         if (!crp) return VK_NULL_HANDLE;
@@ -11297,7 +11364,7 @@ static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
         LOG("[vk] present pipeline failed\n");
         return VK_NULL_HANDLE;
     }
-    for (int i = 0; i < 8; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].fs = fs; cache[i].p = p; break; }
+    for (int i = 0; i < 12; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].fs = fs; cache[i].p = p; break; }
     return p;
 }
 
@@ -11376,7 +11443,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS (or SGSR) of the presented image; 5, 6: the same of the 3D scene (scene_upscale).
-enum { POST_IMAGES = 8 };  // (7: the Color pass)
+enum { POST_IMAGES = 10 };  // (7: the Color pass; 8, 9: ambient movie fill down/blur)
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -11583,7 +11650,9 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     int mode = g_settings.upscaler;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+    bool do_upscale = on && (mode == UPSCALE_FSR1 || mode == UPSCALE_SGSR1);
+    bool do_reshade = vk_reshade_active();
+    if (!do_upscale && !do_reshade) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -11599,7 +11668,12 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         if (!t || t->target != 1 || vk_texture_scale_group(t) != RS_SCENE || t->width * 2 < vp[2] || t->height * 2 < vp[3]) continue;
         TexBackend *b = vk_tex(t, false);
         if (!b->image || b->layers != 1 || b->samples != 1 || b->depth != 1 || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) continue;
-        if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
+        bool need_upscale = do_upscale && (ow > b->width + 1 || oh > b->height + 1);
+        uint64_t pf = renderer_present_count();
+        bool primary_scene = (t->width >= (uint32_t)(vp[2] * 0.72f) && t->height >= (uint32_t)(vp[3] * 0.72f) &&
+                              vp[2] >= rt->width * 0.85f && vp[3] >= rt->height * 0.85f);
+        bool run_reshade_now = do_reshade && primary_scene && g_reshade_frame != pf;
+        if (!need_upscale && !run_reshade_now) return;  // (at its size in the final image already, or ReShade already ran this frame)
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
@@ -11607,7 +11681,29 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         VkCommandBuffer cb = vk_cmd();
         float iw = (float)b->width, ih = (float)b->height;
         static const VkComponentMapping id = {0};
-        VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
+        VkImageView src_view = vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+        TexBackend *rs_out = NULL;
+        if (run_reshade_now) {
+            if (!g_scene_depth_snap_valid && g_scene_depth_tex) snapshot_scene_depth_if_needed();
+            TexBackend *depth_b = g_scene_depth_snap_valid ? &g_scene_depth_snap
+                                : (g_scene_depth_tex ? vk_tex(g_scene_depth_tex, false) : NULL);
+            if (depth_b && (!depth_b->image || !(depth_b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))) depth_b = NULL;
+            VkImageView rsv = vk_reshade_run(cb, b, depth_b, b->width, b->height, &rs_out);
+            g_scene_depth_snap_valid = false;
+            g_reshade_frame = pf;
+            if (rsv && rs_out) src_view = rsv;
+        }
+        if (!need_upscale) {
+            if (!rs_out) return;
+            vk_full_barrier(cb);
+            scene_up.t = t;
+            scene_up.img = rs_out;
+            scene_up.view = src_view;
+            scene_up.sx = (float)rs_out->width / (float)t->width;
+            scene_up.sy = (float)rs_out->height / (float)t->height;
+            return;
+        }
+        VkImageView in[3] = {src_view};
         TexBackend *o = post_image(6, ow, oh, b->format);
         gp_mark(cb, "scene upscale %ux%u -> %ux%u: %s", b->width, b->height, ow, oh, mode == UPSCALE_SGSR1 ? "sgsr1" : "easu");
         if (mode == UPSCALE_SGSR1) {
@@ -11648,6 +11744,22 @@ static int g_present_scaled = -1;  // (-1: no game image presented yet - the sta
 // menu.mm: the last present scaled the final image up, or nothing presented yet (the row stays usable before playing)
 bool vk_present_scaled(void) { return g_present_scaled != 0; }
 
+static VkImageView movie_ambient_blur(VkCommandBuffer cb, VkImageView src) {
+    extern void vk_frame_suspend(void);
+    extern void vk_frame_resume(void);
+    vk_frame_suspend();
+    TexBackend *d0 = post_image(8, 64, 36, VK_FORMAT_R8G8B8A8_UNORM);
+    TexBackend *d1 = post_image(9, 64, 36, VK_FORMAT_R8G8B8A8_UNORM);
+    float pc[8] = {1.0f / 64.0f, 1.0f / 36.0f, 64.0f, 36.0f};
+    VkImageView in0[3] = {src};
+    post_pass(cb, "movie_down.frag", in0, 1, d0, pc, false);
+    VkImageView in1[3] = {post_view(d0)};
+    post_pass(cb, "movie_blur.frag", in1, 1, d1, pc, false);
+    vk_full_barrier(cb);
+    vk_frame_resume();
+    return post_view(d1);
+}
+
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
@@ -11655,32 +11767,48 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     uint32_t iw, ih;
     VkImageView src = post_process(cb, b, ow, oh, &iw, &ih);
     g_present_scaled = ow > b->width + 1 || oh > b->height + 1;
+    bool movie_amb = pv[2] > 1.005f;
+    VkImageView amb = movie_amb ? movie_ambient_blur(cb, src) : VK_NULL_HANDLE;
     int filter = ow > iw + 1 || oh > ih + 1 ? scale_filter_now() : SCALE_FILTER_BILINEAR;
     if (filter == SCALE_FILTER_FSR1) filter = SCALE_FILTER_BILINEAR;  // (LARECOMP_PRESENT_UPSCALE=none: not run)
-    VkPipeline p = filter == SCALE_FILTER_BICUBIC ? present_pipeline_fs(g_vk.sc_format, "present_bicubic.frag") : VK_NULL_HANDLE;
-    if (!p) {  // (the bicubic pipeline failed: bilinear)
+    VkPipeline p = movie_amb ? present_pipeline_fs(g_vk.sc_format, "present_movie.frag")
+                 : filter == SCALE_FILTER_BICUBIC ? present_pipeline_fs(g_vk.sc_format, "present_bicubic.frag")
+                 : VK_NULL_HANDLE;
+    if (!p) {  // (the movie/bicubic pipeline failed: bilinear)
+        movie_amb = false;
         if (filter == SCALE_FILTER_BICUBIC) filter = SCALE_FILTER_BILINEAR;
         p = present_pipeline_fs(g_vk.sc_format, "present.frag");
     }
     {
         static int last = -1;
-        int now = filter * 2 + (iw != b->width);
+        int now = movie_amb ? 99 : filter * 2 + (iw != b->width);
         if (now != last)
-            LOG("[present] %ux%u -> %.0fx%.0f: %s\n", iw, ih, ow, oh, filter == SCALE_FILTER_NEAREST ? "nearest"
-                : filter == SCALE_FILTER_BICUBIC ? "bicubic" : iw != b->width ? "fsr1 done, bilinear 1:1" : "bilinear");
+            LOG("[present] %ux%u -> %.0fx%.0f: %s\n", iw, ih, ow, oh,
+                movie_amb ? "movie ambient fill"
+                : filter == SCALE_FILTER_NEAREST ? "nearest"
+                : filter == SCALE_FILTER_BICUBIC ? "bicubic"
+                : iw != b->width ? "fsr1 done, bilinear 1:1" : "bilinear");
         last = now;
     }
     if (!p || !vk_rendering_active()) return;
-    VkDescriptorSet ds = vk_alloc_set(present_set_layout);
-    VkDescriptorImageInfo ii = {vk_default_sampler(filter != SCALE_FILTER_NEAREST), src, VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
-                              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
-    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    VkPipelineLayout lay = movie_amb ? present_movie_layout : present_layout;
+    VkDescriptorSet ds = vk_alloc_set(movie_amb ? present_movie_set_layout : present_set_layout);
+    VkDescriptorImageInfo ii[2] = {
+        {vk_default_sampler(movie_amb || filter != SCALE_FILTER_NEAREST), src, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(true), amb, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[2] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[0]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[1]}};
+    vkUpdateDescriptorSets(g_vk.dev, movie_amb ? 2u : 1u, w, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, lay, 0, 1, &ds, 0, NULL);
     VkViewport vp = {vx, vy, vw, vh, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    vkCmdPushConstants(cb, lay,
+                       movie_amb ? (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) : VK_SHADER_STAGE_VERTEX_BIT,
+                       0, 32, pv);
     ss_forget();  // (static-VI pipeline and another layout: draws re-bind state)
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
@@ -12018,6 +12146,7 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_CLEAR_DEPTH_STENCIL:
+            if (st.rt.depth && st.rt.depth == g_scene_depth_tex && r->x[0] != 0) snapshot_scene_depth_if_needed();
             snap_reason = "clear-depth"; snapshots_invalidate(NULL);
             if (ct_on() && st.rt.depth)
                 LOG("[ct] clear-depth %p d%d s%d sc %d %d %d %d\n", (void *)st.rt.depth, r->x[0] != 0, r->x[2] != 0, st.scissor[0][0],

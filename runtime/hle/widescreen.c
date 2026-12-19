@@ -1160,7 +1160,9 @@ static void log_map_inputs(float wide, bool cropped) {
 
 bool widescreen_cropped(void) {
     extern uint64_t renderer_present_count(void);
+    extern volatile int g_movie_playing;
     if (!widescreen_allowed()) return false;
+    if (__atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0) return true;
     uint64_t sf = atomic_load_explicit(&scope_frame, memory_order_acquire);
     bool scope = frame_recent(renderer_present_count(), sf, 3);
     float wide = load_wide();
@@ -1169,16 +1171,27 @@ bool widescreen_cropped(void) {
     return r;
 }
 
+bool widescreen_movie_ambient_active(double shape, float *out_intensity) {
+    extern bool framepace_is_movie_state(void);
+    if (!isfinite(shape) || shape <= (1.0 + 0.01 / (16.0 / 9.0))) return false;
+    if (!widescreen_cropped() || !framepace_is_movie_state()) return false;
+    return aspect_7_5_movie_ambient_config(out_intensity);
+}
+
 void widescreen_present_crop(uint64_t frame, double shape, float crop[4], double *vx, double *vy, double *vw, double *vh) {
     (void)frame;
+    extern bool framepace_is_movie_state(void);
     crop[0] = crop[1] = 0, crop[2] = crop[3] = 1;
     if (!isfinite(shape) || (shape >= 0.999 && shape <= 1.001) || !widescreen_cropped()) return;
+    bool is_movie = framepace_is_movie_state();
     if (shape > 1.001) {
-        crop[2] = (float)(1.0 / shape), crop[0] = (1.0f - crop[2]) * 0.5f;
-        double w = *vw / shape;
-        *vx += (*vw - w) * 0.5, *vw = w;
+        if (!is_movie) { crop[2] = (float)(1.0 / shape); crop[0] = (1.0f - crop[2]) * 0.5f; }
+        if (!widescreen_movie_ambient_active(shape, NULL)) {
+            double w = *vw / shape;
+            *vx += (*vw - w) * 0.5, *vw = w;
+        }
     } else if (shape >= 9.0 / 16.0 && shape < 0.999) {
-        crop[3] = (float)shape, crop[1] = (1.0f - crop[3]) * 0.5f;
+        if (!is_movie) { crop[3] = (float)shape; crop[1] = (1.0f - crop[3]) * 0.5f; }
         double h = *vh * shape;
         *vy += (*vh - h) * 0.5, *vh = h;
     }

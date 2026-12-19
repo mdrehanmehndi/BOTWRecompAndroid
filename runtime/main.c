@@ -311,6 +311,7 @@ int main(int argc, char **argv) {
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
     { extern void config_hot_init(void); config_hot_init(); }
+    { extern void cloud_auth_init(void); extern void cloud_sync_init(void); cloud_auth_init(); cloud_sync_init(); }
     { extern void benchmark_init(void); benchmark_init(); }  // (LARECOMP_BENCHMARK, hle/benchmark.c)
     for (bool title = !skip_launcher;;) {
         if (title) {  // start screen (runtime/ui/launcher.mm): game files setup, settings

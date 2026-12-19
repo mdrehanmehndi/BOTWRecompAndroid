@@ -143,6 +143,7 @@ jobs:
             "assets/ui_assets/manifest.json" \
             "assets/config/ui_hud.json" \
             "assets/config/widescreen.json" \
+            "assets/config/cloud_sync.json" \
             "assets/patches/Bootup.pack.bps" \
             "assets/patches/Bootup_USen.pack.bps" \
             "assets/patches/Font_US.sbfarc.bps" \
@@ -159,7 +160,7 @@ jobs:
       - name: Upload APK and hotfix libmain.so artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-shell-test
+          name: BOTWRecompAndroid-v082-complete-test
           path: |
             dist/BOTWRecompAndroid-standard-release.apk
             dist/libmain.so

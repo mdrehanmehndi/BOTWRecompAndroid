@@ -21,6 +21,7 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#include "reshade.h"
 #include "dyn_vi.h"
 #include "warm_cache_fastpath.h"
 #include "timing_trace.h"
@@ -1194,6 +1195,7 @@ static void create_device(void) {
     LOG("[vk-cache] %s: %zu KB\n", PCACHE_FILE, sz >> 10);
 #endif
     free(data);
+    vk_reshade_init();
 }
 
 void vk_pipeline_cache_save(void) {
@@ -2199,7 +2201,12 @@ void backend_present(NvnTexture *t) {
         renderer_set_scale((float)sx, (float)sy);
         renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
         VkCommandBuffer cb = vk_cmd();
-        float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
+        extern bool widescreen_movie_ambient_active(double shape, float *out_intensity);
+        float movie_int = 0.0f;
+        bool movie_amb = widescreen_movie_ambient_active(shape, &movie_int);
+        float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0,
+                       movie_amb ? (float)shape : 0.0f, movie_int,
+                       crop[0], crop[1], crop[2], crop[3]};
         memcpy(g_shot_crop, crop, sizeof crop);
 #ifdef __ANDROID__
         fg_place.ok = true, fg_place.vx = (float)vx, fg_place.vy = (float)vy, fg_place.vw = (float)vw, fg_place.vh = (float)vh;

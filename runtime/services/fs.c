@@ -25,6 +25,7 @@
 #include "../platform.h"
 #include "../save_journal.h"
 #include "../settings.h"
+#include "cloud_sync.h"
 
 #define COOP_OVERLAY_DIR "coop/overlay"  // (relative to the version folder, the data root)
 bool rt_coop_wanted(void);          // (coop.c: co-op asked for in this run)
@@ -1179,8 +1180,8 @@ static Service *open_aoc_storage(void) {
 // ------------------------------------------------------------------ host-directory filesystem
 // sj: a save's recovery journal (save_journal.h): before the game changes something for the first time since the last
 // Commit, what is needed to put it back is kept; Commit syncs the files and drops it; a mount finishes an unfinished one.
-typedef struct { char root[1024]; bool save; SaveJournal *sj; } HostFs;  // save: a save data's (not the SD card's)
-typedef struct { int fd; char path[1100]; bool save; SaveJournal *sj; uint32_t jepoch; } HostFile;
+typedef struct { char root[1024]; bool save; bool is_save0; SaveJournal *sj; } HostFs;  // save: a save data's (not the SD card's)
+typedef struct { int fd; char path[1100]; bool save; bool is_save0; bool written; SaveJournal *sj; uint32_t jepoch; } HostFile;
 // (under save_mutex) a file's first change in a commit window: its content goes into the journal
 static void save_journal_file(HostFile *f) {
     if (!f->sj || f->jepoch == sj_epoch(f->sj)) return;
@@ -1288,6 +1289,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         save_dirty(f->save);
         save_journal_file(f);
         if (f->save && save_game_path(f->path)) save_game_written = true;
+        if (f->is_save0) { f->written = true; cloud_sync_note_write(); }
         if (pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off) < 0) resp->result = errno_result();
         if (f->save) pthread_mutex_unlock(&save_mutex);
         break;
@@ -1297,6 +1299,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (f->save) pthread_mutex_lock(&save_mutex);
         save_dirty(f->save);
         save_journal_file(f);
+        if (f->is_save0) { f->written = true; cloud_sync_note_write(); }
         if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result();
         if (f->save) pthread_mutex_unlock(&save_mutex);
         break;
@@ -1375,6 +1378,16 @@ static int rm_rf(const char *p, bool keep_root) {
     return keep_root ? 0 : rmdir(p);
 }
 
+static void file_on_close(Service *s) {
+    HostFile *f = s->state;
+    if (!f) return;
+    bool notify = f->is_save0 && f->written;
+    if (f->fd >= 0) close(f->fd);
+    free(f);
+    s->state = NULL;
+    if (notify) cloud_sync_notify_save_activity(false);
+}
+
 static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     HostFs *fs = s->state;
     char p[2048], p2[2048];
@@ -1421,9 +1434,12 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;
         f->save = fs->save;
+        f->is_save0 = fs->is_save0;
         f->sj = fs->sj;
         strlcpy(f->path, p, sizeof f->path);
-        ipc_return_object(resp, service_new("IFile", file, f));
+        Service *fsvc = service_new("IFile", file, f);
+        fsvc->on_close = file_on_close;
+        ipc_return_object(resp, fsvc);
         break;
     }
     case 9: {  // OpenDirectory(mode)
@@ -1436,12 +1452,18 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         ipc_return_object(resp, service_new("IDirectory", directory, hd));
         break;
     }
-    case 10:  // Commit
+    case 10: {  // Commit
         if (!fs->save) break;
-        if (fs->sj && !sj_commit(fs->sj)) LOG("[save] Commit: the journal couldn't be dropped (the save itself is written)\n");
+        bool sj_ok = true;
+        if (fs->sj && !sj_commit(fs->sj)) {
+            sj_ok = false;
+            LOG("[save] Commit: the journal couldn't be dropped (the save itself is written)\n");
+        }
         __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED);
         if (save_game_written) save_game_written = false, save_commits++, save_commit_ns = plat_now_ns();
+        if (fs->is_save0 && sj_ok) cloud_sync_notify_save_activity(true);
         break;
+    }
     case 11: case 12: OUT(int64_t, 0) = 0x40000000; resp_size(resp, 8); break;
     case 13: rm_rf(p, true); break;
     case 14: memset(resp->data, 0, 0x20); resp_size(resp, 0x20); break;
@@ -1529,6 +1551,7 @@ static Service *open_host_fs(const char *sub) {
     fs->save = strcmp(sub, "sdcard") != 0;
     // Co-op: in another player's world the game plays the session's save, not the player's own (coop_session.c)
     const char *session = !strcmp(sub, "save_0") ? coop_session_save_dir() : NULL;
+    fs->is_save0 = fs->save && strcmp(sub, "save_0") == 0 && !session;
     if (session) {
         snprintf(fs->root, sizeof fs->root, "%s/%s", session, sub);
         LOG("[fs] co-op session: the game's save is %s\n", fs->root);

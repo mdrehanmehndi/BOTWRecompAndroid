@@ -43,6 +43,7 @@ import android.view.MotionEvent;
 import org.libsdl.app.SDLActivity;
 
 import com.botwrecompandroid.shell.BaseUpdateRomfsHelper;
+import com.botwrecompandroid.shell.GfxModPickerHelper;
 import com.botwrecompandroid.shell.HotfixSoManager;
 import com.botwrecompandroid.shell.ShellAssetUnpacker;
 
@@ -232,9 +233,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             REQ_DLC = 0x4c4d, REQ_LSFG = 0x4c4e, REQ_BNP = 0x4c50,
             REQ_CHEAT = 0x4c51,
             REQ_HOTFIX_SO = HotfixSoManager.REQ_HOTFIX_SO,
-            REQ_GAME_UPDATE = BaseUpdateRomfsHelper.REQ_GAME_UPDATE_DIR;
+            REQ_GAME_UPDATE = BaseUpdateRomfsHelper.REQ_GAME_UPDATE_DIR,
+            REQ_GFX_MOD = GfxModPickerHelper.REQ_GFX_MOD;
     private static native boolean nativeVerifyHotfixAbi();
     private static native void nativeHotfixImported(int result, String detail);
+    private static native String nativeReshadeDir();
+    private static native void nativeGfxModImported(int result, String detail);
     private static native void nativeLsfgImported(int result, String detail);  // (0 imported, 1 cancelled, 2 failed)
     private native String nativeBuildDlc(String[] paths, long[] sizes);
     private static native void nativeDlcDone(int result, String detail);
@@ -271,6 +275,11 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     public static void requestHotfixFolderAccess() { HotfixSoManager.requestHotfixFolderAccess(self, self != null ? self.hotfixCallbacks : null); }
     public static void pickHotfixSo() { HotfixSoManager.pickHotfixSo(self, self != null ? self.hotfixCallbacks : null); }
     public static void resetHotfixSo() { HotfixSoManager.resetHotfixSo(self, self != null ? self.hotfixCallbacks : null); }
+    private final GfxModPickerHelper.Callbacks gfxModCallbacks = new GfxModPickerHelper.Callbacks() {
+        @Override public String getReshadeDir() { return nativeReshadeDir(); }
+        @Override public void onGfxModImported(int result, String detail) { nativeGfxModImported(result, detail); }
+    };
+    public static void pickGraphicsMod() { GfxModPickerHelper.pickGraphicsMod(self, self != null ? self.gfxModCallbacks : null); }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -654,6 +663,12 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (f == null) nativeHotfixImported(1, "");
             else new Thread(() -> HotfixSoManager.importHotfixSo(this, f, hotfixCallbacks), "hotfix-so-import").start();
+            return;
+        }
+        if (req == REQ_GFX_MOD) {
+            Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (f == null) nativeGfxModImported(1, "");
+            else new Thread(() -> GfxModPickerHelper.importGraphicsMod(this, f, gfxModCallbacks), "gfx-mod-import").start();
             return;
         }
         if (req == REQ_MOD) {

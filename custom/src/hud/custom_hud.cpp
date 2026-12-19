@@ -13,6 +13,8 @@
 
 extern "C" {
 #include "config_hot.h"
+#include "cloud_auth.h"
+#include "cloud_sync.h"
 #include "settings.h"
 #include "touch_cam.h"
 #include "platform.h"
@@ -2789,6 +2791,7 @@ static void draw_xp_bottom_brush_bar(ImDrawList *dl, float w, float h, float vis
 }  // namespace
 
 // ---------------- Public API ----------------
+static int g_cloud_hud_last_frame = -1;
 extern "C" void custom_hud_reset(void) {
     pthread_mutex_lock(&g_lock);
     g_nfingers = 0;
@@ -2801,6 +2804,7 @@ extern "C" void custom_hud_reset(void) {
     g_drag_last_ns = 0;
     g_drag_last_input_ns = 0;
     g_drag_first_motion = false;
+    g_cloud_hud_last_frame = -1;
     g_bow_drag_dx = g_bow_drag_dy = 0.0f;
     memset(g_pulse_until, 0, sizeof g_pulse_until);
     memset(g_pulse_start, 0, sizeof g_pulse_start);
@@ -4826,12 +4830,70 @@ void custom_hud_draw(ImDrawList *dl, ImFont *font, ImVec2 display, float alpha, 
 }
 
 bool custom_hud_cloud_indicator_visible(void) {
+    if (!cloud_auth_is_signed_in()) return false;
+    CloudSyncStatus sst;
+    cloud_sync_get_status(&sst);
+    if (sst.busy || sst.state == CLOUD_SYNC_OFFLINE_QUEUED) return true;
+    if (sst.last_sync_ok_ns > 0) {
+        uint64_t age = plat_now_ns() - sst.last_sync_ok_ns;
+        if (age <= 2500000000ull) return true;
+    }
     return false;
 }
 
 void custom_hud_draw_cloud_indicator(ImDrawList *dl, ImVec2 display) {
-    (void)dl;
-    (void)display;
+    if (!dl || !cloud_auth_is_signed_in()) return;
+    int cur_frame = ImGui::GetFrameCount();
+    if (cur_frame == g_cloud_hud_last_frame) return;
+    g_cloud_hud_last_frame = cur_frame;
+
+    CloudSyncStatus sst;
+    cloud_sync_get_status(&sst);
+    uint64_t now_ns = plat_now_ns();
+
+    bool active = sst.busy;
+    bool queued = (!active && sst.state == CLOUD_SYNC_OFFLINE_QUEUED);
+    uint64_t ok_age = (sst.last_sync_ok_ns > 0 && now_ns >= sst.last_sync_ok_ns) ? (now_ns - sst.last_sync_ok_ns) : UINT64_MAX;
+    bool done_flash = (!active && !queued && ok_age <= 2500000000ull);
+    if (!active && !queued && !done_flash) return;
+
+    float fade = 1.0f;
+    if (done_flash && ok_age > 1700000000ull) {
+        fade = 1.0f - (float)(ok_age - 1700000000ull) / 800000000.0f;
+        if (fade < 0.0f) fade = 0.0f;
+    }
+
+    float u = display.y / 100.0f;
+    float cx = 2.5f * u;
+    float cy = 2.4f * u;
+    float r = 1.15f * u;
+    float t = (float)ImGui::GetTime();
+
+    if (active) {
+        float pulse = 0.55f + 0.45f * sinf(t * 5.2f);
+        dl->AddCircleFilled(ImVec2(cx, cy), r * 1.45f, IM_COL32(88, 255, 184, (int)(36.0f * pulse)), 20);
+        ImU32 cc = IM_COL32(130, 255, 206, (int)(180.0f + 70.0f * pulse));
+        dl->AddCircleFilled(ImVec2(cx - r * 0.42f, cy + r * 0.12f), r * 0.40f, cc, 14);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.02f, cy - r * 0.16f), r * 0.52f, cc, 16);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.48f, cy + r * 0.14f), r * 0.36f, cc, 14);
+        dl->AddRectFilled(ImVec2(cx - r * 0.42f, cy + r * 0.10f), ImVec2(cx + r * 0.48f, cy + r * 0.50f), cc);
+    } else if (done_flash) {
+        int a_bg = (int)(135.0f * fade);
+        int a_fg = (int)(245.0f * fade);
+        dl->AddCircleFilled(ImVec2(cx, cy), r * 1.15f, IM_COL32(12, 34, 26, a_bg), 20);
+        dl->AddCircle(ImVec2(cx, cy), r * 1.15f, IM_COL32(88, 255, 184, (int)(160.0f * fade)), 20, fmaxf(1.0f, 0.14f * u));
+        dl->AddLine(ImVec2(cx - r * 0.46f, cy + r * 0.04f), ImVec2(cx - r * 0.10f, cy + r * 0.38f),
+                    IM_COL32(88, 255, 184, a_fg), fmaxf(1.5f, 0.20f * u));
+        dl->AddLine(ImVec2(cx - r * 0.10f, cy + r * 0.38f), ImVec2(cx + r * 0.50f, cy - r * 0.32f),
+                    IM_COL32(88, 255, 184, a_fg), fmaxf(1.5f, 0.20f * u));
+    } else if (queued) {
+        ImU32 mc = IM_COL32(180, 192, 188, 125);
+        dl->AddCircleFilled(ImVec2(cx - r * 0.40f, cy + r * 0.12f), r * 0.36f, mc, 12);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.02f, cy - r * 0.14f), r * 0.46f, mc, 14);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.44f, cy + r * 0.14f), r * 0.32f, mc, 12);
+        dl->AddRectFilled(ImVec2(cx - r * 0.40f, cy + r * 0.10f), ImVec2(cx + r * 0.44f, cy + r * 0.46f), mc);
+        dl->AddCircleFilled(ImVec2(cx + r * 0.72f, cy - r * 0.42f), r * 0.30f, IM_COL32(245, 185, 78, 225), 12);
+    }
 }
 // ---------------- Interactive Custom Action Layout Editor ----------------
 static const char *const kEditLabels[EDIT_COUNT] = {

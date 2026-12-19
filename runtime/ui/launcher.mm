@@ -40,7 +40,11 @@
 #include "config_hot.h"
 #include "custom_settings.h"
 #include "launcher_glass.h"
-/* RUN4: cloud_ui.h */
+#include "cloud_ui.h"
+extern "C" {
+#include "cloud_auth.h"
+#include "cloud_sync.h"
+}
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -760,6 +764,49 @@ extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidAc
         g_hotfix_msg = std::string(tr("Hotfix failed: ")) + d;
         g_hotfix_restart = false;
     }
+    pthread_mutex_unlock(&g_lock);
+}
+
+// Video > Graphics Mods > Import Graphics Mod (.zip / .fx / .ini)
+extern "C" void vk_reshade_reload(void);
+extern "C" void vk_reshade_select_preset_by_name(const char *filename);
+static std::string g_gfx_mod_msg;
+void launcher_pick_graphics_mod(void) { android_call("pickGraphicsMod"); }
+std::string launcher_gfx_mod_import_msg(void) {
+    pthread_mutex_lock(&g_lock);
+    std::string m = g_gfx_mod_msg;
+    pthread_mutex_unlock(&g_lock);
+    return m;
+}
+extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeReshadeDir(JNIEnv *env, jclass) {
+    char cwd[1024] = {};
+    if (getcwd(cwd, sizeof cwd - 16)) {
+        strcat(cwd, "/reshade");
+        return env->NewStringUTF(cwd);
+    }
+    return env->NewStringUTF("");
+}
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeGfxModImported(JNIEnv *env, jclass,
+                                                                                                           jint result, jstring detail) {
+    const char *t = env->GetStringUTFChars(detail, NULL);
+    std::string d = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(detail, t);
+    char msg[700] = {};
+    if (result == 0) {
+        size_t bar = d.find('|');
+        std::string preset = (bar != std::string::npos) ? d.substr(0, bar) : "";
+        std::string counts = (bar != std::string::npos) ? d.substr(bar + 1) : d;
+        vk_reshade_reload();
+        if (!preset.empty()) vk_reshade_select_preset_by_name(preset.c_str());
+        snprintf(msg, sizeof msg, tr("Imported: %s"), counts.c_str());
+    } else if (result == 1) {
+        msg[0] = 0;
+    } else {
+        snprintf(msg, sizeof msg, tr("Import failed: %s"), d.c_str());
+    }
+    fprintf(stderr, "[reshade] import: %s\n", result == 0 ? d.c_str() : result == 1 ? "cancelled" : msg);
+    pthread_mutex_lock(&g_lock);
+    g_gfx_mod_msg = msg;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -1629,7 +1676,7 @@ static void load_background(GpuDevice dev) {
 
 // ------------------------------------------------------------------ screen
 static ImFont *g_font_title, *g_font_menu, *g_font_small;
-enum Page { MAIN, SETTINGS, SETUP };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
+enum Page { CLOUD_LOGIN, MAIN, SETTINGS, SETUP };  // SETTINGS: the in-game menu's tabs (runtime/ui/menu.mm)
 static int g_refocus = MAIN;  // back on the main page: select the item of the page we came from (controllers)
 
 // A big menu line: gold + a marker when focused / hovered (keyboard, gamepad or mouse), grey when disabled
@@ -2396,8 +2443,11 @@ extern "C" void launcher_run(const char *root) {
     if (status.empty()) android_prune_loose();
 #endif
     load_background(dev);
-    Page page = MAIN;
+    bool need_cloud_gate = !cloud_auth_is_signed_in() && !cloud_auth_is_offline_mode() &&
+                           !getenv("LARECOMP_LAUNCHER_SHOT") && !getenv("LARECOMP_LAUNCHER_AUTOPLAY");
+    Page page = need_cloud_gate ? CLOUD_LOGIN : MAIN;
     bool play = false;
+    bool wants_play = false;
     // LARECOMP_LAUNCHER_SHOT=<frame>[:<page>] (test): save build/launcher.png at that frame and exit; page: settings[:<tab>] / askdelete / setup
     long shot_at = getenv("LARECOMP_LAUNCHER_SHOT") ? atol(getenv("LARECOMP_LAUNCHER_SHOT")) : 0, frame = 0;
     if (shot_at) {
@@ -2478,6 +2528,19 @@ extern "C" void launcher_run(const char *root) {
         ImVec2 lds((float)(lwin_w > 0 ? lwin_w : 1280), (float)(lwin_h > 0 ? lwin_h : 720));
         while (SDL_PollEvent(&e)) {
             if (page == SETTINGS && bind_capture_event(&e)) continue;  // (waiting for a new binding: controls_ui.mm)
+            if (page == MAIN || page == CLOUD_LOGIN) {
+                bool open_cloud_login = false;
+#ifdef __ANDROID__
+                bool pill_vis = (page == MAIN);
+#else
+                bool pill_vis = false;
+#endif
+                if (cloud_ui_handle_event(&e, lds, pill_vis, page == CLOUD_LOGIN, &open_cloud_login)) {
+                    if (open_cloud_login) page = CLOUD_LOGIN;
+                    continue;
+                }
+                if (open_cloud_login) page = CLOUD_LOGIN;
+            }
             if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
                 e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) {
                 opt_touch_feed_finger(e.type, e.tfinger.x * lds.x, e.tfinger.y * lds.y);
@@ -2557,9 +2620,9 @@ extern "C" void launcher_run(const char *root) {
             ImGui::GetIO().FontGlobalScale = s * 0.5f;
             ImDrawList *bg = ImGui::GetBackgroundDrawList();
 #ifdef __ANDROID__
-            const bool v2_home = page == MAIN;  // (the v2 start screen draws its own art and gradients: home_draw)
+            const bool v2_home = (page == MAIN || page == CLOUD_LOGIN);  // (the v2 start screen / cloud login draws its own art)
 #else
-            const bool v2_home = false;
+            const bool v2_home = (page == CLOUD_LOGIN);
 #endif
             if (v2_home) {
             } else if (g_bg) {  // cover the window, keep the aspect
@@ -2643,10 +2706,26 @@ extern "C" void launcher_run(const char *root) {
             static bool typed_before;
             bool typing = typed_before || ui_text_busy();
 
+            if (page == CLOUD_LOGIN) {
+                if (cloud_ui_draw_login_screen(ds, s)) {
+                    page = MAIN;
+                }
+            } else
 #ifdef __ANDROID__
             if (v2_home) {
                 Page pg = page;
-                home_draw(ds, status, busy, &pg, &play, s);
+                bool req_play = false;
+                home_draw(ds, status, busy, &pg, &req_play, s);
+                if (req_play) {
+                    if (!status.empty() || busy) {
+                        wants_play = false;
+                    } else if (cloud_auth_is_offline_mode()) {
+                        wants_play = false;
+                        play = true;
+                    } else {
+                        wants_play = true;
+                    }
+                }
                 page = pg;
             } else
 #endif
@@ -3007,7 +3086,30 @@ extern "C" void launcher_run(const char *root) {
             ImGui::End();
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor();
-            /* RUN4: cloud_ui account pill & login/sync modals will attach here; offline Play starts immediately cleanly. */
+#ifdef __ANDROID__
+            if (page == MAIN && v2_home) {
+                float pk = 1.0f, py = 0.0f, prx = 0.0f;
+                launcher_glass_get_pill_anchor(&pk, &py, &prx);
+                bool open_login = false;
+                cloud_ui_draw_account_pill(ds, pk, py, prx, &open_login);
+                if (open_login) page = CLOUD_LOGIN;
+            }
+#endif
+            if (page == MAIN) {
+                bool proceed_play = false, cancel_play = false;
+                ui::frame_begin(ds.y);
+                bool modal_blocking = cloud_ui_draw_modals(ds, ui::k, wants_play, &proceed_play, &cancel_play);
+                if (proceed_play) {
+                    wants_play = false;
+                    play = true;
+                } else if (cancel_play) {
+                    wants_play = false;
+                } else if (wants_play && !modal_blocking) {
+                    wants_play = false;
+                }
+            } else if (wants_play) {
+                wants_play = false;
+            }
             osk_draw(g_font_menu, s * 0.7f);  // (a text field activated with the controller)
             typed_before = ui_text_busy();
 
@@ -3051,6 +3153,7 @@ extern "C" void launcher_run(const char *root) {
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext(ctx);
     ImGui::SetCurrentContext(prev_ctx);
+    cloud_ui_shutdown();
     g_bg = 0;
     g_start_screen = 0;
 }

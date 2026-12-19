@@ -34,7 +34,8 @@ static uint64_t g_guest_lo = 0ull, g_guest_hi = 0ull;
 #define GUEST_HI g_guest_hi
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
-enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
+enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12,
+       RES_125 = 13, RES_150 = 14, RES_175 = 15 };
 enum { OUT_AUTO = 0 };
 
 static struct { int aspect, res_mode, out_lines; bool center_world_map; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false};

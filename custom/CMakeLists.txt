@@ -14,11 +14,25 @@ add_library(botw_custom STATIC
     src/camera/camera_pov_190.c
     src/hud/direct_touch_190.c
     src/hud/custom_hud.cpp
+    src/cloud/cloud_auth.c
+    src/cloud/cloud_http.c
+    src/cloud/cloud_sync.c
+    src/cloud/cloud_util.c
+    src/cloud/cloud_ui.mm
+    src/vulkan/reshade.cpp
+    third_party/reshadefx/effect_codegen_spirv.cpp
+    third_party/reshadefx/effect_expression.cpp
+    third_party/reshadefx/effect_lexer.cpp
+    third_party/reshadefx/effect_parser_exp.cpp
+    third_party/reshadefx/effect_parser_stmt.cpp
+    third_party/reshadefx/effect_preprocessor.cpp
+    third_party/reshadefx/effect_symbol_table.cpp
 )
 
 set_source_files_properties(
     src/shell/menu_custom_tabs.mm
     src/shell/launcher_glass.mm
+    src/cloud/cloud_ui.mm
     PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "-xc++"
@@ -30,9 +44,14 @@ target_include_directories(botw_custom
         ${CMAKE_CURRENT_SOURCE_DIR}/src/camera
         ${CMAKE_CURRENT_SOURCE_DIR}/src/hud
         ${CMAKE_CURRENT_SOURCE_DIR}/src/shell
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cloud
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan
     PRIVATE
         ${R}/runtime
         ${R}/runtime/nvn
+        ${R}/runtime/nvn/vulkan
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/reshadefx
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
         ${IMGUI}
         ${IMGUI}/backends
         ${DEPS}/include
@@ -44,6 +63,8 @@ target_compile_definitions(botw_custom PRIVATE
     VK_NO_PROTOTYPES
     VK_USE_PLATFORM_ANDROID_KHR
     IMGUI_IMPL_VULKAN_USE_VOLK
+    VMA_STATIC_VULKAN_FUNCTIONS=0
+    VMA_DYNAMIC_VULKAN_FUNCTIONS=1
 )
 
 target_compile_options(botw_custom PRIVATE
@@ -51,4 +72,4 @@ target_compile_options(botw_custom PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
 )
 
-target_link_libraries(botw_custom PRIVATE SDL3 log m)
+target_link_libraries(botw_custom PUBLIC z PRIVATE SDL3 log m)

@@ -10,5 +10,7 @@
   "title_cover_min_h": 480.0,
   "loading_band_y_thresh": 350.0,
   "hud_suppressed_fade_alpha": 0.85,
+  "movie_ambient_fill": true,
+  "movie_ambient_intensity": 0.38,
   "extra_backdrop_hashes": []
 }
