@@ -7,7 +7,7 @@ extern "C" {
 #endif
 
 #ifndef RESHADE_UI_ONLY
-#include "vk.h"
+#include "vulkan/vk.h"
 #endif
 
 #ifndef RESHADE_UI_ONLY
