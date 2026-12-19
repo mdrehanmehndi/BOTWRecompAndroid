@@ -13,6 +13,7 @@
 
 extern "C" {
 #include "codemods.h"
+#include "input_bind.h"
 #include "mods.h"
 #include "settings.h"
 }
@@ -128,10 +129,7 @@ bool launcher_glass_menu_tip(float s) {
     if (ui::modal_begin("##menutip")) {
         static const char *const home[] = {"Home button", "Xbox button", "PlayStation button"};
         static const char *const pad[] = {"Minus + Plus", "View + Menu", "Create + Options"};
-        int fam = 0;
-        // bind_label_family() resolved without pulling extra input headers if not needed; declared below cleanly
-        extern "C" int bind_label_family(void);
-        fam = bind_label_family() % 3;
+        int fam = bind_label_family() % 3;
         char body[600];
 #ifdef __ANDROID__
         snprintf(body, sizeof body,
