@@ -955,6 +955,9 @@ int main(int argc, char **argv) {
     {
         /* 7a. 7:5 full-screen Inventory top header keeps clean padding (e_top - 40.0f) */
         boot(0.7875f, ASPECT_UNLOCKED);
+        float p7[64] = {0};
+        p7[ni] = 1.0f; p7[fi] = 25000.0f; p7[fvi] = orig_fovy; p7[ai] = base;
+        rt_persp_update((uint64_t)(uintptr_t)p7);
         scene = frame;
         menu = true; title = false; mock_talk = false; mock_inv46 = true; mock_inv47 = true;
         float e_top_75 = 360.0f * (1.0f / 0.7875f - 1.0f);
@@ -990,6 +993,9 @@ int main(int argc, char **argv) {
         /* 7c. 21:9 world-projected HUD widgets un-compress tx by g (canceling 1/g compression) */
         const float g219 = 1.3122f;
         boot(g219, ASPECT_UNLOCKED);
+        memset(p7, 0, sizeof p7);
+        p7[ni] = 1.0f; p7[fi] = 25000.0f; p7[fvi] = orig_fovy; p7[ai] = base;
+        rt_persp_update((uint64_t)(uintptr_t)p7);
         scene = frame;
         menu = false; title = false; mock_talk = false;
         /* Enemy HP bar at far left (~4% width, lx=-589) & right (~69% width, lx=+243) */
