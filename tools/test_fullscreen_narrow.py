@@ -964,30 +964,63 @@ int main(int argc, char **argv) {
         eqf(widescreen_hud_anchor(0.0f, 320.0f), e_top_75 - 40.0f);
         assert(widescreen_hud_anchor(0.0f, 320.0f) < e_top_75 - 30.0f);
 
-        /* 7b. Inventory (sid=46) clips ONLY left-half grid ([-538, -24]), leaving right card & > arrow unclipped */
-        pass_w = 3000; pass_h = 2120;
-        vp_sx = 1.0f; vp_sy = 1.0f; vp_ox = 0.0f; vp_oy = 0.0f;
-        g_off_layout = false;
-        st.scissor[0][0] = 0; st.scissor[0][1] = 0; st.scissor[0][2] = 3000; st.scissor[0][3] = 2120;
-        float uf_inv[140];
-        init_f_defaults(uf_inv, 16.0f / 9.0f * 0.7875f);
-        uf_inv[19] = -280.0f; uf_inv[23] = 0.0f; uf_inv[132] = 100.0f; uf_inv[133] = 100.0f;
-        st.ubuf[0][0] = (MockRange){(uint64_t)(uintptr_t)uf_inv, 0x230};
-        VkRect2D r_grid = run_scissor_blocks();
-        int want_c0 = 1500 + (int)floorf((-538.0f / 640.0f) * 1500.0f);
-        int want_c1 = 1500 + (int)ceilf((-24.0f / 640.0f) * 1500.0f);
-        assert(r_grid.offset.x == want_c0);
-        assert((int)(r_grid.offset.x + r_grid.extent.width) == want_c1);
+        /* 7b. Inventory (sid=46) clips ONLY left-half grid ([-538, -24]) on BOTH 7:5 and 21:9,
+           including peeking left slot (x=-619) and right slot (x=12), while leaving arrows,
+           fullscreen/3D Link composite quads (x=0,y=0,pw=0), and right description cards unclipped. */
+        const float test_shapes[2] = {0.7875f, 1.3122f};
+        const uint32_t test_h[2] = {2120, 1286};
+        for (int si = 0; si < 2; si++) {
+            float gs = test_shapes[si];
+            boot(gs, ASPECT_UNLOCKED);
+            memset(p7, 0, sizeof p7);
+            p7[ni] = 1.0f; p7[fi] = 25000.0f; p7[fvi] = orig_fovy; p7[ai] = base;
+            rt_persp_update((uint64_t)(uintptr_t)p7);
+            scene = frame;
+            menu = true; title = false; mock_talk = false; mock_inv46 = true; mock_inv47 = true;
+            pass_w = 3000; pass_h = test_h[si];
+            vp_sx = 1.0f; vp_sy = 1.0f; vp_ox = 0.0f; vp_oy = 0.0f;
+            g_off_layout = false;
+            st.scissor[0][0] = 0; st.scissor[0][1] = 0; st.scissor[0][2] = 3000; st.scissor[0][3] = (int)test_h[si];
+            float ui_w_px = (gs > 1.001f) ? (3000.0f / gs) : 3000.0f;
+            int want_c0 = 1500 + (int)floorf((-538.0f / 640.0f) * ui_w_px * 0.5f);
+            int want_c1 = 1500 + (int)ceilf((-24.0f / 640.0f) * ui_w_px * 0.5f);
+            float uf_inv[140];
+            init_f_defaults(uf_inv, 16.0f / 9.0f * gs);
+            st.ubuf[0][0] = (MockRange){(uint64_t)(uintptr_t)uf_inv, 0x230};
 
-        /* Right arrow quad near x=-10 stays unclipped */
-        uf_inv[19] = -10.0f; uf_inv[23] = 0.0f; uf_inv[132] = 48.0f; uf_inv[133] = 72.0f;
-        VkRect2D r_arr = run_scissor_blocks();
-        assert(r_arr.offset.x == 0 && r_arr.extent.width == 3000);
+            /* Normal grid slot (-280, 0, 90x90) -> clipped to [c0, c1] */
+            uf_inv[19] = -280.0f; uf_inv[23] = 0.0f; uf_inv[132] = 90.0f; uf_inv[133] = 90.0f;
+            VkRect2D r_grid = run_scissor_blocks();
+            assert(r_grid.offset.x == want_c0 && (int)(r_grid.offset.x + r_grid.extent.width) == want_c1);
 
-        /* Description card on right half (x=+320) stays unclipped */
-        uf_inv[19] = 320.0f; uf_inv[23] = 0.0f; uf_inv[132] = 320.0f; uf_inv[133] = 180.0f;
-        VkRect2D r_card = run_scissor_blocks();
-        assert(r_card.offset.x == 0 && r_card.extent.width == 3000);
+            /* Peeking left slot (-619, 0, 90x90) -> clipped to [c0, c1] */
+            uf_inv[19] = -619.0f; uf_inv[23] = 0.0f; uf_inv[132] = 90.0f; uf_inv[133] = 90.0f;
+            VkRect2D r_peek_l = run_scissor_blocks();
+            assert(r_peek_l.offset.x == want_c0 && (int)(r_peek_l.offset.x + r_peek_l.extent.width) == want_c1);
+
+            /* Peeking right slot (+12, 0, 90x90) -> clipped to [c0, c1] */
+            uf_inv[19] = 12.0f; uf_inv[23] = 0.0f; uf_inv[132] = 90.0f; uf_inv[133] = 90.0f;
+            VkRect2D r_peek_r = run_scissor_blocks();
+            assert(r_peek_r.offset.x == want_c0 && (int)(r_peek_r.offset.x + r_peek_r.extent.width) == want_c1);
+
+            /* Left < arrow (-565, 0, 48x72) & right > arrow (-10, 0, 48x72) -> unclipped */
+            uf_inv[19] = -565.0f; uf_inv[23] = 0.0f; uf_inv[132] = 48.0f; uf_inv[133] = 72.0f;
+            VkRect2D r_arr_l = run_scissor_blocks();
+            assert(r_arr_l.offset.x == 0 && r_arr_l.extent.width == 3000);
+            uf_inv[19] = -10.0f; uf_inv[23] = 0.0f; uf_inv[132] = 48.0f; uf_inv[133] = 72.0f;
+            VkRect2D r_arr_r = run_scissor_blocks();
+            assert(r_arr_r.offset.x == 0 && r_arr_r.extent.width == 3000);
+
+            /* Fullscreen / 3D Link composite quad (0, 0, 0x0) -> NEVER clipped */
+            uf_inv[19] = 0.0f; uf_inv[23] = 0.0f; uf_inv[132] = 0.0f; uf_inv[133] = 0.0f;
+            VkRect2D r_link = run_scissor_blocks();
+            assert(r_link.offset.x == 0 && r_link.extent.width == 3000);
+
+            /* Description card on right half (x=+320) -> unclipped */
+            uf_inv[19] = 320.0f; uf_inv[23] = 0.0f; uf_inv[132] = 320.0f; uf_inv[133] = 180.0f;
+            VkRect2D r_card = run_scissor_blocks();
+            assert(r_card.offset.x == 0 && r_card.extent.width == 3000);
+        }
         mock_inv46 = false; mock_inv47 = false;
 
         /* 7c. 21:9 world-projected HUD widgets un-compress tx by g (canceling 1/g compression) */

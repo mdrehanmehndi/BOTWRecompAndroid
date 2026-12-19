@@ -3406,14 +3406,18 @@ static VkRect2D scissor_rect(void) {
             float ly_hi = inv_grid_on ? 215.0f : 255.0f;
             if (st.ubuf[0][0].size >= 0x230 && uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0) {
                 if (inv_grid_on) {
-                    // Inventory 5-column grid lives strictly on the left half (item slots ~[-521, -39]).
+                    // Inventory 5-column grid lives strictly on the left half (item slots ~[-521, -39], peeking left ~-619).
+                    // NEVER clip fullscreen / 3D Link composite quads (x=0, y=0 or pw/ph < 8).
                     // Keep < / > arrows, Link's 3D model, status icons, and the right-side description card unclipped.
-                    bool is_inv_arrow = (uf[132] <= 80.0f && uf[133] <= 100.0f && uf[23] >= -120.0f && uf[23] <= 120.0f &&
-                                         (uf[19] < -535.0f || (uf[19] > -24.0f && uf[19] < 45.0f)));
+                    float pw = uf[132], ph = uf[133], lx = uf[19], ly = uf[23];
+                    bool is_center_zero = (fabsf(lx) < 2.0f && fabsf(ly) < 2.0f);
+                    bool is_inv_arrow = (pw >= 8.0f && pw <= 72.0f && ph >= 8.0f && ph <= 92.0f &&
+                                         ly >= -60.0f && ly <= 60.0f &&
+                                         ((lx >= -595.0f && lx <= -538.0f) || (lx >= -24.0f && lx <= 35.0f)));
                     if (is_inv_arrow)
                         comp_arrow_unclip = true;
-                    else if (uf[132] < 600.0f && uf[19] >= -590.0f && uf[19] <= 40.0f &&
-                             uf[23] >= ly_lo && uf[23] <= ly_hi)
+                    else if (!is_center_zero && pw >= 8.0f && ph >= 8.0f && pw <= 180.0f && ph <= 180.0f &&
+                             lx >= -720.0f && lx <= 40.0f && ly >= -265.0f && ly <= 170.0f)
                         inv_clip_grid = true;
                 } else {
                     bool is_arrow_quad =
@@ -3428,11 +3432,12 @@ static VkRect2D scissor_rect(void) {
             } else if (uf[15] > 1.0f && uf[0] > 0.0f) {
                 float ly_t = uf[7] / uf[15] * 360.0f;
                 float lx_t = uf[3] / uf[15] * ((g > 1.001f) ? g : 1.0f) * 640.0f;
-                if (isfinite(ly_t) && ly_t >= ly_lo && ly_t <= ly_hi) {
+                if (isfinite(ly_t)) {
                     if (inv_grid_on) {
-                        if (isfinite(lx_t) && lx_t >= -590.0f && lx_t <= 40.0f)
+                        if (isfinite(lx_t) && !(fabsf(lx_t) < 2.0f && fabsf(ly_t) < 2.0f) &&
+                            lx_t >= -720.0f && lx_t <= 40.0f && ly_t >= -265.0f && ly_t <= 170.0f)
                             inv_clip_grid = true;
-                    } else {
+                    } else if (ly_t >= ly_lo && ly_t <= ly_hi) {
                         comp_clip_554 = true;
                     }
                 }
@@ -10054,6 +10059,32 @@ static void draw_(CmdRec *r, bool indexed) {
                         LOG("[mclip] frame %llu fs %016llx rt %ux%u group %d x %.1f w15 %.2f off %d menu %d wide %d\n",
                             (unsigned long long)fr, (unsigned long long)last_hash, rt->width, rt->height,
                             (int)vk_texture_scale_group(rt), f[19], f[15], g_off_layout, framepace_in_menu(), g_wide_backdrop);
+                }
+            }
+            {   // Bounded one-shot pause backdrop diagnostic (max 15 lines total per boot, zero per-frame spam)
+                static int s_pbg_diag_n = 0;
+                extern bool framepace_paused(void), framepace_screen_active_190(int);
+                extern int dt_native_get_pause_tab(void);
+                extern float widescreen_factor(void);
+                if (s_pbg_diag_n < 15 && g_game_version >= 190 && framepace_paused() &&
+                    framepace_screen_active_190(46) && rt && vk_texture_scale_group(rt) == RS_OUT &&
+                    u->addr && u->size >= 0x230) {
+                    const float *f = (const float *)(uintptr_t)u->addr;
+                    if (f[12] == 0 && f[13] == 0 && f[14] == -1.0f && f[15] == 0) {
+                        float lx = f[19], ly = f[23], pw = f[132], ph = f[133];
+                        if (pw >= 500.0f || ph >= 400.0f || (fabsf(lx) < 2.0f && fabsf(ly) < 2.0f && pw == 0.0f)) {
+                            float cr = 0.0f, cg = 0.0f, cb = 0.0f, ca = 0.0f;
+                            if (st.ubuf[1][0].addr && st.ubuf[1][0].size >= 16) {
+                                const float *cf = (const float *)(uintptr_t)st.ubuf[1][0].addr;
+                                cr = cf[0]; cg = cf[1]; cb = cf[2]; ca = cf[3];
+                            }
+                            s_pbg_diag_n++;
+                            LOG("[pause-bg-diag] fs=%016llx tab=%d pos=(%.1f,%.1f) sz=(%.0f,%.0f) sc=(%.2f,%.2f) r11=(%.0f,%.0f) g=%.3f wb=%d off=%d cb0=(%.2f,%.2f,%.2f,%.2f)\n",
+                                (unsigned long long)last_hash, dt_native_get_pause_tab(), lx, ly, pw, ph,
+                                f[16], f[21], f[44], f[45], widescreen_factor(), g_wide_backdrop, g_off_layout,
+                                cr, cg, cb, ca);
+                        }
+                    }
                 }
             }
         }

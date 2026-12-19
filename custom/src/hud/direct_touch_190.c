@@ -1063,42 +1063,58 @@ static void eui_hide_rstick_guides_walk(uint32_t sid, uint64_t pane, uint64_t pa
     }
 }
 
-static void eui_hide_fullscreen_bg_walk(uint32_t sid, uint64_t pane, uint64_t root, int depth, int *visited, bool do_log) {
-    if (depth > 10 || *visited >= 400 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
+static uint64_t eui_parts_subroot_190(uint64_t pane);
+static int s_bg_hide_log_n = 0;
+static int s_pause_pane_diag_n = 0;
+
+static void eui_hide_fullscreen_bg_walk(uint32_t sid, uint64_t pane, uint64_t root, int depth, int *visited) {
+    if (depth > 12 || *visited >= 800 || pane < GUEST_LO || pane + 0x98 >= GUEST_HI) return;
     (*visited)++;
+    char pnm[32];
+    eui_find_pane_name(pane, pnm);
     if (pane != root) {
-        char pnm[32];
-        eui_find_pane_name(pane, pnm);
-        // Never hide null/parts containers or text; skip massive item-slot subtrees
+        // Skip massive item-slot subtrees so we always reach backdrop panes
         if (!strncmp(pnm, "Pa_Item", 7) || !strncmp(pnm, "N_Item", 6) || !strncmp(pnm, "Pa_Slot", 7) ||
             !strncmp(pnm, "Pa_Tab", 6) || !strncmp(pnm, "Pa_Icon", 7))
             return;
-        bool is_leaf_pane = (pnm[0] == 'P' && pnm[1] == '_') || (pnm[0] == 'W' && pnm[1] == '_');
-        if (is_leaf_pane) {
-            float w = *(const float *)(uintptr_t)(pane + 0x50);
-            float h = *(const float *)(uintptr_t)(pane + 0x54);
-            float m00 = *(const float *)(uintptr_t)(pane + 0x70);
-            float m01 = *(const float *)(uintptr_t)(pane + 0x74);
-            float m10 = *(const float *)(uintptr_t)(pane + 0x80);
-            float m11 = *(const float *)(uintptr_t)(pane + 0x84);
-            if (isfinite(w) && isfinite(h) && isfinite(m00) && isfinite(m01) && isfinite(m10) && isfinite(m11)) {
-                float aw = fabsf(w) * hypotf(m00, m01);
-                float ah = fabsf(h) * hypotf(m10, m11);
-                bool bg_name = (strstr(pnm, "BG") || strstr(pnm, "Bg") || strstr(pnm, "Base") || strstr(pnm, "Paper"));
-                if ((aw >= 1000.0f && ah >= 540.0f) || (sid == 47 && aw >= 600.0f && ah >= 400.0f && bg_name)) {
-                    uint8_t *fl = (uint8_t *)(uintptr_t)(pane + 0x58);
-                    uint8_t *al = (uint8_t *)(uintptr_t)(pane + 0x59);
-                    uint8_t *ga = (uint8_t *)(uintptr_t)(pane + 0x5a);
-                    if ((*fl & 1u) != 0 || *al != 0 || *ga != 0) {
-                        *fl &= (uint8_t)~1u;
-                        *al = 0;
-                        *ga = 0;
-                        if (do_log)
-                            LOG("[bg-hide] sid=%u name=%s pane=%llx wh=(%.0f,%.0f) gwh=(%.0f,%.0f)\n",
-                                sid, pnm, (unsigned long long)pane, w, h, aw, ah);
+        float w = *(const float *)(uintptr_t)(pane + 0x50);
+        float h = *(const float *)(uintptr_t)(pane + 0x54);
+        float m00 = *(const float *)(uintptr_t)(pane + 0x70);
+        float m01 = *(const float *)(uintptr_t)(pane + 0x74);
+        float m10 = *(const float *)(uintptr_t)(pane + 0x80);
+        float m11 = *(const float *)(uintptr_t)(pane + 0x84);
+        bool dims_ok = isfinite(w) && isfinite(h) && isfinite(m00) && isfinite(m01) && isfinite(m10) && isfinite(m11);
+        float aw = dims_ok ? fabsf(w) * hypotf(m00, m01) : 0.0f;
+        float ah = dims_ok ? fabsf(h) * hypotf(m10, m11) : 0.0f;
+        bool bg_name = (strstr(pnm, "BG") || strstr(pnm, "Bg") || strstr(pnm, "Base") ||
+                        strstr(pnm, "Paper") || strstr(pnm, "White") || strstr(pnm, "Cream"));
+        bool is_container = (pnm[0] == 'N' && pnm[1] == '_') || (pnm[0] == 'T' && pnm[1] == '_') ||
+                            (pnm[0] == 'P' && pnm[1] == 'a' && pnm[2] == '_');
+        uint8_t *fl = (uint8_t *)(uintptr_t)(pane + 0x58);
+        uint8_t *al = (uint8_t *)(uintptr_t)(pane + 0x59);
+        uint8_t *ga = (uint8_t *)(uintptr_t)(pane + 0x5a);
+        if (dims_ok && !is_container && s_pause_pane_diag_n < 15 &&
+            ((aw >= 500.0f && ah >= 300.0f) || (bg_name && aw >= 300.0f && ah >= 200.0f)) &&
+            ((*fl & 1u) != 0 && *al > 0)) {
+            s_pause_pane_diag_n++;
+            LOG("[pause-pane-diag] sid=%u name=%s pane=%llx wh=(%.0f,%.0f) gwh=(%.0f,%.0f) fl=%u al=%u ga=%u\n",
+                sid, pnm, (unsigned long long)pane, w, h, aw, ah, *fl, *al, *ga);
+        }
+        bool can_hide_type = (pnm[0] == 'P' && pnm[1] == '_') || (pnm[0] == 'W' && pnm[1] == '_') ||
+                             (!is_container && bg_name);
+        if (dims_ok && can_hide_type && (sid == 46 || sid == 47)) {
+            if ((aw >= 1000.0f && ah >= 540.0f) || (sid == 47 && aw >= 600.0f && ah >= 400.0f && bg_name)) {
+                if ((*fl & 1u) != 0 || *al != 0 || *ga != 0) {
+                    *fl &= (uint8_t)~1u;
+                    *al = 0;
+                    *ga = 0;
+                    if (s_bg_hide_log_n < 20) {
+                        s_bg_hide_log_n++;
+                        LOG("[bg-hide] sid=%u name=%s pane=%llx wh=(%.0f,%.0f) gwh=(%.0f,%.0f)\n",
+                            sid, pnm, (unsigned long long)pane, w, h, aw, ah);
                     }
-                    return;
                 }
+                return;
             }
         }
     }
@@ -1106,24 +1122,28 @@ static void eui_hide_fullscreen_bg_walk(uint32_t sid, uint64_t pane, uint64_t ro
     uint64_t link = *(const uint64_t *)(uintptr_t)(pane + 0x28);
     for (int i = 0; i < 64 && link && link != sent; i++) {
         if (link < GUEST_LO + 8 || link + 0x10 >= GUEST_HI) break;
-        eui_hide_fullscreen_bg_walk(sid, link - 0x08, root, depth + 1, visited, do_log);
+        eui_hide_fullscreen_bg_walk(sid, link - 0x08, root, depth + 1, visited);
         link = *(const uint64_t *)(uintptr_t)(link + 0x08);
+    }
+    // Also descend into Pa_* Parts sub-layouts in case the cream-white pane lives inside a Parts layout
+    if (pnm[0] == 'P' && pnm[1] == 'a' && pnm[2] == '_') {
+        uint64_t sub_root = eui_parts_subroot_190(pane);
+        if (sub_root && sub_root != pane && sub_root != root) {
+            eui_hide_fullscreen_bg_walk(sid, sub_root, root, depth + 1, visited);
+        }
     }
 }
 
 static void eui_strip_pause_white_bg_scr(uint32_t sid, uint64_t scr) {
-    if ((sid != 46 && sid != 47) || scr < GUEST_LO || scr + 0x100 >= GUEST_HI) return;
+    if ((sid != 29 && sid != 46 && sid != 47) || scr < GUEST_LO || scr + 0x100 >= GUEST_HI) return;
     uint8_t st = *(const uint8_t *)(uintptr_t)(scr + 0xfe);
     if (st != 1 && st != 2) return;
     uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
     if (lyt < GUEST_LO || lyt + 0x20 >= GUEST_HI) return;
     uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
     if (root < GUEST_LO || root + 0x98 >= GUEST_HI) return;
-    bool do_log = true;
-    for (int i = 0; i < g_bg_logged_n; i++) if (g_bg_logged_scrs[i] == scr) { do_log = false; break; }
-    if (do_log && g_bg_logged_n < 8) g_bg_logged_scrs[g_bg_logged_n++] = scr;
     int visited = 0;
-    eui_hide_fullscreen_bg_walk(sid, root, root, 0, &visited, do_log);
+    eui_hide_fullscreen_bg_walk(sid, root, root, 0, &visited);
 }
 
 static void eui_strip_pause_white_bg(void) {
@@ -1136,8 +1156,8 @@ static void eui_strip_pause_white_bg(void) {
     uint32_t cnt = *(const uint32_t *)(uintptr_t)(sm + 0x28);
     uint64_t arr = *(const uint64_t *)(uintptr_t)(sm + 0x30);
     if (cnt <= 47 || arr < GUEST_LO || arr + 48 * 8ull >= GUEST_HI) return;
-    const uint32_t sids[2] = {47, 46};
-    for (int k = 0; k < 2; k++) {
+    const uint32_t sids[3] = {29, 47, 46};
+    for (int k = 0; k < 3; k++) {
         uint64_t scr = *(const uint64_t *)(uintptr_t)(arr + sids[k] * 8ull);
         eui_strip_pause_white_bg_scr(sids[k], scr);
     }
@@ -3221,6 +3241,7 @@ int dt190_fix_sc_draw(Cpu *c) {
     eui_apply_stamina_clearance_190(scr, sid);
     bool want_s30 = native_want_sid30_sheikah_bg_190();
     if (sid == 29) {
+        eui_strip_pause_white_bg_scr(sid, scr);
         uint64_t lyt = *(const uint64_t *)(uintptr_t)(scr + 0x30);
         if (lyt >= GUEST_LO && lyt + 0x20 < GUEST_HI) {
             uint64_t root = *(const uint64_t *)(uintptr_t)(lyt + 0x18);
@@ -3506,6 +3527,8 @@ void dt190_reset(void) {
     g_eui_rel_done_frame = 0;
     g_eui_logged_n = 0;
     g_bg_logged_n = 0;
+    s_bg_hide_log_n = 0;
+    s_pause_pane_diag_n = 0;
     g_rguide_logged_n = 0;
     g_link_yaw_saved = false;
     g_link_yaw_orig0 = 0.0f;
