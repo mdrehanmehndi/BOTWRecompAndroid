@@ -51,6 +51,7 @@ target_include_directories(botw_custom
         ${R}/runtime/nvn
         ${R}/runtime/nvn/vulkan
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/reshadefx
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/reshadefx/spirv
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
         ${IMGUI}
         ${IMGUI}/backends
