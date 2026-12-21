@@ -148,7 +148,7 @@ static void fill_dispatch(WlVkDispatch *d) {
     d->instance = g_vk.inst;
     d->phys_dev = g_vk.phys;
     d->device = g_vk.dev;
-    d->graphics_qf = g_vk.qf;
+    d->graphics_qf = g_vk.qfam;
 
 #define F4I(n) d->n = (PFN_vk##n)vkGetInstanceProcAddr(g_vk.inst, "vk" #n)
 #define F4D(n) d->n = (PFN_vk##n)vkGetDeviceProcAddr(g_vk.dev, "vk" #n)
