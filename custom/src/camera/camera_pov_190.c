@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "custom_settings.h"
+#include "fsr4_bridge.h"
 #include "hle.h"
 
 extern int g_game_version;
@@ -580,6 +581,7 @@ bool cam_pov_190_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_
     }
     if (is_mgr_cam) {
         uint64_t sf_snap = vk_scene_frame();
+        fsr4_bridge_push_cpu_view(sf_snap, mat);
         pthread_mutex_lock(&g_cam_state_mu);
         memcpy(g_cam_state.view_mat, mat, sizeof mat);
         if (have_link) memcpy(g_cam_state.link_pos, link_pos, sizeof link_pos);

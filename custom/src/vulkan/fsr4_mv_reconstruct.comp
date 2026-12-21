@@ -1,0 +1,92 @@
+#version 450
+// Phase 1 FSR 4 Bridge: Camera-Reconstructed Motion Vectors + Reactive / Disocclusion Mask
+// Exact Winlator-NeuralScale / fsr4npu / SGSR 2 contract:
+//   - Input depth: full-res reversed-Z (near = 1.0, far = 0.0) matching RS_SCENE active viewport
+//   - Output motion: R16G16_SFLOAT in render-space PIXELS (prev_uv - curr_uv) * vec2(render_w, render_h)
+//       (matches WLFSR4_FLAG_DISPLAY_RES_MV = 0, mv_scale = (1.0, 1.0) in fsr412_lite.c and sgsr2_convert.comp)
+//       - Static camera => (0.0, 0.0)
+//       - Camera pans RIGHT => world shifts LEFT on screen => prev_uv.x > curr_uv.x => +X positive
+//   - Output reactive: R8_UNORM in [0..1] (high depth-gradient silhouettes + sky/far plane)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uDepth;
+layout(set = 0, binding = 1, rg16f) writeonly uniform image2D uMotionOut;
+layout(set = 0, binding = 2, r8)    writeonly uniform image2D uReactiveOut;
+
+layout(std140, set = 0, binding = 3) uniform BridgeParams {
+    mat4  currToPrev;     // unjittered_VP_prev * inv(unjittered_VP_curr) (double-computed on CPU)
+    vec2  renderSize;     // active DRS render (w, h)
+    vec2  depthAllocSize; // backing full-res depth texture allocation (w, h)
+    vec2  uvScale;        // renderSize / colorAllocSize (DRS subrect scale)
+    vec2  invRenderSize;  // 1.0 / renderSize
+    float nearZ;
+    float farZ;
+    uint  flags;          // bit0: reset, bit1: reversed_z, bit2: upside_down
+    uint  pad0;
+} p;
+
+float sampleRawDepth(ivec2 px, ivec2 maxPx) {
+    ivec2 q = clamp(px, ivec2(0), maxPx);
+    return texelFetch(uDepth, q, 0).r;
+}
+
+float linearizeDepth(float rawZ) {
+    float n = max(p.nearZ, 0.01);
+    float f = max(p.farZ, n + 1.0);
+    if ((p.flags & 2u) != 0u) {
+        // Reversed-Z: rawZ = 1 at near, 0 at far
+        return (n * f) / max(n + rawZ * (f - n), 1e-6);
+    } else {
+        // Standard-Z: rawZ = 0 at near, 1 at far
+        return (n * f) / max(f - rawZ * (f - n), 1e-6);
+    }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int rw = int(p.renderSize.x);
+    int rh = int(p.renderSize.y);
+    if (gid.x >= rw || gid.y >= rh) return;
+
+    ivec2 dAlloc = ivec2(p.depthAllocSize);
+    ivec2 dMax = max(dAlloc - ivec2(1), ivec2(0));
+    ivec2 dPx = clamp(ivec2((vec2(gid) + 0.5) * p.invRenderSize * p.renderSize), ivec2(0), dMax);
+    if ((p.flags & 4u) != 0u) {
+        dPx.y = clamp(rh - 1 - dPx.y, 0, dMax.y);
+    }
+
+    float rawD = sampleRawDepth(dPx, dMax);
+    bool revZ = (p.flags & 2u) != 0u;
+    bool isSky = revZ ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+
+    // Reactive / disocclusion mask: sky + high relative depth-gradient silhouettes
+    float linC = linearizeDepth(rawD);
+    ivec2 offX = ivec2(1, 0);
+    ivec2 offY = ivec2(0, 1);
+    float dL = linearizeDepth(sampleRawDepth(dPx - offX, dMax));
+    float dR = linearizeDepth(sampleRawDepth(dPx + offX, dMax));
+    float dU = linearizeDepth(sampleRawDepth(dPx - offY, dMax));
+    float dD = linearizeDepth(sampleRawDepth(dPx + offY, dMax));
+    float maxDiff = max(max(abs(dL - linC), abs(dR - linC)), max(abs(dU - linC), abs(dD - linC)));
+    float relGrad = maxDiff / max(linC, 0.25);
+    float silMask = smoothstep(0.03, 0.16, relGrad);
+    float reactive = isSky ? 0.75 : clamp(silMask, 0.0, 1.0);
+
+    vec2 mvPx = vec2(0.0);
+    if ((p.flags & 1u) == 0u) {
+        vec2 currUv = (vec2(gid) + 0.5) * p.invRenderSize;
+        vec2 ndcXY = currUv * 2.0 - 1.0;
+        float reprojZ = isSky ? (revZ ? 1e-5 : (1.0 - 1e-5)) : rawD;
+        vec4 prevClip = p.currToPrev * vec4(ndcXY, reprojZ, 1.0);
+        if (abs(prevClip.w) > 1e-6) {
+            vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+            vec2 velUv = prevUv - currUv;
+            if (!any(isnan(velUv)) && !any(isinf(velUv)) && all(lessThan(abs(velUv), vec2(4.0)))) {
+                mvPx = velUv * p.renderSize;
+            }
+        }
+    }
+
+    imageStore(uMotionOut, gid, vec4(mvPx, 0.0, 0.0));
+    imageStore(uReactiveOut, gid, vec4(reactive, 0.0, 0.0, 0.0));
+}

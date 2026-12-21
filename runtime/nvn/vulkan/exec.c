@@ -34,6 +34,8 @@
 #include "shader_meta_cache.h"
 #include "aspect_7_5_eui.h"
 #include "vk.h"
+#define FSR4_BRIDGE_VULKAN 1
+#include "fsr4_bridge.h"
 #include "gp_attachments.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
@@ -2911,6 +2913,7 @@ static void begin_pass(void) {
     vk_end_pass();
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
+        fsr4_bridge_note_scene_pass(st.rt.color[0], st.rt.depth, st.viewport[0][2], st.viewport[0][3], g_scene_frame);
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") != NULL;
@@ -6036,6 +6039,18 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
         if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
     }
+    if (stage == 0 && idx == 0 && size >= 0x100 && st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] &&
+        vk_texture_scale_group(st.rt.color[0]) == RS_SCENE && fsr4_bridge_is_enabled()) {
+        float patched_proj[16];
+        uint32_t p_off = 0;
+        if (fsr4_bridge_maybe_patch_gbuf_ubo((const float *)(uintptr_t)r.addr, size, g_scene_frame,
+                                             true, patched_proj, &p_off) &&
+            (uint64_t)p_off + 64 <= size) {
+            VkSpan c = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
+            memcpy((uint8_t *)c.ptr + p_off, patched_proj, sizeof patched_proj);
+            return ubo_span(c, size);
+        }
+    }
 #ifdef __ANDROID__
     {
         VkDescriptorBufferInfo d;
@@ -8603,6 +8618,21 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     if (h && st.spool && tsc < (uint32_t)st.spool->count) {
         NvnSamplerDesc *sd = &((NvnSamplerDesc *)st.spool->entries)[tsc];
         smp = st_->shadow ? vk_sampler(sd) : vk_sampler_plain(sd);
+        if (stage == 1 && !st_->shadow && !sd->compare_mode &&
+            (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY) &&
+            h && st.tpool && tic < (uint32_t)st.tpool->count) {
+            float bias = fsr4_bridge_active_mip_lod_bias();
+            if (bias < -0.005f) {
+                NvnTexEntry *te = &((NvnTexEntry *)st.tpool->entries)[tic];
+                NvnTexture *rt0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+                if (te->tex && te->tex->levels > 1 && rt0 && vk_texture_scale_group(rt0) != RS_OUT) {
+                    TexBackend *tb = (TexBackend *)te->tex->backend;
+                    if (tb && !tb->gpu_owned && tb->rs_group == RS_NONE && tb->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+                        smp = vk_sampler_lod_bias(sd, false, bias);
+                    }
+                }
+            }
+        }
     }
     {   // (diagnosis) LARECOMP_VS_NEAREST=1: the vertex stage's textures through a nearest, clamped sampler - the terrain
         // reads its heights there, and a seam between two tiles that closes with it comes from the filtering
@@ -11480,7 +11510,7 @@ static int scale_filter_now(void) { return AB("sfilter") == 1 ? SCALE_FILTER_BIL
 static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, uint32_t *iw_out, uint32_t *ih_out) {
     VkImageView v = raw_view(b);
     *iw_out = b->width, *ih_out = b->height;
-    bool smaa = g_settings.antialias == AA_SMAA, fxaa = g_settings.antialias == AA_FXAA;
+    bool smaa = g_settings.antialias == AA_SMAA, fxaa = g_settings.antialias == AA_FXAA && !fsr4_bridge_bypass_fxaa();
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
@@ -11583,7 +11613,8 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     int mode = g_settings.upscaler;
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
-    if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+    bool fsr4_on = fsr4_bridge_is_enabled();
+    if (!fsr4_on && (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1))) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -11599,6 +11630,24 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         if (!t || t->target != 1 || vk_texture_scale_group(t) != RS_SCENE || t->width * 2 < vp[2] || t->height * 2 < vp[3]) continue;
         TexBackend *b = vk_tex(t, false);
         if (!b->image || b->layers != 1 || b->samples != 1 || b->depth != 1 || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) continue;
+        if (fsr4_on) {
+            vk_end_pass();
+            VkCommandBuffer fcb = vk_cmd();
+            TexBackend *ov_img = NULL;
+            VkImageView ov_view = VK_NULL_HANDLE;
+            float ov_sx = 1.0f, ov_sy = 1.0f;
+            bool ov = fsr4_bridge_on_scene_composite(fcb, t, b, ow, oh, &ov_img, &ov_view, &ov_sx, &ov_sy);
+            ss_forget();
+            if (ov && ov_img && ov_view) {
+                scene_up.t = t;
+                scene_up.img = ov_img;
+                scene_up.view = ov_view;
+                scene_up.sx = ov_sx;
+                scene_up.sy = ov_sy;
+                return;
+            }
+            if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
+        }
         if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);

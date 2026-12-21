@@ -63,6 +63,12 @@ typedef struct {
     bool gfx_depth_upside_down;
     float gfx_depth_far;
     bool gfx_depth_debug;
+
+    // FSR 4 Bridge (Phase 1) — ALL defaults OFF
+    bool fsr4_bridge_enable;
+    bool fsr4_jitter_enable;
+    int  fsr4_mip_lod_bias;
+    int  fsr4_debug_view;
 } CustomSettings;
 
 const CustomSettings *custom_settings_get(void);

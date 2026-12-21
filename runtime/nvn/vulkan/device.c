@@ -744,9 +744,14 @@ static void create_device(void) {
     if (g_vk.mem_dmabuf) ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
     // (which ways this driver could export memory at all: a report from a Mali or an Xclipse says what to try next -
     // the option did nothing on a Mali-G720 r49p1 with no word in the log, #249)
+    g_vk.ahb_ext_avail = has_ext(ep, ne, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+    {
+        extern void fsr4_bridge_note_ahb_ext(bool available);
+        fsr4_bridge_note_ahb_ext(g_vk.ahb_ext_avail);
+    }
     LOG("[vk-cap] memory export: fd %s, dma-buf %s, Android hardware buffer %s, placed maps %s, host import %s\n",
         g_vk.mem_fd ? "yes" : "no", has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ? "yes" : "no",
-        has_ext(ep, ne, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) ? "yes" : "no",
+        g_vk.ahb_ext_avail ? "yes" : "no",
         has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) ? "yes" : "no",
         has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) ? "yes" : "no");
     // the guest heap as GPU memory mapped at its own address (exec.c vk_heap_place; Turnip has it)
@@ -1452,6 +1457,10 @@ static void create_swapchain(void) {
     prerot_release();
 #endif
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
+    {
+        extern void fsr4_bridge_on_swapchain_resize(void);
+        fsr4_bridge_on_swapchain_resize();
+    }
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
 #ifdef __ANDROID__

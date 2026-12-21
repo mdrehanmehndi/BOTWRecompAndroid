@@ -2508,10 +2508,27 @@ VkSampler vk_sampler_nearest(NvnSamplerDesc *d, bool compare) {
 }
 
 static bool g_force_nearest;  // (make_sampler_nearest)
+static float g_extra_lod_bias;  // (vk_sampler_lod_bias: safe 3D-only negative mipLodBias)
 static VkSampler make_sampler_nearest(const NvnSamplerDesc *d, bool compare) {
     g_force_nearest = true;
     VkSampler s = make_sampler(d, compare);
     g_force_nearest = false;
+    return s;
+}
+
+VkSampler vk_sampler_lod_bias(NvnSamplerDesc *d, bool compare, float bias) {
+    if (compare && d->compare_mode) return vk_sampler(d);
+    if (d->min_filter <= 1 || !isfinite(bias) || bias >= -0.005f) return compare ? vk_sampler(d) : vk_sampler_plain(d);
+    if (bias < -2.0f) bias = -2.0f;
+    int bq = (int)lroundf(bias * 100.0f);
+    static struct { const NvnSamplerDesc *d; int bq; VkSampler s; } tab[256];
+    static int n, next;
+    for (int i = 0; i < n; i++) if (tab[i].d == d && tab[i].bq == bq) return tab[i].s;
+    g_extra_lod_bias = (float)bq / 100.0f;
+    VkSampler s = make_sampler(d, false);
+    g_extra_lod_bias = 0.0f;
+    int i = n < 256 ? n++ : next++ % 256;
+    tab[i].d = d; tab[i].bq = bq; tab[i].s = s;
     return s;
 }
 
@@ -2543,7 +2560,7 @@ static VkSampler make_sampler(const NvnSamplerDesc *d, bool compare) {
     si.maxLod = d->lod_max > 1000 ? VK_LOD_CLAMP_NONE : d->lod_max;
     if (mf <= 1) si.maxLod = si.minLod + 0.25f;  // not mipmapped: stay on the base level
     if (si.maxLod < si.minLod) si.maxLod = si.minLod;
-    si.mipLodBias = d->lod_bias;
+    si.mipLodBias = d->lod_bias + ((mf > 1 && !(d->compare_mode && compare)) ? g_extra_lod_bias : 0.0f);
     if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
     static float lodmin = -1;
     if (lodmin < 0) lodmin = getenv("LARECOMP_LOD_MIN") ? (float)atof(getenv("LARECOMP_LOD_MIN")) : 0;

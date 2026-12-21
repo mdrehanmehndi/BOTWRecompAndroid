@@ -968,6 +968,7 @@ static void tab_display(void) {
                "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
                "blends only along them, so textures stay sharp. FXAA: a single, cheaper pass that also softens the image "
                "a little. Most useful at a lower internal resolution.");
+    custom_menu_draw_fsr4_section();
     opt_section("Color");
     {   // (rounded to the step: a slider's float must come back to exactly 1 for the pass to be skipped)
         float sat = g_settings.color_saturation, con = g_settings.color_contrast, bri = g_settings.color_brightness;

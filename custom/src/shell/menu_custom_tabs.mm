@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include "custom_settings.h"
+#include "fsr4_bridge.h"
 extern "C" {
 #include "settings.h"
 }
@@ -136,6 +137,43 @@ void custom_menu_draw_camera_pov_section(void) {
                    "Bow Aim, Dynamic Motion FOV, and Cutscene Camera back to vanilla.",
                    "Reset")) {
         custom_settings_camera_reset_defaults();
+        custom_settings_save();
+    }
+}
+
+void custom_menu_draw_fsr4_section(void) {
+    CustomSettings *cs = custom_settings_get_mut();
+    opt_section("FSR 4 Bridge (Phase 1)");
+
+    if (opt_toggle("FSR 4 Input Bridge", &cs->fsr4_bridge_enable, false,
+                   "Captures pre-HUD full-resolution 3D color & reversed-Z depth, synchronizes frame-locked camera matrices, "
+                   "and reconstructs R16G16F motion vectors + R8 reactive mask for Phase 2 FSR 4.1.2 Lite NPU / SGSR 2. "
+                   "Default OFF (zero overhead when disabled).")) {
+        custom_settings_save();
+    }
+    if (!cs->fsr4_bridge_enable) opt_disable_next();
+    if (opt_toggle("Sub-Pixel Halton (2,3) Jitter", &cs->fsr4_jitter_enable, false,
+                   "Applies shadow-safe 32-phase Halton (2,3) sub-pixel jitter ([-0.5, +0.5] px) strictly to the G-buffer "
+                   "vertex UBO copy during gameplay (untouched in shadows, UI, menus, and map). Also bypasses runtime FXAA "
+                   "so sub-pixel detail is preserved for temporal reconstruction.")) {
+        custom_settings_save();
+    }
+    static const char *const mip_opts[FSR4_MIP_BIAS_COUNT] = {
+        "Off (0.0)", "Auto", "-0.50", "-0.75", "-1.00", "-1.25", "-1.40"
+    };
+    if (!cs->fsr4_bridge_enable) opt_disable_next();
+    if (opt_choice("3D Texture mipLodBias", &cs->fsr4_mip_lod_bias, mip_opts, FSR4_MIP_BIAS_COUNT, FSR4_MIP_BIAS_OFF,
+                   "Negative mip LOD bias applied ONLY to mipmapped 2D 3D-asset color samplers (never shadow comparison, "
+                   "UI, font, RS_OUT, or render-target samplers). Auto scales toward 2.0x via clamp(log2(scale / 2.0), -1.5, 0.0).")) {
+        custom_settings_save();
+    }
+    static const char *const dbg_opts[FSR4_DBG_COUNT] = {
+        "Off", "Motion Vectors", "Linear Depth", "Reactive Mask", "Jitter Delta"
+    };
+    if (!cs->fsr4_bridge_enable) opt_disable_next();
+    if (opt_choice("Bridge Debug View", &cs->fsr4_debug_view, dbg_opts, FSR4_DBG_COUNT, FSR4_DBG_OFF,
+                   "Visualizes Phase 1 inputs over the 3D scene BEFORE the 2D HUD (Hearts, Stamina, Minimap, and Touch "
+                   "controls stay crisp on top). Motion Vectors: static = pure black, pan right = red, pan left = green.")) {
         custom_settings_save();
     }
 }

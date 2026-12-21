@@ -1006,6 +1006,10 @@ static WidescreenConfig g_ws_cfg_test = {
     .hud_suppressed_fade_alpha = 0.18f,
 };
 const WidescreenConfig *config_widescreen(void) { return &g_ws_cfg_test; }
+void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]) { (void)scene_frame; (void)view_3x4; }
+void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z, float tan_half_y, float aspect) {
+    (void)scene_frame; (void)near_z; (void)far_z; (void)tan_half_y; (void)aspect;
+}
 '''
 
     ws_src = (ROOT / 'runtime/hle/widescreen.c').read_text(encoding='utf-8')
@@ -1130,6 +1134,133 @@ const WidescreenConfig *config_widescreen(void) { return &g_ws_cfg_test; }
             for wt in ('-0.5', '0.5', '0.5625', '0.75', '0.996', '1.25', 'inf'):
                 subprocess.run(cmd + ['--wide-test', wt], check=True)
             print('PASS: --wide-test -0.5, 0.5, 0.5625, 0.75, 0.996, 1.25, inf')
+            run_fsr4_bridge_tests(compiler)
+
+def run_fsr4_bridge_tests(compiler):
+    br_hdr = (ROOT / 'custom/src/vulkan/fsr4_bridge.h').read_text(encoding='utf-8')
+    br_hdr = re.sub(r'^#pragma once\s*$', '', br_hdr, flags=re.M)
+    br_hdr = re.sub(r'^#include\s+[<"].+[>"]\s*$', '', br_hdr, flags=re.M)
+    br_cpp = (ROOT / 'custom/src/vulkan/fsr4_bridge.cpp').read_text(encoding='utf-8')
+    s0 = br_cpp.index('// Pure Math & Policy Helpers')
+    s1 = br_cpp.index('// Runtime Settings Queries')
+    br_math = br_cpp[s0:s1]
+    test_src = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+''' + br_hdr + '\n' + br_math + r'''
+static void make_yaw_view(double yaw_right_rad, double tx, double ty, double tz, double out[16]) {
+    /* Right-handed (+X right, +Y up, -Z forward): rotating camera RIGHT by +yaw_right_rad
+       moves world points LEFT in view space (vx = c*wx + s*wz), so V uses R_y(+yaw_right_rad)
+       with row0 = (c, 0, s), row2 = (-s, 0, c). */
+    double c = cos(yaw_right_rad), s = sin(yaw_right_rad);
+    float v34[12] = {
+        (float)c,   0.0f, (float)s, (float)tx,
+        0.0f,       1.0f, 0.0f,     (float)ty,
+        (float)-s,  0.0f, (float)c, (float)tz,
+    };
+    fsr4_bridge_view34_to_col44(v34, out);
+}
+
+int main(void) {
+    /* 1. 32-phase Halton (2,3) jitter bounds, uniqueness & menu/title/map disable */
+    float jx0, jy0, nx0, ny0;
+    fsr4_bridge_compute_jitter(0, 1600, 900, false, &jx0, &jy0, &nx0, &ny0);
+    assert(jx0 == 0.0f && jy0 == 0.0f && nx0 == 0.0f && ny0 == 0.0f);
+
+    float seen_x[32], seen_y[32];
+    for (uint32_t i = 0; i < 32; i++) {
+        float jx, jy, nx, ny;
+        fsr4_bridge_compute_jitter(i, 1600, 900, true, &jx, &jy, &nx, &ny);
+        assert(jx >= -0.5f && jx <= 0.5f);
+        assert(jy >= -0.5f && jy <= 0.5f);
+        assert(fabsf(nx - (2.0f * jx / 1600.0f)) < 1e-7f);
+        assert(fabsf(ny - (2.0f * jy / 900.0f)) < 1e-7f);
+        seen_x[i] = jx;
+        seen_y[i] = jy;
+        for (uint32_t j = 0; j < i; j++) {
+            assert(fabsf(seen_x[i] - seen_x[j]) > 1e-5f || fabsf(seen_y[i] - seen_y[j]) > 1e-5f);
+        }
+    }
+    /* Verify unjittered_proj preservation: build_proj_revz keeps P[2][0] == P[2][1] == 0 */
+    double proj[16];
+    fsr4_bridge_build_proj_revz(1.0f, 25000.0f, tanf(0.5f * 50.0f * 3.14159265f / 180.0f), 16.0f / 9.0f, false, proj);
+    assert(proj[8] == 0.0 && proj[9] == 0.0);
+
+    /* 2. Reprojection sanity: static camera -> (0,0), pan right -> +X, pan left -> -X, DRS scale */
+    double v_prev[16], v_curr[16], vp_prev[16], vp_curr[16], inv_curr[16], c2p[16];
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_prev);
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
+    fsr4_bridge_mat4_mul_d(proj, v_prev, vp_prev);
+    fsr4_bridge_mat4_mul_d(proj, v_curr, vp_curr);
+    assert(fsr4_bridge_mat4_inv_d(vp_curr, inv_curr));
+    fsr4_bridge_mat4_mul_d(vp_prev, inv_curr, c2p);
+    float mvx, mvy;
+    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1600, 900, &mvx, &mvy);
+    assert(fabsf(mvx) < 1e-4f && fabsf(mvy) < 1e-4f);
+
+    /* Camera pans RIGHT (yaw rotates right around +Y => view rotates +yaw => world moves LEFT => prev_uv > curr_uv => +X MV) */
+    make_yaw_view(0.02, 0.0, 0.0, 0.0, v_curr);
+    fsr4_bridge_mat4_mul_d(proj, v_curr, vp_curr);
+    assert(fsr4_bridge_mat4_inv_d(vp_curr, inv_curr));
+    fsr4_bridge_mat4_mul_d(vp_prev, inv_curr, c2p);
+    float mvx_r, mvy_r;
+    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1600, 900, &mvx_r, &mvy_r);
+    assert(mvx_r > 5.0f && fabsf(mvy_r) < 0.25f);
+
+    /* DRS subrect scaling: same angular delta at 1200x675 (0.75x) scales pixel MV by exactly 0.75x */
+    float mvx_drs, mvy_drs;
+    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1200, 675, &mvx_drs, &mvy_drs);
+    assert(fabsf(mvx_drs - mvx_r * 0.75f) < 1e-3f);
+
+    /* Pan LEFT => negative -X MV matching fsr4npu/SGSR2 convention */
+    make_yaw_view(-0.02, 0.0, 0.0, 0.0, v_curr);
+    fsr4_bridge_mat4_mul_d(proj, v_curr, vp_curr);
+    assert(fsr4_bridge_mat4_inv_d(vp_curr, inv_curr));
+    fsr4_bridge_mat4_mul_d(vp_prev, inv_curr, c2p);
+    float mvx_l, mvy_l;
+    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1600, 900, &mvx_l, &mvy_l);
+    assert(mvx_l < -5.0f && fabsf(mvx_l + mvx_r) < 0.2f);
+
+    /* 3. Camera-cut / reset detection */
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
+    assert(!fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, false));
+    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, false, false));
+    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, true));
+    /* Teleport > 25m */
+    make_yaw_view(0.0, 40.0, 0.0, 0.0, v_curr);
+    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, false));
+    /* Sudden rotation > 35 deg */
+    make_yaw_view(1.0, 0.0, 0.0, 0.0, v_curr);
+    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, false));
+    /* Sudden aspect jump */
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
+    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1200, 900, true, false));
+
+    /* 4. Auto mipLodBias calculation for 0.75x, 1.0x, 1.5x, 2.0x */
+    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_OFF, 0.75f) - 0.0f) < 1e-6f);
+    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 0.75f) - log2f(0.75f / 2.0f)) < 1e-5f);
+    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 1.00f) - (-1.0f)) < 1e-5f);
+    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 1.50f) - log2f(1.50f / 2.0f)) < 1e-5f);
+    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 2.00f) - 0.0f) < 1e-5f);
+    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 0.25f) - (-1.5f)) < 1e-5f);
+    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_M125, 1.00f) - (-1.25f)) < 1e-6f);
+
+    printf("PASS: fsr4_bridge host unit tests (Halton32, reprojection, DRS, cuts, mipLodBias)\n");
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='fsr4-bridge-test-') as directory:
+        binary = Path(directory) / 'test'
+        subprocess.run(
+            compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-lm', '-o', str(binary)],
+            input=test_src.encode('utf-8'),
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)
 
 if __name__ == '__main__':
     main()

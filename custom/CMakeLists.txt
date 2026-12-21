@@ -14,6 +14,7 @@ add_library(botw_custom STATIC
     src/camera/camera_pov_190.c
     src/hud/direct_touch_190.c
     src/hud/custom_hud.cpp
+    src/vulkan/fsr4_bridge.cpp
 )
 
 set_source_files_properties(
@@ -30,6 +31,7 @@ target_include_directories(botw_custom
         ${CMAKE_CURRENT_SOURCE_DIR}/src/camera
         ${CMAKE_CURRENT_SOURCE_DIR}/src/hud
         ${CMAKE_CURRENT_SOURCE_DIR}/src/shell
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan
     PRIVATE
         ${R}/runtime
         ${R}/runtime/nvn

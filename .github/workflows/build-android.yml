@@ -2,7 +2,7 @@ name: Build Android APK (Modular v0.8.2)
 
 on:
   push:
-    branches: ["modular-v082"]
+    branches: ["modular-v082", "feat/fsr4-npu"]
   workflow_dispatch:
 
 permissions:
@@ -159,7 +159,7 @@ jobs:
       - name: Upload APK and hotfix libmain.so artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-shell-test
+          name: BOTWRecompAndroid-v082-fsr4-phase1-test
           path: |
             dist/BOTWRecompAndroid-standard-release.apk
             dist/libmain.so
