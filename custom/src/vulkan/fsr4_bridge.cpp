@@ -994,7 +994,7 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(const float *ubo_f, uint64_t size_bytes,
     }
 
     // Shadow-safe GPU vertex-UBO sub-pixel jitter (guest RAM & unjittered proj stay untouched!)
-    if (!allow_jitter || !fsr4_jitter_active() || !out_patched_proj_16 || !out_byte_off) {
+    if (!allow_jitter || !fsr4_bridge_jitter_active() || !out_patched_proj_16 || !out_byte_off) {
         return false;
     }
     bool scene_ok = !framepace_on_title() && !widescreen_is_title_active() &&
@@ -1031,7 +1031,7 @@ static void maybe_log_boot_info(void) {
             (int)g_br.depth_fmt, g_br.depth_w, g_br.depth_h);
         LOG("[fsr4-bridge] drs_active=%d view_sync_mode=%s revZ=1 upside_down=0 jitter=%d mip_bias=%.2f\n",
             g_br.drs_active ? 1 : 0, sync_mode_name(g_br.sync_mode),
-            fsr4_jitter_active() ? 1 : 0, fsr4_bridge_active_mip_lod_bias());
+            fsr4_bridge_jitter_active() ? 1 : 0, fsr4_bridge_active_mip_lod_bias());
         LOG("[fsr4-bridge] AHB_ext(VK_ANDROID_external_memory_android_hardware_buffer)=%s\n",
             g_br.ahb_ext_avail ? "available" : "unavailable");
         g_br.boot_log_lines = 3;
@@ -1044,7 +1044,7 @@ static void maybe_log_boot_info(void) {
 }
 
 static VkImageView color_view(TexBackend *b, VkImageAspectFlags aspect) {
-    static const VkComponentMapping id = {0};
+    static const VkComponentMapping id = {};
     return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, aspect);
 }
 
