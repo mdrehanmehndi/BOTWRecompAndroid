@@ -770,13 +770,22 @@ void plat_init(void) {
     setenv("LARECOMP_HOTFIX_SO_PATH", so_path, 1);
     bool running_hotfix = strstr(so_path, "/files/hotfix/libmain.so") != NULL;
     setenv("LARECOMP_HOTFIX_VERIFIED", running_hotfix ? "1" : "0", 1);
+    const char *hf_state = getenv("LARECOMP_HOTFIX_STATE");
+    if (!hf_state || !*hf_state) hf_state = "none";
     if (!running_hotfix) {
         const char *java_badge = getenv("LARECOMP_HOTFIX_BADGE");
-        if (java_badge && strncmp(java_badge, "[HOTFIX", 7) == 0) {
+        if (strncmp(hf_state, "loaded:", 7) == 0 || (java_badge && strncmp(java_badge, "[HOTFIX", 7) == 0)) {
+            fprintf(stderr, "[hotfix] status: failed:bypassed_by_loader (%s)\n", so_path);
             setenv("LARECOMP_HOTFIX_BADGE", "[BUNDLED (hotfix bypassed)]", 1);
-            setenv("LARECOMP_HOTFIX_STATUS", "Bypassed: SDL_main loaded from APK instead of hotfix", 1);
+            setenv("LARECOMP_HOTFIX_STATUS", "Active: Bundled (hotfix bypassed by loader)", 1);
+        } else {
+            fprintf(stderr, "[hotfix] status: %s\n", hf_state);
         }
+    } else {
+        fprintf(stderr, "[hotfix] status: %s\n", hf_state);
     }
+    const char *hf_log = getenv("LARECOMP_HOTFIX_LOG");
+    if (hf_log && *hf_log) fprintf(stderr, "%s\n", hf_log);
     pthread_mutex_lock(&g_logf_lock);
     open_hotfix_mirror_locked();
     pthread_mutex_unlock(&g_logf_lock);

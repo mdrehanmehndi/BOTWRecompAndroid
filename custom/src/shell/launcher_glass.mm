@@ -180,11 +180,13 @@ void launcher_glass_prelaunch_mods_hotfix(const LauncherGlassHost &h) {
         const char *hbg = getenv("LARECOMP_HOTFIX_BADGE");
         const char *hpath = getenv("LARECOMP_HOTFIX_SO_PATH");
         const char *badge = (hbg && *hbg) ? hbg : "[BUNDLED]";
-        std::string active_desc = std::string(hst && *hst ? hst : "Bundled APK libmain.so [BUNDLED]");
+        bool is_active_hf = strncmp(badge, "[HOTFIX", 7) == 0;
+        const char *active_label = is_active_hf ? "Active: Hotfix" : "Active: Bundled";
+        std::string active_desc = std::string(hst && *hst ? hst : active_label);
         if (hpath && *hpath) active_desc += std::string(" (") + hpath + ")";
         opt_info("Runtime badge", badge,
                  "Shows [HOTFIX <sha256>] only when dladdr(&SDL_main) proves execution from /files/hotfix/libmain.so.");
-        opt_info("Active runtime", active_desc.c_str(),
+        opt_info(active_label, active_desc.c_str(),
                  "Drops /storage/emulated/0/Download/BOTWRecompHotfix/libmain.so into app-private storage on boot "
                  "with auto-rollback on crash. No APK reinstall needed for runtime updates.");
         if (opt_button("Grant Hotfix Folder Access", "Opens All Files Access permission and initializes /storage/emulated/0/Download/BOTWRecompHotfix/.", "Grant"))
