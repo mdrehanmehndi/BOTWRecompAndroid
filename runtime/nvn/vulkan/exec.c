@@ -5187,7 +5187,7 @@ static NvnTexEntry *shader_texture_entry(int stage, ShaderTexture *st_) {
 }
 
 // The 3D scene upscaled for this draw (scene_upscale): sampled instead of the scene texture, at its scale.
-static struct { NvnTexture *t; TexBackend *img; VkImageView view; float sx, sy; } scene_up;
+static struct { NvnTexture *t; TexBackend *img; VkImageView view; float sx, sy; bool read_only; } scene_up;
 
 // That upscaled image seen through the game's own swizzle for the scene texture. BOTW's quick menu (weapons, shields)
 // draws its 1280x720 copy of the world full-screen like a scene composite, through a view forcing alpha to one; the
@@ -8573,6 +8573,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     sc[0] = sc[1] = 1;
     wh[0] = wh[1] = 0;
     VkFormat tfmt = VK_FORMAT_UNDEFINED;  // (the image's: vk_format_filters_linear below)
+    bool used_scene_up_ro = false;
     if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
         NvnTexEntry *e = &((NvnTexEntry *)st.tpool->entries)[tic];
         if (e->tex) {
@@ -8598,7 +8599,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 memo[ms].type = (uint8_t)st_->type; memo[ms].has_view = e->has_view; memo[ms].tfmt = tfmt; memo[ms].view = view;
             }
             renderer_texture_scale(e->tex, &sc[0], &sc[1]);
-            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; }
+            if (e->tex == scene_up.t && stage == 1) { view = scene_up_view(e); sc[0] = scene_up.sx; sc[1] = scene_up.sy; used_scene_up_ro = scene_up.read_only; }
             wh[0] = e->tex->width; wh[1] = e->tex->height;
             for (int k = 0; k < nfeedback; k++)
                 if (e->tex == feedback_tex[k] && is_attachment_entry(e) && (st_->type == TEXTYPE_2D || st_->type == TEXTYPE_2D_ARRAY)) {
@@ -8666,7 +8667,8 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     }
     if (!view) view = vk_dummy_view(st_->type);
     if (!smp) smp = vk_default_sampler(true);
-    *out = (VkDescriptorImageInfo){smp, view, VK_IMAGE_LAYOUT_GENERAL};
+    *out = (VkDescriptorImageInfo){smp, view,
+        used_scene_up_ro ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
 }
 
 // Writes the descriptor set of one stage. gx..gz: compute group counts (driver constants).
@@ -11616,6 +11618,7 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
 // then samples that at 1:1 (texture_info). LARECOMP_SCENE_UPSCALE=0: the game's own bilinear composite (A/B).
 static void scene_upscale(Prog *pr, CmdRec *r) {
     scene_up.t = NULL;
+    scene_up.read_only = false;
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_SCENE_UPSCALE") ? atoi(getenv("LARECOMP_SCENE_UPSCALE")) : 1;
     int mode = g_settings.upscaler;
@@ -11652,6 +11655,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                 scene_up.view = ov_view;
                 scene_up.sx = ov_sx;
                 scene_up.sy = ov_sy;
+                scene_up.read_only = fsr4_bridge_output_is_readonly();
                 return;
             }
             if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;

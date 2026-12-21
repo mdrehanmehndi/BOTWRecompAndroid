@@ -20,6 +20,20 @@ enum {
 };
 
 enum {
+    FSR4_UPSCALER_OFF   = 0,  // Bridge / Debug Only (no temporal upscale)
+    FSR4_UPSCALER_SGSR2 = 1,  // SGSR 2 (3-Pass YCoCg GPU Temporal)
+    FSR4_UPSCALER_NPU   = 2,  // FSR 4.1.2 Lite INT8 (Hexagon HTP v75 NPU)
+    FSR4_UPSCALER_COUNT = 3
+};
+
+enum {
+    FSR4_SCALE_15X    = 0,  // 1.5x (Fast)
+    FSR4_SCALE_20X    = 1,  // 2.0x (Sharp)
+    FSR4_SCALE_WINDOW = 2,  // Match Window
+    FSR4_SCALE_COUNT  = 3
+};
+
+enum {
     FSR4_DBG_OFF      = 0,
     FSR4_DBG_MV       = 1,  // Motion Vectors (static = pure black, smooth soft R/G/B/C directional colors)
     FSR4_DBG_DEPTH    = 2,  // Linearized full-res depth (near = bright, far = dark, sky = pure black)
@@ -78,6 +92,7 @@ bool  fsr4_bridge_is_enabled(void);
 bool  fsr4_bridge_jitter_active(void);
 bool  fsr4_bridge_bypass_fxaa(void);
 float fsr4_bridge_active_mip_lod_bias(void);
+bool  fsr4_bridge_output_is_readonly(void);
 
 // Guest-side monotonic frame sequence & canonical CPU camera snapshot ring (async 1-frame-ahead safe)
 uint64_t fsr4_bridge_guest_frame_seq(void);

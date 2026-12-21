@@ -23,6 +23,7 @@ extern "C" {
 #include "vulkan/shaders.h"
 #include "vulkan/vk.h"
 #include "fsr4_bridge.h"
+#include "sgsr2/sgsr2_pass.h"
 
 extern uint64_t vk_scene_frame(void);
 extern uint64_t renderer_present_count(void);
@@ -770,6 +771,9 @@ struct BridgeState {
     float       jitter_ndc_x = 0.0f, jitter_ndc_y = 0.0f;
     bool        jitter_applied_this_frame = false;
 
+    // Output read-only layout flag for exec.c descriptor update
+    bool        out_is_readonly = false;
+
     // One-shot boot log counter
     int         boot_log_lines = 0;
     bool        fxaa_warn_logged = false;
@@ -834,11 +838,18 @@ void fsr4_bridge_note_ahb_ext(bool available) {
 
 void fsr4_bridge_on_swapchain_resize(void) {
     g_resize_pending.store(true, std::memory_order_release);
+    sgsr2_pass_on_resize();
+}
+
+bool fsr4_bridge_output_is_readonly(void) {
+    return g_br.out_is_readonly;
 }
 
 RT_ON_RESET(fsr4_bridge_reset) {
     drop_images();
     destroy_pipelines();
+    sgsr2_pass_on_reset();
+    g_br.out_is_readonly = false;
     g_br.pass_frame = ~0ull;
     g_br.has_canonical_pass = false;
     g_br.canonical_color0 = nullptr;
@@ -1362,8 +1373,61 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_br.mv_pl, 0, 1, &mv_ds, 0, nullptr);
     vkCmdDispatch(cb, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
 
+    g_br.out_is_readonly = false;
     int dbg_mode = custom_settings_get()->fsr4_debug_view;
     if (dbg_mode <= FSR4_DBG_OFF || dbg_mode >= FSR4_DBG_COUNT) {
+        int umode = custom_settings_get()->fsr4_upscaler_mode;
+        if (umode == FSR4_UPSCALER_SGSR2) {
+            uint32_t win_w = out_w ? out_w : (g_vk.sc_extent.width ? g_vk.sc_extent.width : rw);
+            uint32_t win_h = out_h ? out_h : (g_vk.sc_extent.height ? g_vk.sc_extent.height : rh);
+            uint32_t tw = win_w, th = win_h;
+            int smode = custom_settings_get()->fsr4_target_scale;
+            if (smode == FSR4_SCALE_15X || smode == FSR4_SCALE_20X) {
+                float mul = (smode == FSR4_SCALE_20X) ? 2.0f : 1.5f;
+                tw = ((uint32_t)lroundf((float)rw * mul) + 1u) & ~1u;
+                th = ((uint32_t)lroundf((float)rh * mul) + 1u) & ~1u;
+                // Clamp proportionally to window dimensions so aspect ratio stays exact (7:5, 16:9, 21:9)
+                if (tw > win_w || th > win_h) {
+                    float fit = fminf((float)win_w / fmaxf((float)tw, 1.0f), (float)win_h / fmaxf((float)th, 1.0f));
+                    tw = ((uint32_t)floorf((float)tw * fit) + 0u) & ~1u;
+                    th = ((uint32_t)floorf((float)th * fit) + 0u) & ~1u;
+                }
+            }
+            if (tw < rw) tw = rw;
+            if (th < rh) th = rh;
+            if (tw > 3840u) { float f = 3840.0f / (float)tw; tw = 3840u; th = ((uint32_t)lroundf((float)th * f)) & ~1u; }
+            if (th > 2160u) { float f = 2160.0f / (float)th; th = 2160u; tw = ((uint32_t)lroundf((float)tw * f)) & ~1u; }
+            if (tw < 16u) tw = rw;
+            if (th < 16u) th = rh;
+
+            vk_full_barrier(cb);
+            Sgsr2FrameParams sp = {};
+            sp.cb = cb;
+            sp.color_img = color_b;
+            sp.depth_img = depth_b;
+            sp.mv_img = &g_br.mv_img;
+            sp.reactive_img = &g_br.reactive_img;
+            sp.render_w = rw;
+            sp.render_h = rh;
+            sp.out_w = tw;
+            sp.out_h = th;
+            sp.jitter_x = g_br.jitter_applied_this_frame ? g_br.jitter_px_x : 0.0f;
+            sp.jitter_y = g_br.jitter_applied_this_frame ? g_br.jitter_px_y : 0.0f;
+            sp.fov_x_rad = 2.0f * atanf(fmaxf(g_br.tan_y * g_br.aspect, 0.25f));
+            sp.depth_reversed = g_br.depth_reversed;
+            sp.reset = do_reset;
+
+            TexBackend *s2_tex = nullptr;
+            VkImageView s2_view = VK_NULL_HANDLE;
+            if (sgsr2_pass_dispatch(&sp, &s2_tex, &s2_view) && s2_tex && s2_view) {
+                g_br.out_is_readonly = true;
+                if (out_override_img) *out_override_img = s2_tex;
+                if (out_override_view) *out_override_view = s2_view;
+                if (out_sx) *out_sx = (float)tw / fmaxf((float)color_tex->width, 1.0f);
+                if (out_sy) *out_sy = (float)th / fmaxf((float)color_tex->height, 1.0f);
+                return true;
+            }
+        }
         vk_full_barrier(cb);
         return false;
     }

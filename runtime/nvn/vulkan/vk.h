@@ -65,7 +65,8 @@ typedef struct {
     bool map_placed;              // VK_EXT_map_memory_placed: the guest heap mapped as GPU memory (exec.c vk_heap_place)
     bool mem_fd;                  // VK_KHR_external_memory_fd: the same through an exported file mapped there (vk_heap_place)
     bool mem_dmabuf;              // VK_EXT_external_memory_dma_buf: that file as a dma-buf, when the opaque one won't do
-    bool ahb_ext_avail;           // VK_ANDROID_external_memory_android_hardware_buffer advertised by driver (Phase 2 probe)
+    bool ahb_ext_avail;           // VK_ANDROID_external_memory_android_hardware_buffer advertised by driver
+    bool ahb_ext_enabled;         // VK_ANDROID_external_memory_android_hardware_buffer + VK_EXT_queue_family_foreign enabled
     uint64_t placed_align;
     bool exec_stats;              // (Android, LARECOMP_SHADER_STATS=1) the compiler's statistics of each pipeline, logged
     bool is_turnip;               // Mesa Turnip driver (VK_DRIVER_ID_MESA_TURNIP, device.c)

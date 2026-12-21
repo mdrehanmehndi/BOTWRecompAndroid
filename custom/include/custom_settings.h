@@ -64,8 +64,10 @@ typedef struct {
     float gfx_depth_far;
     bool gfx_depth_debug;
 
-    // FSR 4 Bridge (Phase 1) — ALL defaults OFF
+    // FSR 4 Bridge (Phase 1 & Phase 2) — ALL defaults OFF
     bool fsr4_bridge_enable;
+    int  fsr4_upscaler_mode;   // 0=Off, 1=SGSR 2 (GPU Temporal), 2=FSR 4.1.2 Lite (NPU v75)
+    int  fsr4_target_scale;    // 0=1.5x (Fast), 1=2.0x (Sharp), 2=Match Window
     bool fsr4_jitter_enable;
     int  fsr4_mip_lod_bias;
     int  fsr4_debug_view;

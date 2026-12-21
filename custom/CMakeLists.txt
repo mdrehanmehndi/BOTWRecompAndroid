@@ -15,6 +15,7 @@ add_library(botw_custom STATIC
     src/hud/direct_touch_190.c
     src/hud/custom_hud.cpp
     src/vulkan/fsr4_bridge.cpp
+    src/vulkan/sgsr2/sgsr2_pass.cpp
 )
 
 set_source_files_properties(

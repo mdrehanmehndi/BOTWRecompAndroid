@@ -143,12 +143,31 @@ void custom_menu_draw_camera_pov_section(void) {
 
 void custom_menu_draw_fsr4_section(void) {
     CustomSettings *cs = custom_settings_get_mut();
-    opt_section("FSR 4 Bridge (Phase 1)");
+    opt_section("Temporal Upscaling (FSR 4 / SGSR 2)");
 
     if (opt_toggle("FSR 4 Input Bridge", &cs->fsr4_bridge_enable, false,
                    "Captures pre-HUD full-resolution 3D color & reversed-Z depth, synchronizes frame-locked camera matrices, "
-                   "and reconstructs R16G16F motion vectors + R8 reactive mask for Phase 2 FSR 4.1.2 Lite NPU / SGSR 2. "
+                   "and reconstructs R16G16F motion vectors + R8 reactive mask for SGSR 2 (GPU) and FSR 4.1.2 Lite (NPU v75). "
                    "Default OFF (zero overhead when disabled).")) {
+        custom_settings_save();
+    }
+    static const char *const upscaler_opts[FSR4_UPSCALER_COUNT] = {
+        "Off (Bridge/Debug Only)", "SGSR 2 (GPU Temporal)", "FSR 4.1.2 Lite (NPU v75)"
+    };
+    if (!cs->fsr4_bridge_enable) opt_disable_next();
+    if (opt_choice("Temporal Upscaler", &cs->fsr4_upscaler_mode, upscaler_opts, FSR4_UPSCALER_COUNT, FSR4_UPSCALER_OFF,
+                   "Selects the live temporal upscaler rendered before the 2D HUD. "
+                   "SGSR 2 runs 3-pass YCoCg temporal upscaling on the GPU at exact window aspect ratio. "
+                   "FSR 4.1.2 Lite runs INT8 neural upscaling on Hexagon HTP v75 NPU with safe fallback to SGSR 2.")) {
+        custom_settings_save();
+    }
+    static const char *const scale_opts[FSR4_SCALE_COUNT] = {
+        "1.5x (Fast)", "2.0x (Sharp)", "Match Window"
+    };
+    if (!cs->fsr4_bridge_enable || cs->fsr4_upscaler_mode != FSR4_UPSCALER_SGSR2) opt_disable_next();
+    if (opt_choice("SGSR 2 Target Scale", &cs->fsr4_target_scale, scale_opts, FSR4_SCALE_COUNT, FSR4_SCALE_15X,
+                   "Output resolution multiplier for SGSR 2 (capped proportionally to window size so 7:5, 16:9, and 21:9 "
+                   "aspect ratios stay exact with zero stretching).")) {
         custom_settings_save();
     }
     if (!cs->fsr4_bridge_enable) opt_disable_next();
