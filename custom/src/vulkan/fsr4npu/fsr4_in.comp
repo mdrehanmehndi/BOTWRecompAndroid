@@ -1,0 +1,14 @@
+// The input of FSR 4.1 Lite in place of a game's neural upscaler (vka_draw.c ndsr_fsr4, DM_VK_NDSR=5): the upscaler's input texture as linear colour in an RGBA16F
+// image of the same size (sq: the texture holds sqrt(colour), agl's light upscaler, so it is squared). GPL-3.0-or-later with the rest of dm/gfx/vk_android/fsr4npu.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+layout(push_constant) uniform P { uint w; uint h; uint sq; } p;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.w || id.y >= p.h) return;
+    vec3 c = max(texelFetch(src, ivec2(id), 0).rgb, vec3(0.0));
+    if (p.sq != 0u) c *= c;
+    imageStore(dst, ivec2(id), vec4(min(c, vec3(65000.0)), 1.0));
+}

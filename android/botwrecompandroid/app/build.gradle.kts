@@ -66,6 +66,13 @@ android {
             jniLibs.srcDirs(gen.get().asFile.resolve("jniLibs"))
             assets.srcDirs(gen.get().asFile.resolve("assets"))
             res.srcDirs("src/main/res", gen.get().asFile.resolve("res"))
+            // Optional FSR 4.1.2 Lite NPU runtime pack (never committed to git; injected at CI build time):
+            // -PnxFsr4Jni=<dir>   -> <dir>/arm64-v8a/libQnn*.so
+            // -PnxFsr4Files=<dir> -> <dir>/fsr4/{adsp/*,fsr412_lite/*}
+            val nxFsr4Jni = providers.gradleProperty("nxFsr4Jni").orNull
+            if (!nxFsr4Jni.isNullOrBlank()) jniLibs.srcDir(nxFsr4Jni)
+            val nxFsr4Files = providers.gradleProperty("nxFsr4Files").orNull
+            if (!nxFsr4Files.isNullOrBlank()) assets.srcDir(nxFsr4Files)
         }
     }
 

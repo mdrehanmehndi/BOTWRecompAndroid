@@ -43,6 +43,7 @@ import android.view.MotionEvent;
 import org.libsdl.app.SDLActivity;
 
 import com.botwrecompandroid.shell.BaseUpdateRomfsHelper;
+import com.botwrecompandroid.shell.Fsr4Payload;
 import com.botwrecompandroid.shell.HotfixSoManager;
 import com.botwrecompandroid.shell.ShellAssetUnpacker;
 
@@ -278,6 +279,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             File res = new File(getFilesDir(), "res");
             copyAssets("res", res);
             ShellAssetUnpacker.unpackIfNeeded(this, res);
+            Fsr4Payload.ensure(this);
             File games = new File(getExternalFilesDir(null), "extracted");
             copyIfChanged(new File(games, "botwgame.so"), new File(res, "botwgame.so"));
             copyIfChanged(new File(games, "botwgame.so.id"), new File(res, "botwgame.so.id"));

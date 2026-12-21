@@ -16,6 +16,9 @@ add_library(botw_custom STATIC
     src/hud/custom_hud.cpp
     src/vulkan/fsr4_bridge.cpp
     src/vulkan/sgsr2/sgsr2_pass.cpp
+    src/vulkan/fsr4npu/fsr412_lite.c
+    src/vulkan/fsr4npu/fsr4_qnn.c
+    src/vulkan/fsr4npu/fsr4npu_runner.cpp
 )
 
 set_source_files_properties(
@@ -54,4 +57,4 @@ target_compile_options(botw_custom PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
 )
 
-target_link_libraries(botw_custom PRIVATE SDL3 log m)
+target_link_libraries(botw_custom PRIVATE SDL3 android log dl m)

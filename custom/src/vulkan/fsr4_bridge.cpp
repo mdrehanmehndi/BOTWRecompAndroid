@@ -24,6 +24,7 @@ extern "C" {
 #include "vulkan/vk.h"
 #include "fsr4_bridge.h"
 #include "sgsr2/sgsr2_pass.h"
+#include "fsr4npu/fsr4npu_runner.h"
 
 extern uint64_t vk_scene_frame(void);
 extern uint64_t renderer_present_count(void);
@@ -839,6 +840,7 @@ void fsr4_bridge_note_ahb_ext(bool available) {
 void fsr4_bridge_on_swapchain_resize(void) {
     g_resize_pending.store(true, std::memory_order_release);
     sgsr2_pass_on_resize();
+    fsr4npu_runner_on_resize();
 }
 
 bool fsr4_bridge_output_is_readonly(void) {
@@ -849,6 +851,7 @@ RT_ON_RESET(fsr4_bridge_reset) {
     drop_images();
     destroy_pipelines();
     sgsr2_pass_on_reset();
+    fsr4npu_runner_on_reset();
     g_br.out_is_readonly = false;
     g_br.pass_frame = ~0ull;
     g_br.has_canonical_pass = false;
@@ -1377,6 +1380,37 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     int dbg_mode = custom_settings_get()->fsr4_debug_view;
     if (dbg_mode <= FSR4_DBG_OFF || dbg_mode >= FSR4_DBG_COUNT) {
         int umode = custom_settings_get()->fsr4_upscaler_mode;
+        if (umode == FSR4_UPSCALER_NPU) {
+            Fsr4NpuFrameParams np = {};
+            np.cb = cb;
+            np.color_img = color_b;
+            np.depth_img = depth_b;
+            np.mv_img = &g_br.mv_img;
+            np.render_w = rw;
+            np.render_h = rh;
+            np.jitter_x = g_br.jitter_applied_this_frame ? g_br.jitter_px_x : 0.0f;
+            np.jitter_y = g_br.jitter_applied_this_frame ? g_br.jitter_px_y : 0.0f;
+            np.near_z = g_br.near_z;
+            np.far_z = g_br.far_z;
+            np.fov_y_rad = 2.0f * atanf(fmaxf(g_br.tan_y, 0.1f));
+            np.depth_reversed = g_br.depth_reversed;
+            np.reset = do_reset;
+            np.frame_seq = sf;
+
+            TexBackend *n_tex = nullptr;
+            VkImageView n_view = VK_NULL_HANDLE;
+            uint32_t nw = 0, nh = 0;
+            if (fsr4npu_runner_dispatch(&np, &n_tex, &n_view, &nw, &nh) && n_tex && n_view && nw && nh) {
+                g_br.out_is_readonly = true;
+                if (out_override_img) *out_override_img = n_tex;
+                if (out_override_view) *out_override_view = n_view;
+                if (out_sx) *out_sx = (float)nw / fmaxf((float)color_tex->width, 1.0f);
+                if (out_sy) *out_sy = (float)nh / fmaxf((float)color_tex->height, 1.0f);
+                return true;
+            }
+            // Safe fallback to SGSR 2 (GPU) if FSR 4.1.2 Lite NPU is unavailable or warming up
+            umode = FSR4_UPSCALER_SGSR2;
+        }
         if (umode == FSR4_UPSCALER_SGSR2) {
             uint32_t win_w = out_w ? out_w : (g_vk.sc_extent.width ? g_vk.sc_extent.width : rw);
             uint32_t win_h = out_h ? out_h : (g_vk.sc_extent.height ? g_vk.sc_extent.height : rh);
