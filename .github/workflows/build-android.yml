@@ -34,12 +34,17 @@ jobs:
             echo "full_apk=true" >> "$GITHUB_OUTPUT"
             echo "Mode: full APK (branch ${{ github.ref_name }})"
           else
-            CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "android/")
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}" 2>/dev/null || echo "android/")
+            else
+              CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "android/")
+            fi
             echo "Changed files:"
             echo "$CHANGED"
-            if echo "$CHANGED" | grep -qE '^android/'; then
+            if echo "$CHANGED" | grep -qE '^(android/|\.github/workflows/build-android\.yml)'; then
               echo "full_apk=true" >> "$GITHUB_OUTPUT"
-              echo "Mode: full APK (android/ changed)"
+              echo "Mode: full APK (android/ or workflow changed)"
             else
               echo "full_apk=false" >> "$GITHUB_OUTPUT"
               echo "Mode: hotfix-only libmain.so (~3 MB artifact)"
@@ -100,6 +105,93 @@ jobs:
           echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "${{ runner.temp }}/release.jks"
           keytool -list -v -keystore "${{ runner.temp }}/release.jks" -alias "${{ secrets.ANDROID_KEY_ALIAS }}" -storepass "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" | grep -E "Alias name:|SHA256:"
 
+      - name: Cache FSR 4.1.2 Lite QAIRT v75 NPU pack
+        if: steps.mode.outputs.full_apk == 'true'
+        id: cache-fsr4-v75
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fsr4-cache
+          key: fsr4-v75-qairt-2.48.40.260702-v3-lite-5.0
+
+      - name: Fetch & stage FSR 4.1.2 Lite NPU v75 pack (SHA-256 verified, build-time only)
+        if: steps.mode.outputs.full_apk == 'true'
+        run: |
+          set -euo pipefail
+          CACHE="${{ runner.temp }}/fsr4-cache"
+          JNI_DIR="${{ runner.temp }}/nxFsr4Jni/arm64-v8a"
+          ASSET_DIR="${{ runner.temp }}/nxFsr4Files/fsr4"
+          mkdir -p "$CACHE" "$JNI_DIR" "$ASSET_DIR/adsp" "$ASSET_DIR/fsr412_lite"
+
+          TZST="$CACHE/neuralscale-npu-qairt-2.48.40.260702-v75.tzst"
+          URL="https://github.com/The412Banner/winlator-contents/releases/download/neuralscale-npu-v3/neuralscale-npu-qairt-2.48.40.260702-v75.tzst"
+          WANT_SHA="cf55969e4687802ad318c8abb4471022e1046eeafb0f35e91e725bde58a41048"
+          if [ ! -f "$TZST" ] || [ "$(sha256sum "$TZST" | awk '{print $1}')" != "$WANT_SHA" ]; then
+            curl -fL --retry 3 -o "$TZST" "$URL"
+          fi
+          GOT_SHA=$(sha256sum "$TZST" | awk '{print $1}')
+          echo "v75 pack SHA-256: $GOT_SHA"
+          test "$GOT_SHA" = "$WANT_SHA"
+
+          UNPACK="${{ runner.temp }}/fsr4-v75-unpack"
+          rm -rf "$UNPACK"
+          mkdir -p "$UNPACK"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          fi
+          tar -I zstd -xf "$TZST" -C "$UNPACK"
+          echo "=== v75 pack contents ==="
+          find "$UNPACK" -type f | sort | head -n 80
+
+          for lib in libQnnHtp.so libQnnSystem.so libQnnHtpV75Stub.so libQnnHtpPrepare.so; do
+            HIT=$(find "$UNPACK" -type f -name "$lib" | head -n 1)
+            if [ -n "$HIT" ]; then
+              cp "$HIT" "$JNI_DIR/$lib"
+            else
+              echo "::warning::Missing QNN arm64 lib in v75 pack: $lib"
+            fi
+          done
+          for dsp in libQnnHtpV75Skel.so libQnnHtpV75.so; do
+            HIT=$(find "$UNPACK" -type f -name "$dsp" | head -n 1)
+            if [ -n "$HIT" ]; then
+              cp "$HIT" "$ASSET_DIR/adsp/$dsp"
+            fi
+          done
+          find "$UNPACK" -type f -name "*V75*.sig" -exec cp {} "$ASSET_DIR/adsp/" \; || true
+          rm -rf "$UNPACK"
+
+          # Fetch AMD FidelityFX SDK 2.4.0 FSR 4.1.2 Lite SPIR-V shaders & INT8 weights (build-time only, never committed)
+          RAW_BASE="https://raw.githubusercontent.com/michaelisomer-cyber/Winlator-NeuralScale/5.0/app/src/main/assets/fsr4/fsr412_lite"
+          LITE_CACHE="$CACHE/fsr412_lite"
+          mkdir -p "$LITE_CACHE"
+          for f in \
+            0000.spv 0001.spv 0002.spv 0003.spv 0004.spv 0005.spv \
+            0006.spv 0007.spv 0008.spv 0009.spv 0010.spv 0013.spv \
+            fsr412_lite_zc_i8.wpack fsr412_lite_zc_s8.wpack weights.bin; do
+            if [ ! -s "$LITE_CACHE/$f" ]; then
+              curl -fL --retry 3 -o "$LITE_CACHE/$f" "$RAW_BASE/$f"
+            fi
+            cp "$LITE_CACHE/$f" "$ASSET_DIR/fsr412_lite/$f"
+          done
+
+          echo "=== Staged nxFsr4Jni ==="
+          ls -lh "$JNI_DIR"
+          echo "=== Staged nxFsr4Files/fsr4/adsp ==="
+          ls -lh "$ASSET_DIR/adsp"
+          echo "=== Staged nxFsr4Files/fsr4/fsr412_lite ==="
+          ls -lh "$ASSET_DIR/fsr412_lite"
+
+          for req in \
+            "$JNI_DIR/libQnnHtp.so" \
+            "$JNI_DIR/libQnnSystem.so" \
+            "$JNI_DIR/libQnnHtpV75Stub.so" \
+            "$JNI_DIR/libQnnHtpPrepare.so" \
+            "$ASSET_DIR/adsp/libQnnHtpV75Skel.so" \
+            "$ASSET_DIR/fsr412_lite/weights.bin" \
+            "$ASSET_DIR/fsr412_lite/0000.spv" \
+            "$ASSET_DIR/fsr412_lite/0013.spv"; do
+            test -s "$req" || { echo "::error::Required FSR 4.1.2 Lite v75 file missing: $req"; exit 1; }
+          done
+
       - name: Build Standard Android APK (arm64-v8a)
         if: steps.mode.outputs.full_apk == 'true'
         working-directory: android/botwrecompandroid
@@ -110,7 +202,9 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleStandardRelease --no-daemon
+          ./gradlew assembleStandardRelease --no-daemon \
+            -PnxFsr4Jni="${{ runner.temp }}/nxFsr4Jni" \
+            -PnxFsr4Files="${{ runner.temp }}/nxFsr4Files"
 
       - name: Verify APK signing certificate (must match persistent release key)
         if: steps.mode.outputs.full_apk == 'true'
@@ -201,13 +295,18 @@ jobs:
             "assets/patches/Font_US.sbfarc.bps" \
             "assets/patches/RSTB.bps" \
             "assets/patches/Title_tall.pack.bps" \
-            "assets/patches/Title_wide.pack.bps"; do
+            "assets/patches/Title_wide.pack.bps" \
+            "lib/arm64-v8a/libQnnHtpV75Stub.so" \
+            "assets/fsr4/adsp/libQnnHtpV75Skel.so" \
+            "assets/fsr4/fsr412_lite/weights.bin" \
+            "assets/fsr4/fsr412_lite/0000.spv" \
+            "assets/fsr4/fsr412_lite/0013.spv"; do
             if ! echo "$LISTING" | grep -qE "[[:space:]]${req}$"; then
               echo "::error::Missing required APK entry: $req"
               exit 1
             fi
           done
-          echo "Verified all required Recompiled Mode binaries and 6 custom UI/Title .bps patches."
+          echo "Verified all required Recompiled Mode binaries, 6 custom UI/Title .bps patches, and FSR 4.1.2 Lite v75 payload."
 
       - name: Upload tiny hotfix-only libmain.so artifact (~3 MB)
         uses: actions/upload-artifact@v4
@@ -222,7 +321,7 @@ jobs:
         if: steps.mode.outputs.full_apk == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-fsr4-phase1-test
+          name: BOTWRecompAndroid-v082-fsr4-phase2-test
           path: |
             dist/BOTWRecompAndroid-standard-release.apk
             dist/libmain.so
