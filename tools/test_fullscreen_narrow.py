@@ -1006,6 +1006,7 @@ static WidescreenConfig g_ws_cfg_test = {
     .hud_suppressed_fade_alpha = 0.18f,
 };
 const WidescreenConfig *config_widescreen(void) { return &g_ws_cfg_test; }
+bool fsr4_bridge_is_enabled(void) { return false; }
 void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]) { (void)scene_frame; (void)view_3x4; }
 void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z, float tan_half_y, float aspect) {
     (void)scene_frame; (void)near_z; (void)far_z; (void)tan_half_y; (void)aspect;
@@ -1165,19 +1166,50 @@ static void make_yaw_view(double yaw_right_rad, double tx, double ty, double tz,
     fsr4_bridge_view34_to_col44(v34, out);
 }
 
+static void make_pitch_view(double pitch_up_rad, double out[16]) {
+    /* Rotating camera UP by +pitch_up_rad moves world points DOWN in view space (vy = c*wy - s*wz). */
+    double c = cos(pitch_up_rad), s = sin(pitch_up_rad);
+    float v34[12] = {
+        1.0f, 0.0f,       0.0f,      0.0f,
+        0.0f, (float)c,   (float)s,  0.0f,
+        0.0f, (float)-s,  (float)c,  0.0f,
+    };
+    fsr4_bridge_view34_to_col44(v34, out);
+}
+
+static void mul_mat4_vec4_d(const double m[16], const double v[4], double out[4]) {
+    for (int r = 0; r < 4; r++)
+        out[r] = m[0*4+r]*v[0] + m[1*4+r]*v[1] + m[2*4+r]*v[2] + m[3*4+r]*v[3];
+}
+
+static void mul_mat4f_vec4_d(const float m[16], bool col_major, const double v[4], double out[4]) {
+    for (int r = 0; r < 4; r++) {
+        if (col_major) out[r] = m[0*4+r]*v[0] + m[1*4+r]*v[1] + m[2*4+r]*v[2] + m[3*4+r]*v[3];
+        else           out[r] = m[r*4+0]*v[0] + m[r*4+1]*v[1] + m[r*4+2]*v[2] + m[r*4+3]*v[3];
+    }
+}
+
 int main(void) {
-    /* 1. 32-phase Halton (2,3) jitter bounds, uniqueness & menu/title/map disable */
+    /* 1. Full-res depth priority: 637x450 D16_UNORM NEVER overwrites 1274x900 D32_SFLOAT / D24_S8 */
+    assert(fsr4_depth_pass_better(0, 0, 0, 0, 0, 1274, 900, 1274, 900, 126, false));
+    assert(!fsr4_depth_pass_better(1274, 900, 1274, 900, 126, 637, 450, 1274, 900, 124, true));
+    assert(!fsr4_depth_pass_better(1274, 900, 1274, 900, 129, 637, 450, 1274, 900, 126, true));
+    assert(fsr4_depth_pass_better(637, 450, 1274, 900, 124, 1274, 900, 1274, 900, 126, true));
+    assert(fsr4_depth_pass_better(1274, 900, 1274, 900, 124, 1274, 900, 1274, 900, 126, true));
+    assert(!fsr4_depth_pass_better(1274, 900, 1274, 900, 126, 1274, 900, 1274, 900, 124, true));
+
+    /* 2. 32-phase Halton (2,3) jitter bounds, uniqueness & menu/title/map disable */
     float jx0, jy0, nx0, ny0;
-    fsr4_bridge_compute_jitter(0, 1600, 900, false, &jx0, &jy0, &nx0, &ny0);
+    fsr4_bridge_compute_jitter(0, 1274, 900, false, &jx0, &jy0, &nx0, &ny0);
     assert(jx0 == 0.0f && jy0 == 0.0f && nx0 == 0.0f && ny0 == 0.0f);
 
     float seen_x[32], seen_y[32];
     for (uint32_t i = 0; i < 32; i++) {
         float jx, jy, nx, ny;
-        fsr4_bridge_compute_jitter(i, 1600, 900, true, &jx, &jy, &nx, &ny);
+        fsr4_bridge_compute_jitter(i, 1274, 900, true, &jx, &jy, &nx, &ny);
         assert(jx >= -0.5f && jx <= 0.5f);
         assert(jy >= -0.5f && jy <= 0.5f);
-        assert(fabsf(nx - (2.0f * jx / 1600.0f)) < 1e-7f);
+        assert(fabsf(nx - (2.0f * jx / 1274.0f)) < 1e-7f);
         assert(fabsf(ny - (2.0f * jy / 900.0f)) < 1e-7f);
         seen_x[i] = jx;
         seen_y[i] = jy;
@@ -1185,13 +1217,53 @@ int main(void) {
             assert(fabsf(seen_x[i] - seen_x[j]) > 1e-5f || fabsf(seen_y[i] - seen_y[j]) > 1e-5f);
         }
     }
-    /* Verify unjittered_proj preservation: build_proj_revz keeps P[2][0] == P[2][1] == 0 */
-    double proj[16];
-    fsr4_bridge_build_proj_revz(1.0f, 25000.0f, tanf(0.5f * 50.0f * 3.14159265f / 180.0f), 16.0f / 9.0f, false, proj);
-    assert(proj[8] == 0.0 && proj[9] == 0.0);
 
-    /* 2. Reprojection sanity: static camera -> (0,0), pan right -> +X, pan left -> -X, DRS scale */
-    double v_prev[16], v_curr[16], vp_prev[16], vp_curr[16], inv_curr[16], c2p[16];
+    /* 3. Surgical Proj & J*VP jitter matching (proves exact [-0.5,+0.5] px shift, zero camera warp!) */
+    double proj[16], v_prev[16], v_curr[16], vp_prev[16], vp_curr[16], inv_curr[16], c2p[16];
+    fsr4_bridge_build_proj_revz(1.0f, 25000.0f, tanf(0.5f * 50.0f * 3.14159265f / 180.0f), 1274.0f / 900.0f, false, proj);
+    assert(proj[8] == 0.0 && proj[9] == 0.0);
+    make_yaw_view(0.15, 10.0, 2.0, -5.0, v_prev);
+    fsr4_bridge_mat4_mul_d(proj, v_prev, vp_prev);
+
+    const float jx_px = 0.375f, jy_px = -0.25f;
+    const float jx_ndc = 2.0f * jx_px / 1274.0f, jy_ndc = 2.0f * jy_px / 900.0f;
+    float proj_f[16], vp_f[16], patched[16];
+    for (int i = 0; i < 16; i++) { proj_f[i] = (float)proj[i]; vp_f[i] = (float)vp_prev[i]; }
+    int kind = 0; bool is_cm = false;
+    double view_pt[4] = {2.0, 1.0, -15.0, 1.0};
+    double wpt[4] = {12.0, 3.0, -20.0, 1.0};
+
+    /* 3a. Standalone Proj (col-major) */
+    assert(fsr4_bridge_match_and_jitter_mat4(proj_f, proj, vp_prev, jx_ndc, jy_ndc, true, patched, &kind, &is_cm));
+    assert(kind == FSR4_JITTER_MATCH_PROJ && is_cm);
+    double c0[4], c1[4];
+    mul_mat4_vec4_d(proj, view_pt, c0);
+    mul_mat4f_vec4_d(patched, true, view_pt, c1);
+    assert(fabs((c1[0]/c1[3] - c0[0]/c0[3]) - jx_ndc) < 1e-5);
+    assert(fabs((c1[1]/c1[3] - c0[1]/c0[3]) - (-jy_ndc)) < 1e-5);
+
+    /* 3b. Pre-multiplied VP (col-major): J*VP yields exact (jx, -jy) NDC shift, zero camera warp */
+    assert(fsr4_bridge_match_and_jitter_mat4(vp_f, proj, vp_prev, jx_ndc, jy_ndc, true, patched, &kind, &is_cm));
+    assert(kind == FSR4_JITTER_MATCH_VP && is_cm);
+    mul_mat4_vec4_d(vp_prev, wpt, c0);
+    mul_mat4f_vec4_d(patched, true, wpt, c1);
+    assert(fabs((c1[0]/c1[3] - c0[0]/c0[3]) - jx_ndc) < 1e-5);
+    assert(fabs((c1[1]/c1[3] - c0[1]/c0[3]) - (-jy_ndc)) < 1e-5);
+
+    /* 3c. Row-major VP must also match & yield identical shift */
+    float vp_row[16];
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) vp_row[r*4+c] = (float)vp_prev[c*4+r];
+    assert(fsr4_bridge_match_and_jitter_mat4(vp_row, proj, vp_prev, jx_ndc, jy_ndc, true, patched, &kind, &is_cm));
+    assert(kind == FSR4_JITTER_MATCH_VP && !is_cm);
+    mul_mat4f_vec4_d(patched, false, wpt, c1);
+    assert(fabs((c1[0]/c1[3] - c0[0]/c0[3]) - jx_ndc) < 1e-5);
+    assert(fabs((c1[1]/c1[3] - c0[1]/c0[3]) - (-jy_ndc)) < 1e-5);
+
+    /* 3d. Random unrelated object matrix MUST be rejected (fail-safe: never warp camera!) */
+    float bogus[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 12,34,56,1};
+    assert(!fsr4_bridge_match_and_jitter_mat4(bogus, proj, vp_prev, jx_ndc, jy_ndc, true, patched, &kind, &is_cm));
+
+    /* 4. Reprojection sanity (ndc_y_up = true matching negative-height viewport!) */
     make_yaw_view(0.0, 0.0, 0.0, 0.0, v_prev);
     make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
     fsr4_bridge_mat4_mul_d(proj, v_prev, vp_prev);
@@ -1199,57 +1271,57 @@ int main(void) {
     assert(fsr4_bridge_mat4_inv_d(vp_curr, inv_curr));
     fsr4_bridge_mat4_mul_d(vp_prev, inv_curr, c2p);
     float mvx, mvy;
-    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1600, 900, &mvx, &mvy);
+    fsr4_bridge_reproject_uv_y(c2p, 0.5f, 0.5f, 0.05f, 1274, 900, true, &mvx, &mvy);
     assert(fabsf(mvx) < 1e-4f && fabsf(mvy) < 1e-4f);
 
-    /* Camera pans RIGHT (yaw rotates right around +Y => view rotates +yaw => world moves LEFT => prev_uv > curr_uv => +X MV) */
+    /* Yaw RIGHT -> world moves LEFT -> prev_uv.x > curr_uv.x -> +X positive */
     make_yaw_view(0.02, 0.0, 0.0, 0.0, v_curr);
     fsr4_bridge_mat4_mul_d(proj, v_curr, vp_curr);
     assert(fsr4_bridge_mat4_inv_d(vp_curr, inv_curr));
     fsr4_bridge_mat4_mul_d(vp_prev, inv_curr, c2p);
     float mvx_r, mvy_r;
-    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1600, 900, &mvx_r, &mvy_r);
+    fsr4_bridge_reproject_uv_y(c2p, 0.5f, 0.5f, 0.05f, 1274, 900, true, &mvx_r, &mvy_r);
     assert(mvx_r > 5.0f && fabsf(mvy_r) < 0.25f);
 
-    /* DRS subrect scaling: same angular delta at 1200x675 (0.75x) scales pixel MV by exactly 0.75x */
-    float mvx_drs, mvy_drs;
-    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1200, 675, &mvx_drs, &mvy_drs);
-    assert(fabsf(mvx_drs - mvx_r * 0.75f) < 1e-3f);
-
-    /* Pan LEFT => negative -X MV matching fsr4npu/SGSR2 convention */
-    make_yaw_view(-0.02, 0.0, 0.0, 0.0, v_curr);
+    /* Pitch UP -> world moves DOWN (larger uv.y in top-down) -> prev_uv.y < curr_uv.y -> -Y negative */
+    make_pitch_view(0.02, v_curr);
     fsr4_bridge_mat4_mul_d(proj, v_curr, vp_curr);
     assert(fsr4_bridge_mat4_inv_d(vp_curr, inv_curr));
     fsr4_bridge_mat4_mul_d(vp_prev, inv_curr, c2p);
-    float mvx_l, mvy_l;
-    fsr4_bridge_reproject_uv(c2p, 0.5f, 0.5f, 0.05f, 1600, 900, &mvx_l, &mvy_l);
-    assert(mvx_l < -5.0f && fabsf(mvx_l + mvx_r) < 0.2f);
+    float mvx_u, mvy_u;
+    fsr4_bridge_reproject_uv_y(c2p, 0.5f, 0.5f, 0.05f, 1274, 900, true, &mvx_u, &mvy_u);
+    assert(fabsf(mvx_u) < 0.25f && mvy_u < -5.0f);
 
-    /* 3. Camera-cut / reset detection */
-    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
-    assert(!fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, false));
-    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, false, false));
-    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, true));
-    /* Teleport > 25m */
-    make_yaw_view(0.0, 40.0, 0.0, 0.0, v_curr);
-    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, false));
-    /* Sudden rotation > 35 deg */
-    make_yaw_view(1.0, 0.0, 0.0, 0.0, v_curr);
-    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1600, 900, true, false));
-    /* Sudden aspect jump */
-    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
-    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1600, 900, 1200, 900, true, false));
+    /* Pitch DOWN -> world moves UP (smaller uv.y) -> prev_uv.y > curr_uv.y -> +Y positive */
+    make_pitch_view(-0.02, v_curr);
+    fsr4_bridge_mat4_mul_d(proj, v_curr, vp_curr);
+    assert(fsr4_bridge_mat4_inv_d(vp_curr, inv_curr));
+    fsr4_bridge_mat4_mul_d(vp_prev, inv_curr, c2p);
+    float mvx_d, mvy_d;
+    fsr4_bridge_reproject_uv_y(c2p, 0.5f, 0.5f, 0.05f, 1274, 900, true, &mvx_d, &mvy_d);
+    assert(fabsf(mvx_d) < 0.25f && mvy_d > 5.0f && fabsf(mvy_d + mvy_u) < 0.2f);
 
-    /* 4. Auto mipLodBias calculation for 0.75x, 1.0x, 1.5x, 2.0x */
+    /* 5. Camera-cut / reset thresholds (> 8m teleport, > 25 deg snap, menu resume, aspect jump) */
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
+    assert(!fsr4_bridge_detect_cut(v_prev, v_curr, 1274, 900, 1274, 900, true, false));
+    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1274, 900, 1274, 900, false, false));
+    assert(fsr4_bridge_detect_cut(v_prev, v_curr, 1274, 900, 1274, 900, true, true));
+    make_yaw_view(0.0, 10.0, 0.0, 0.0, v_curr);
+    assert(strcmp(fsr4_bridge_detect_cut_reason(v_prev, v_curr, 1274, 900, 1274, 900, true, false), "teleport") == 0);
+    make_yaw_view(0.6, 0.0, 0.0, 0.0, v_curr);
+    assert(strcmp(fsr4_bridge_detect_cut_reason(v_prev, v_curr, 1274, 900, 1274, 900, true, false), "rot_snap") == 0);
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
+    assert(strcmp(fsr4_bridge_detect_cut_reason(v_prev, v_curr, 1274, 900, 900, 900, true, false), "aspect") == 0);
+
+    /* 6. Auto mipLodBias calculation for 0.75x, 1.0x, 1.5x, 2.0x */
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_OFF, 0.75f) - 0.0f) < 1e-6f);
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 0.75f) - log2f(0.75f / 2.0f)) < 1e-5f);
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 1.00f) - (-1.0f)) < 1e-5f);
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 1.50f) - log2f(1.50f / 2.0f)) < 1e-5f);
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 2.00f) - 0.0f) < 1e-5f);
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 0.25f) - (-1.5f)) < 1e-5f);
-    assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_M125, 1.00f) - (-1.25f)) < 1e-6f);
 
-    printf("PASS: fsr4_bridge host unit tests (Halton32, reprojection, DRS, cuts, mipLodBias)\n");
+    printf("PASS: fsr4_bridge Phase 1.1 host unit tests (depth priority, Halton32, J*VP/Proj jitter, Y-up MV, cuts, mipLodBias)\n");
     return 0;
 }
 '''

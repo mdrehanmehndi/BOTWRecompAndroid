@@ -26,6 +26,7 @@
 #include "../../benchmark_perf.h"
 #include "../../rt.h"
 #include "vk.h"
+#include "fsr4_bridge.h"
 
 enum { REQ_EXEC, REQ_PRESENT, REQ_FENCE, REQ_CALL };
 static void snap_buf_put(uint8_t *b);  // (below: a list copy's buffer back to the pool)
@@ -33,6 +34,7 @@ typedef struct { int type; uint64_t a; void *p; uint64_t id; } Req;
 
 #define QN 4096  // requests in flight (a frame has a few dozen)
 static Req q[QN];
+static uint64_t q_frame_seq[QN];  // guest_frame_seq captured on producer side for FSR 4 Bridge camera lock
 static uint64_t q_head, q_tail;   // q_tail: next id to queue (ids start at 1), q_head: next to run
 static uint64_t q_done;           // the last id the render thread finished
 static int q_presents;            // PRESENT requests queued and not finished (the game's lead)
@@ -99,7 +101,9 @@ static void *render_main(void *arg) {
         if (q_head == q_tail) vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is)
         while (q_head == q_tail) pthread_cond_wait(&q_more, &q_lock);
         Req r = q[q_head % QN];
+        uint64_t r_fseq = q_frame_seq[q_head % QN];
         pthread_mutex_unlock(&q_lock);
+        if (r.type == REQ_EXEC || r.type == REQ_PRESENT) fsr4_bridge_set_render_guest_seq(r_fseq);
         vk_wd_set(r.type == REQ_EXEC ? WD_R_TRANSLATE : r.type == REQ_PRESENT ? WD_R_PRESENT_REQ : r.type == REQ_FENCE ? WD_R_FENCE_REQ : WD_R_CALL_REQ, r.id);
         uint64_t t0 = plat_now_ns(), cpu0 = cpu_timing ? render_cpu_ns() : 0;
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (exec.c: LARECOMP_FRAME_TIMELINE)
@@ -129,7 +133,7 @@ static void *render_main(void *arg) {
     return NULL;
 }
 
-static uint64_t push(int type, uint64_t a, void *p) {
+static uint64_t push_seq(int type, uint64_t a, void *p, uint64_t fseq) {
     pthread_mutex_lock(&q_lock);
     if (!g_vk_render_started) {
         g_vk_render_started = true;
@@ -152,6 +156,7 @@ static uint64_t push(int type, uint64_t a, void *p) {
         vk_tl(type == REQ_EXEC ? "game: list sent" : type == REQ_PRESENT ? "game: present sent" : "game: fence sent", id, 0);
     }
     q[(id - 1) % QN] = (Req){type, a, p, id};
+    q_frame_seq[(id - 1) % QN] = fseq;
     // Capture admission after any queue-full wait. The consumer still needs q_lock to pop it.
     if (type == REQ_PRESENT && g_benchmark && bench_present_stages_on())
         bench_present_enqueued(a, plat_now_ns());
@@ -417,7 +422,7 @@ void vk_async_execute(uint64_t handle) {
     if (copy && s.nfence >= 0)
         for (int i = 0; i < s.nfence; i++) mark_fence((const CmdRec *)(copy + s.fence[i]), next);
     else mark_fences(handle, next, 0);
-    push(REQ_EXEC, handle, copy);  // (the render thread frees the copy once run)
+    push_seq(REQ_EXEC, handle, copy, fsr4_bridge_guest_frame_seq());  // (the render thread frees the copy once run)
     pthread_mutex_unlock(&p_lock);
 }
 
@@ -425,7 +430,8 @@ void vk_async_present(NvnTexture *t) {
     pthread_mutex_lock(&p_lock);
     uint64_t asked = plat_now_ns();
     if (g_benchmark) bench_handoff(asked);
-    push(REQ_PRESENT, asked, t);  // (a: when the game handed it over: device.c vsync_update)
+    uint64_t finished_seq = fsr4_bridge_guest_frame_present();
+    push_seq(REQ_PRESENT, asked, t, finished_seq);  // (a: when the game handed it over: device.c vsync_update)
     pthread_mutex_unlock(&p_lock);
 }
 
@@ -441,14 +447,14 @@ void vk_async_call(void (*fn)(void *), void *arg) {
         fn(arg);
         free(arg);
     } else {
-        push(REQ_CALL, (uint64_t)(uintptr_t)fn, arg);
+        push_seq(REQ_CALL, (uint64_t)(uintptr_t)fn, arg, 0);
     }
     pthread_mutex_unlock(&p_lock);
 }
 
 uint64_t vk_async_fence(uint64_t guest_sync) {
     pthread_mutex_lock(&p_lock);
-    uint64_t id = push(REQ_FENCE, guest_sync, NULL);
+    uint64_t id = push_seq(REQ_FENCE, guest_sync, NULL, 0);
     pthread_mutex_unlock(&p_lock);
     return id;
 }

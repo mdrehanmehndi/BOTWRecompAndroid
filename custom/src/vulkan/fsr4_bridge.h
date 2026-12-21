@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-// ---- FSR 4 Bridge (Phase 1) settings enums (persisted in custom_settings.ini) ----
+// ---- FSR 4 Bridge (Phase 1.1) settings enums (persisted in custom_settings.ini) ----
 enum {
     FSR4_MIP_BIAS_OFF  = 0,  //  0.00
     FSR4_MIP_BIAS_AUTO = 1,  //  clamp(log2(render_scale / 2.0f), -1.5f, 0.0f)
@@ -21,18 +21,22 @@ enum {
 
 enum {
     FSR4_DBG_OFF      = 0,
-    FSR4_DBG_MV       = 1,  // Motion Vectors (static = pure black, +X pan right = red, -X = green, Y = blue)
-    FSR4_DBG_DEPTH    = 2,  // Linearized full-res reversed-Z depth
+    FSR4_DBG_MV       = 1,  // Motion Vectors (static = pure black, smooth soft R/G/B/C directional colors)
+    FSR4_DBG_DEPTH    = 2,  // Linearized full-res depth (near = bright, far = dark, sky = pure black)
     FSR4_DBG_REACTIVE = 3,  // Disocclusion / silhouette / sky reactive mask (R8_UNORM)
-    FSR4_DBG_JITTER   = 4,  // Sub-pixel Halton (2, 3) jitter delta visualization
+    FSR4_DBG_JITTER   = 4,  // Sub-pixel Halton (2, 3) jitter delta visualization (upper-left below FPS)
     FSR4_DBG_COUNT    = 5
 };
 
 enum {
-    FSR4_SYNC_NONE          = 0,
-    FSR4_SYNC_GPU_UBO       = 1,  // Locked V + P extracted directly from G-buffer vertex cbuf on render thread
-    FSR4_SYNC_GPU_P_RING_V  = 2,  // GPU P from cbuf + scene_frame-tagged ring V
-    FSR4_SYNC_RING_TAG      = 3,  // Exact scene_frame match in CPU->render ring buffer
+    FSR4_SYNC_NONE     = 0,
+    FSR4_SYNC_CPU_RING = 1,  // Exact guest_frame_seq-locked canonical CPU (view, proj) snapshot
+};
+
+enum {
+    FSR4_JITTER_MATCH_NONE = 0,
+    FSR4_JITTER_MATCH_PROJ = 1,
+    FSR4_JITTER_MATCH_VP   = 2,
 };
 
 // Pure math / policy helpers (host unit-testable without Vulkan headers)
@@ -42,23 +46,32 @@ void  fsr4_bridge_compute_jitter(uint32_t phase_idx, uint32_t render_w, uint32_t
                                  float *out_jx_ndc, float *out_jy_ndc);
 float fsr4_bridge_mip_lod_bias_value(int mode, float render_scale);
 
-// Pure C double-precision reprojection & camera-cut helpers (host unit-testable)
-typedef struct {
-    double m_curr_to_prev[16];  // Column-major 4x4: unjittered_VP_prev * inv(unjittered_VP_curr)
-    bool   valid;
-} Fsr4ReprojState;
+int   fsr4_depth_fmt_bits(uint32_t vk_fmt);
+bool  fsr4_depth_pass_better(uint32_t cur_vw, uint32_t cur_vh, uint32_t cur_aw, uint32_t cur_ah, uint32_t cur_fmt,
+                             uint32_t cand_vw, uint32_t cand_vh, uint32_t cand_aw, uint32_t cand_ah, uint32_t cand_fmt,
+                             bool have_cur);
 
-void fsr4_bridge_mat4_mul_d(const double a[16], const double b[16], double out[16]);
-bool fsr4_bridge_mat4_inv_d(const double m[16], double inv[16]);
-void fsr4_bridge_view34_to_col44(const float v34[12], double out[16]);
-void fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, float aspect,
-                                 bool flip_y, double out[16]);
-bool fsr4_bridge_detect_cut(const double view_prev[16], const double view_curr[16],
-                            uint32_t prev_rw, uint32_t prev_rh, uint32_t rw, uint32_t rh,
-                            bool had_prev, bool menu_resumed);
-void fsr4_bridge_reproject_uv(const double curr_to_prev[16], float curr_uv_x, float curr_uv_y,
-                              float depth_z, uint32_t render_w, uint32_t render_h,
-                              float *out_mv_px_x, float *out_mv_px_y);
+void  fsr4_bridge_mat4_mul_d(const double a[16], const double b[16], double out[16]);
+bool  fsr4_bridge_mat4_inv_d(const double m[16], double inv[16]);
+void  fsr4_bridge_view34_to_col44(const float v34[12], double out[16]);
+void  fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, float aspect,
+                                  bool flip_y, double out[16]);
+const char *fsr4_bridge_detect_cut_reason(const double view_prev[16], const double view_curr[16],
+                                          uint32_t prev_rw, uint32_t prev_rh, uint32_t rw, uint32_t rh,
+                                          bool had_prev, bool menu_resumed);
+bool  fsr4_bridge_detect_cut(const double view_prev[16], const double view_curr[16],
+                             uint32_t prev_rw, uint32_t prev_rh, uint32_t rw, uint32_t rh,
+                             bool had_prev, bool menu_resumed);
+void  fsr4_bridge_reproject_uv_y(const double curr_to_prev[16], float curr_uv_x, float curr_uv_y,
+                                 float depth_z, uint32_t render_w, uint32_t render_h,
+                                 bool ndc_y_up, float *out_mv_px_x, float *out_mv_px_y);
+void  fsr4_bridge_reproject_uv(const double curr_to_prev[16], float curr_uv_x, float curr_uv_y,
+                               float depth_z, uint32_t render_w, uint32_t render_h,
+                               float *out_mv_px_x, float *out_mv_px_y);
+bool  fsr4_bridge_match_and_jitter_mat4(const float mat[16], const double canon_proj[16],
+                                        const double canon_vp[16], float jx_ndc, float jy_ndc,
+                                        bool ndc_y_up, float out_patched[16],
+                                        int *out_kind, bool *out_col_major);
 
 // Runtime queries (cheap, zero-overhead when disabled)
 bool  fsr4_bridge_is_enabled(void);
@@ -66,7 +79,12 @@ bool  fsr4_bridge_jitter_active(void);
 bool  fsr4_bridge_bypass_fxaa(void);
 float fsr4_bridge_active_mip_lod_bias(void);
 
-// Tagged CPU->render-thread camera ring buffer (safe under async command-list translation)
+// Guest-side monotonic frame sequence & canonical CPU camera snapshot ring (async 1-frame-ahead safe)
+uint64_t fsr4_bridge_guest_frame_seq(void);
+uint64_t fsr4_bridge_guest_frame_present(void);
+void     fsr4_bridge_set_render_guest_seq(uint64_t guest_seq);
+uint64_t fsr4_bridge_render_guest_seq(void);
+
 void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]);
 void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z,
                                float tan_half_y, float aspect);
@@ -76,11 +94,13 @@ void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z,
 struct NvnTexture;
 struct TexBackend;
 
-void fsr4_bridge_note_scene_pass(struct NvnTexture *color0, struct NvnTexture *depth,
-                                 float vp_w, float vp_h, uint64_t scene_frame);
-bool fsr4_bridge_maybe_patch_gbuf_ubo(const float *ubo_f, uint64_t size_bytes,
-                                      uint64_t scene_frame, bool allow_jitter,
-                                      float *out_patched_proj_16, uint32_t *out_byte_off);
+void fsr4_bridge_note_scene_pass(struct NvnTexture *color0, int ncolor, struct NvnTexture *depth,
+                                 float vp_w, float vp_h, uint64_t render_frame, bool clearing_depth,
+                                 float depth_clear_val);
+void fsr4_bridge_on_depth_clear(VkCommandBuffer cb, struct NvnTexture *depth);
+bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t size_bytes,
+                                      uint64_t render_frame, bool allow_jitter,
+                                      float *out_patched_16, uint32_t *out_byte_off);
 bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, struct NvnTexture *color_tex,
                                     struct TexBackend *color_b, uint32_t out_w, uint32_t out_h,
                                     struct TexBackend **out_override_img,

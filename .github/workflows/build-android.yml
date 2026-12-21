@@ -4,6 +4,12 @@ on:
   push:
     branches: ["modular-v082", "feat/fsr4-npu"]
   workflow_dispatch:
+    inputs:
+      build_full_apk:
+        description: "Build full APK instead of hotfix-only libmain.so on feat/fsr4-npu"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -16,6 +22,29 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 2
+
+      - name: Decide hotfix-only vs full APK build
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.build_full_apk }}" = "true" ]; then
+            echo "full_apk=true" >> "$GITHUB_OUTPUT"
+            echo "Mode: full APK (workflow_dispatch build_full_apk=true)"
+          elif [ "${{ github.ref_name }}" != "feat/fsr4-npu" ]; then
+            echo "full_apk=true" >> "$GITHUB_OUTPUT"
+            echo "Mode: full APK (branch ${{ github.ref_name }})"
+          else
+            CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "android/")
+            echo "Changed files:"
+            echo "$CHANGED"
+            if echo "$CHANGED" | grep -qE '^android/'; then
+              echo "full_apk=true" >> "$GITHUB_OUTPUT"
+              echo "Mode: full APK (android/ changed)"
+            else
+              echo "full_apk=false" >> "$GITHUB_OUTPUT"
+              echo "Mode: hotfix-only libmain.so (~3 MB artifact)"
+            fi
+          fi
 
       - name: Run widescreen & camera host unit tests
         run: python3 tools/test_fullscreen_narrow.py
@@ -54,7 +83,15 @@ jobs:
             bash android/deps/build_gen_deps.sh
           fi
 
+      - name: Build hotfix-only native libmain.so (arm64-v8a)
+        if: steps.mode.outputs.full_apk != 'true'
+        working-directory: android/botwrecompandroid
+        run: |
+          chmod +x gradlew
+          ./gradlew ':app:buildCMakeRelWithDebInfo[arm64-v8a]' --no-daemon
+
       - name: Decode persistent release keystore
+        if: steps.mode.outputs.full_apk == 'true'
         run: |
           if [ -z "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
             echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing"
@@ -64,6 +101,7 @@ jobs:
           keytool -list -v -keystore "${{ runner.temp }}/release.jks" -alias "${{ secrets.ANDROID_KEY_ALIAS }}" -storepass "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" | grep -E "Alias name:|SHA256:"
 
       - name: Build Standard Android APK (arm64-v8a)
+        if: steps.mode.outputs.full_apk == 'true'
         working-directory: android/botwrecompandroid
         env:
           ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
@@ -75,6 +113,7 @@ jobs:
           ./gradlew assembleStandardRelease --no-daemon
 
       - name: Verify APK signing certificate (must match persistent release key)
+        if: steps.mode.outputs.full_apk == 'true'
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           APKSIGNER="$SDK/build-tools/36.0.0/apksigner"
@@ -89,14 +128,27 @@ jobs:
             exit 1
           fi
 
-      - name: Stage standard release APK and arm64-v8a libmain.so hotfix bundle
+      - name: Stage libmain.so hotfix bundle and verify 16 KB ELF alignment
         run: |
           mkdir -p dist
-          STD_APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
-          cp "$STD_APK" dist/BOTWRecompAndroid-standard-release.apk
-          SO=$(find android/botwrecompandroid/app/build -path "*/standardRelease/*/arm64-v8a/libmain.so" -o -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
+          if [ "${{ steps.mode.outputs.full_apk }}" = "true" ]; then
+            STD_APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
+            cp "$STD_APK" dist/BOTWRecompAndroid-standard-release.apk
+            SO=$(find android/botwrecompandroid/app/build -path "*/standardRelease/*/arm64-v8a/libmain.so" -o -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
+          else
+            SO=$(find android/botwrecompandroid/app/build/intermediates/cxx -path "*/obj/arm64-v8a/libmain.so" | head -n 1)
+            if [ -z "$SO" ]; then
+              SO=$(find android/botwrecompandroid/app/build -name "libmain.so" | grep "arm64-v8a" | head -n 1)
+            fi
+          fi
+          test -n "$SO"
           echo "Found standalone libmain.so: $SO"
           cp "$SO" dist/libmain.so
+          # Strip debug symbols for compact hotfix (~6 MB raw, ~2-3 MB zipped) matching release APK packaging
+          NDK_STRIP="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          if [ "${{ steps.mode.outputs.full_apk }}" != "true" ] && [ -x "$NDK_STRIP" ]; then
+            "$NDK_STRIP" --strip-unneeded dist/libmain.so
+          fi
           SHA=$(sha256sum dist/libmain.so | awk '{print $1}')
           SIZE=$(wc -c < dist/libmain.so | tr -d ' ')
           printf "%s  libmain.so\n" "$SHA" > dist/libmain.so.sha256
@@ -133,6 +185,7 @@ jobs:
           '
 
       - name: Verify required Recompiled Mode libs and custom shell assets in standard release APK
+        if: steps.mode.outputs.full_apk == 'true'
         run: |
           LISTING=$(unzip -l dist/BOTWRecompAndroid-standard-release.apk)
           for req in \
@@ -156,7 +209,17 @@ jobs:
           done
           echo "Verified all required Recompiled Mode binaries and 6 custom UI/Title .bps patches."
 
-      - name: Upload APK and hotfix libmain.so artifacts
+      - name: Upload tiny hotfix-only libmain.so artifact (~3 MB)
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecompAndroid-v082-fsr4-hotfix-so
+          path: |
+            dist/libmain.so
+            dist/libmain.so.sha256
+            dist/hotfix_manifest.json
+
+      - name: Upload full APK artifact (when built)
+        if: steps.mode.outputs.full_apk == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: BOTWRecompAndroid-v082-fsr4-phase1-test

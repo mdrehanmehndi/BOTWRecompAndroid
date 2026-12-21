@@ -2913,7 +2913,6 @@ static void begin_pass(void) {
     vk_end_pass();
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE) {
         g_scene_frame = renderer_present_count();
-        fsr4_bridge_note_scene_pass(st.rt.color[0], st.rt.depth, st.viewport[0][2], st.viewport[0][3], g_scene_frame);
         static float last_w, last_h;  // (LARECOMP_LOG_SCENE=1: the game's dynamic resolution, the G-buffer's size)
         static int log_scene = -1;
         if (log_scene < 0) log_scene = getenv("LARECOMP_LOG_SCENE") != NULL;
@@ -3161,6 +3160,15 @@ static void begin_pass(void) {
             // The clear scanner distinguishes depth and stencil; feedback tracks their shared image.
             cleared_at_load = (done & 0xffu) | ((done >> 8) ? 1u << 8 : 0);
         }
+    }
+    if (st.rt.depth && st.rt.ncolor >= 1 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE &&
+        fsr4_bridge_is_enabled()) {
+        bool clr_d = has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        if (clr_d) fsr4_bridge_on_depth_clear(vk_cmd(), st.rt.depth);
+        fsr4_bridge_note_scene_pass(st.rt.color[0], st.rt.ncolor, st.rt.depth,
+                                    st.viewport[0][2], st.viewport[0][3],
+                                    renderer_present_count(), clr_d,
+                                    clr_d ? da.clearValue.depthStencil.depth : 0.0f);
     }
     if (unowned_wb) {
         for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) {
@@ -6039,15 +6047,15 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
         if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
     }
-    if (stage == 0 && idx == 0 && size >= 0x100 && st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] &&
+    if (stage == 0 && idx >= 0 && idx < 5 && size >= 64 && st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] &&
         vk_texture_scale_group(st.rt.color[0]) == RS_SCENE && fsr4_bridge_is_enabled()) {
-        float patched_proj[16];
+        float patched_16[16];
         uint32_t p_off = 0;
-        if (fsr4_bridge_maybe_patch_gbuf_ubo((const float *)(uintptr_t)r.addr, size, g_scene_frame,
-                                             true, patched_proj, &p_off) &&
+        if (fsr4_bridge_maybe_patch_gbuf_ubo(idx, (const float *)(uintptr_t)r.addr, size,
+                                             renderer_present_count(), true, patched_16, &p_off) &&
             (uint64_t)p_off + 64 <= size) {
             VkSpan c = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
-            memcpy((uint8_t *)c.ptr + p_off, patched_proj, sizeof patched_proj);
+            memcpy((uint8_t *)c.ptr + p_off, patched_16, sizeof patched_16);
             return ubo_span(c, size);
         }
     }
@@ -12068,6 +12076,8 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_CLEAR_DEPTH_STENCIL:
             snap_reason = "clear-depth"; snapshots_invalidate(NULL);
+            if (!in_pass && st.rt.depth && r->x[0] != 0 && fsr4_bridge_is_enabled())
+                fsr4_bridge_on_depth_clear(vk_cmd(), st.rt.depth);
             if (ct_on() && st.rt.depth)
                 LOG("[ct] clear-depth %p d%d s%d sc %d %d %d %d\n", (void *)st.rt.depth, r->x[0] != 0, r->x[2] != 0, st.scissor[0][0],
                     st.scissor[0][1], st.scissor[0][2], st.scissor[0][3]);

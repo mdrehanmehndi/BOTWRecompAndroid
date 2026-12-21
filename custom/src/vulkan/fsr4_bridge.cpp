@@ -1,8 +1,10 @@
-// Phase 1 FSR 4 Bridge: Pre-HUD Full-Res Color/Depth Capture, Frame-Locked Camera Sync,
-// Shadow-Safe 32-Phase Halton (2,3) Jitter, Camera-Reconstructed Motion Vectors (R16G16_SFLOAT),
-// Reactive/Disocclusion Mask (R8_UNORM), Live Debug Views, and Safe 3D-only mipLodBias.
-//
-// Zero overhead when fsr4_bridge_enable == false (all settings default OFF on shell-test).
+// Phase 1.1 FSR 4 Bridge:
+// - Full-res main G-buffer depth selection & clear/overwrite snapshot protection (never D16 637x450)
+// - Canonical guest_frame_seq-locked CPU_RING camera sync (zero GPU_UBO guessing, zero async race)
+// - Surgical numerical Proj / J*VP 32-phase Halton (2,3) jitter (zero camera warp)
+// - Reprojection compute pass with negative-height viewport NDC-Y polarity (ndc_y_up = true)
+// - Strictly monotonic Linear Depth (near=bright, far=dark, sky=pure black) & soft MV debug view
+// - Jitter Delta debug box moved to upper-left below FPS counter (clear of virtual thumbstick)
 #include <atomic>
 #include <math.h>
 #include <pthread.h>
@@ -25,7 +27,6 @@ extern "C" {
 extern uint64_t vk_scene_frame(void);
 extern uint64_t renderer_present_count(void);
 extern void renderer_texture_scale(NvnTexture *t, float *sx, float *sy);
-extern void renderer_get_scene_scale(float *sx, float *sy);
 extern bool framepace_on_title(void);
 extern bool framepace_in_menu(void);
 extern bool widescreen_is_map_active(void);
@@ -59,7 +60,6 @@ void fsr4_bridge_compute_jitter(uint32_t phase_idx, uint32_t render_w, uint32_t 
         if (out_jy_ndc) *out_jy_ndc = 0.0f;
         return;
     }
-    // 32-phase Halton (2, 3) strictly inside [-0.5, +0.5] px
     uint32_t idx = (phase_idx % 32u) + 1u;
     float jx = fsr4_halton(idx, 2u) - 0.5f;
     float jy = fsr4_halton(idx, 3u) - 0.5f;
@@ -89,6 +89,48 @@ float fsr4_bridge_mip_lod_bias_value(int mode, float render_scale) {
     case FSR4_MIP_BIAS_M140: return -1.40f;
     default: return 0.0f;
     }
+}
+
+int fsr4_depth_fmt_bits(uint32_t vk_fmt) {
+    switch (vk_fmt) {
+    case 126: /* VK_FORMAT_D32_SFLOAT */
+    case 130: /* VK_FORMAT_D32_SFLOAT_S8_UINT */
+        return 32;
+    case 129: /* VK_FORMAT_D24_UNORM_S8_UINT */
+        return 24;
+    case 124: /* VK_FORMAT_D16_UNORM */
+    case 127: /* VK_FORMAT_D16_UNORM_S8_UINT */
+        return 16;
+    default:
+        return 0;
+    }
+}
+
+bool fsr4_depth_pass_better(uint32_t cur_vw, uint32_t cur_vh, uint32_t cur_aw, uint32_t cur_ah, uint32_t cur_fmt,
+                            uint32_t cand_vw, uint32_t cand_vh, uint32_t cand_aw, uint32_t cand_ah, uint32_t cand_fmt,
+                            bool have_cur) {
+    int cand_bits = fsr4_depth_fmt_bits(cand_fmt);
+    if (cand_bits == 0 || cand_vw < 16u || cand_vh < 16u) return false;
+    if (!have_cur) return true;
+
+    uint64_t cur_area  = (uint64_t)cur_vw * (uint64_t)cur_vh;
+    uint64_t cand_area = (uint64_t)cand_vw * (uint64_t)cand_vh;
+    uint64_t cur_aarea = (uint64_t)cur_aw * (uint64_t)cur_ah;
+    uint64_t cand_aarea = (uint64_t)cand_aw * (uint64_t)cand_ah;
+    int cur_bits = fsr4_depth_fmt_bits(cur_fmt);
+
+    bool cur_full  = cur_aarea > 0 && cur_area * 100u >= cur_aarea * 85u;
+    bool cand_full = cand_aarea > 0 && cand_area * 100u >= cand_aarea * 85u;
+    bool cur_good  = cur_full && cur_bits >= 24;
+    bool cand_good = cand_full && cand_bits >= 24;
+
+    if (cand_good != cur_good) return cand_good;
+    // Never let a clearly smaller viewport overwrite a larger one (e.g. 637x450 over 1274x900)
+    if (cand_area * 100u < cur_area * 95u) return false;
+    if (cand_area * 95u > cur_area * 100u) return true;
+    // Comparable viewport area: prefer higher depth precision (D32F/D24S8 over D16_UNORM)
+    if (cand_bits > cur_bits) return true;
+    return false;
 }
 
 void fsr4_bridge_mat4_mul_d(const double a[16], const double b[16], double out[16]) {
@@ -139,7 +181,6 @@ bool fsr4_bridge_mat4_inv_d(const double m[16], double inv[16]) {
 }
 
 void fsr4_bridge_view34_to_col44(const float v34[12], double out[16]) {
-    // sead::Matrix34f row-major -> column-major 4x4
     out[0] = v34[0];  out[4] = v34[1];  out[8]  = v34[2];  out[12] = v34[3];
     out[1] = v34[4];  out[5] = v34[5];  out[9]  = v34[6];  out[13] = v34[7];
     out[2] = v34[8];  out[6] = v34[9];  out[10] = v34[10]; out[14] = v34[11];
@@ -149,7 +190,7 @@ void fsr4_bridge_view34_to_col44(const float v34[12], double out[16]) {
 void fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, float aspect,
                                  bool flip_y, double out[16]) {
     memset(out, 0, 16 * sizeof(double));
-    double n = (near_z > 1e-4f) ? (double)near_z : 0.1;
+    double n = (near_z > 1e-4f) ? (double)near_z : 1.0;
     double f = (far_z > n + 1.0) ? (double)far_z : 25000.0;
     double ty = (tan_half_y > 1e-3f) ? (double)tan_half_y : 0.4663;
     double a = (aspect > 0.2f) ? (double)aspect : (16.0 / 9.0);
@@ -157,25 +198,24 @@ void fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, fl
     double fx = fy / a;
     out[0]  = fx;
     out[5]  = flip_y ? -fy : fy;
-    out[10] = n / (f - n);           // reversed-Z [1..0]
+    out[10] = n / (f - n);   // reversed-Z [1..0]: near->1, far->0
     out[11] = -1.0;
     out[14] = (f * n) / (f - n);
 }
 
-bool fsr4_bridge_detect_cut(const double view_prev[16], const double view_curr[16],
-                            uint32_t prev_rw, uint32_t prev_rh, uint32_t rw, uint32_t rh,
-                            bool had_prev, bool menu_resumed) {
-    if (!had_prev || menu_resumed) return true;
-    if (prev_rw == 0u || prev_rh == 0u || rw == 0u || rh == 0u) return true;
-    // Aspect jump > 5% or sudden DRS jump > 35%
+const char *fsr4_bridge_detect_cut_reason(const double view_prev[16], const double view_curr[16],
+                                          uint32_t prev_rw, uint32_t prev_rh, uint32_t rw, uint32_t rh,
+                                          bool had_prev, bool menu_resumed) {
+    if (!had_prev) return "no_prev";
+    if (menu_resumed) return "menu_resume";
+    if (prev_rw == 0u || prev_rh == 0u || rw == 0u || rh == 0u) return "bad_size";
     float prev_a = (float)prev_rw / (float)prev_rh;
     float curr_a = (float)rw / (float)rh;
-    if (fabsf(curr_a - prev_a) / fmaxf(prev_a, 1e-3f) > 0.05f) return true;
+    if (fabsf(curr_a - prev_a) / fmaxf(prev_a, 1e-3f) > 0.05f) return "aspect";
     float rx = fabsf((float)rw - (float)prev_rw) / fmaxf((float)prev_rw, 1.0f);
     float ry = fabsf((float)rh - (float)prev_rh) / fmaxf((float)prev_rh, 1.0f);
-    if (rx > 0.35f || ry > 0.35f) return true;
+    if (rx > 0.35f || ry > 0.35f) return "drs_jump";
 
-    // Camera translation & forward-angle deltas from world-space camera basis
     double p_pos[3] = {
         -(view_prev[0] * view_prev[12] + view_prev[1] * view_prev[13] + view_prev[2] * view_prev[14]),
         -(view_prev[4] * view_prev[12] + view_prev[5] * view_prev[13] + view_prev[6] * view_prev[14]),
@@ -188,19 +228,25 @@ bool fsr4_bridge_detect_cut(const double view_prev[16], const double view_curr[1
     };
     double dx = c_pos[0] - p_pos[0], dy = c_pos[1] - p_pos[1], dz = c_pos[2] - p_pos[2];
     double dist2 = dx * dx + dy * dy + dz * dz;
-    if (!isfinite(dist2) || dist2 > 25.0 * 25.0) return true;  // >25m teleport / cut
+    if (!isfinite(dist2) || dist2 > 8.0 * 8.0) return "teleport";  // > 8.0 m
 
-    // Forward vector is row 2 negated: -(view[2], view[6], view[10])
     double dot_fwd = view_prev[2] * view_curr[2] + view_prev[6] * view_curr[6] + view_prev[10] * view_curr[10];
-    if (!isfinite(dot_fwd) || dot_fwd < 0.81915) return true;  // >35 deg single-frame snap
-    return false;
+    if (!isfinite(dot_fwd) || dot_fwd < 0.9063078) return "rot_snap";  // > 25 deg
+    return "none";
 }
 
-void fsr4_bridge_reproject_uv(const double curr_to_prev[16], float curr_uv_x, float curr_uv_y,
-                              float depth_z, uint32_t render_w, uint32_t render_h,
-                              float *out_mv_px_x, float *out_mv_px_y) {
+bool fsr4_bridge_detect_cut(const double view_prev[16], const double view_curr[16],
+                            uint32_t prev_rw, uint32_t prev_rh, uint32_t rw, uint32_t rh,
+                            bool had_prev, bool menu_resumed) {
+    return strcmp(fsr4_bridge_detect_cut_reason(view_prev, view_curr, prev_rw, prev_rh, rw, rh,
+                                                had_prev, menu_resumed), "none") != 0;
+}
+
+void fsr4_bridge_reproject_uv_y(const double curr_to_prev[16], float curr_uv_x, float curr_uv_y,
+                                float depth_z, uint32_t render_w, uint32_t render_h,
+                                bool ndc_y_up, float *out_mv_px_x, float *out_mv_px_y) {
     double nx = (double)curr_uv_x * 2.0 - 1.0;
-    double ny = (double)curr_uv_y * 2.0 - 1.0;
+    double ny = ndc_y_up ? (1.0 - (double)curr_uv_y * 2.0) : ((double)curr_uv_y * 2.0 - 1.0);
     double nz = (double)depth_z;
     double cx = curr_to_prev[0] * nx + curr_to_prev[4] * ny + curr_to_prev[8]  * nz + curr_to_prev[12];
     double cy = curr_to_prev[1] * nx + curr_to_prev[5] * ny + curr_to_prev[9]  * nz + curr_to_prev[13];
@@ -210,8 +256,9 @@ void fsr4_bridge_reproject_uv(const double curr_to_prev[16], float curr_uv_x, fl
         if (out_mv_px_y) *out_mv_px_y = 0.0f;
         return;
     }
-    double puvx = (cx / cw) * 0.5 + 0.5;
-    double puvy = (cy / cw) * 0.5 + 0.5;
+    double pnx = cx / cw, pny = cy / cw;
+    double puvx = pnx * 0.5 + 0.5;
+    double puvy = ndc_y_up ? (0.5 - pny * 0.5) : (pny * 0.5 + 0.5);
     double vx = puvx - (double)curr_uv_x;
     double vy = puvy - (double)curr_uv_y;
     if (!isfinite(vx) || !isfinite(vy) || fabs(vx) > 4.0 || fabs(vy) > 4.0) {
@@ -221,8 +268,103 @@ void fsr4_bridge_reproject_uv(const double curr_to_prev[16], float curr_uv_x, fl
     if (out_mv_px_y) *out_mv_px_y = (float)(vy * (double)render_h);
 }
 
+void fsr4_bridge_reproject_uv(const double curr_to_prev[16], float curr_uv_x, float curr_uv_y,
+                              float depth_z, uint32_t render_w, uint32_t render_h,
+                              float *out_mv_px_x, float *out_mv_px_y) {
+    fsr4_bridge_reproject_uv_y(curr_to_prev, curr_uv_x, curr_uv_y, depth_z,
+                               render_w, render_h, true, out_mv_px_x, out_mv_px_y);
+}
+
+static bool close_mat_xyw(const float m[16], const double ref[16], bool col_major, float tol) {
+    // Compare X (row 0), Y (row 1, allowing uniform Y-sign flip), and W (row 3)
+    for (int i = 0; i < 16; i++) if (!isfinite(m[i])) return false;
+    double y_sign = 1.0;
+    int probe_idx = col_major ? 5 : 5;
+    double ref_y = ref[5];
+    if (fabs(ref_y) > 0.05 && (double)m[probe_idx] * ref_y < 0.0) y_sign = -1.0;
+
+    // Also probe row 1 max element for VP (where ref[5] might be near 0 during steep pitch)
+    if (fabs(ref_y) <= 0.05) {
+        for (int c = 0; c < 4; c++) {
+            double rv = ref[c * 4 + 1];
+            double mv = col_major ? (double)m[c * 4 + 1] : (double)m[1 * 4 + c];
+            if (fabs(rv) > 0.1) { y_sign = (mv * rv < 0.0) ? -1.0 : 1.0; break; }
+        }
+    }
+
+    static const int rows[3] = {0, 1, 3};
+    for (int ri = 0; ri < 3; ri++) {
+        int r = rows[ri];
+        double s = (r == 1) ? y_sign : 1.0;
+        for (int c = 0; c < 4; c++) {
+            double mv = col_major ? (double)m[c * 4 + r] : (double)m[r * 4 + c];
+            double rv = ref[c * 4 + r] * s;
+            double scale = fabs(rv) > 1.0 ? fabs(rv) : 1.0;
+            if (fabs(mv - rv) > (double)tol * scale) return false;
+        }
+    }
+    return true;
+}
+
+bool fsr4_bridge_match_and_jitter_mat4(const float mat[16], const double canon_proj[16],
+                                       const double canon_vp[16], float jx_ndc, float jy_ndc,
+                                       bool ndc_y_up, float out_patched[16],
+                                       int *out_kind, bool *out_col_major) {
+    if (out_kind) *out_kind = FSR4_JITTER_MATCH_NONE;
+    if (out_col_major) *out_col_major = true;
+    if (!mat || !canon_proj || !canon_vp || !out_patched) return false;
+
+    const float eff_jy = ndc_y_up ? -jy_ndc : jy_ndc;
+    const float tol = 1e-3f;
+
+    // 1. Standalone projection match (col-major or row-major)
+    for (int cm = 1; cm >= 0; cm--) {
+        bool is_cm = (cm != 0);
+        if (close_mat_xyw(mat, canon_proj, is_cm, tol)) {
+            memcpy(out_patched, mat, 16 * sizeof(float));
+            if (is_cm) {
+                float sgn_w = (out_patched[11] < 0.0f) ? -1.0f : 1.0f;
+                out_patched[8] += jx_ndc * sgn_w;
+                out_patched[9] += eff_jy * sgn_w;
+            } else {
+                float sgn_w = (out_patched[14] < 0.0f) ? -1.0f : 1.0f;
+                out_patched[2] += jx_ndc * sgn_w;
+                out_patched[6] += eff_jy * sgn_w;
+            }
+            if (out_kind) *out_kind = FSR4_JITTER_MATCH_PROJ;
+            if (out_col_major) *out_col_major = is_cm;
+            return true;
+        }
+    }
+
+    // 2. Pre-multiplied VP match (J * VP left-multiplication: NEVER poke M[2][0..1] directly!)
+    for (int cm = 1; cm >= 0; cm--) {
+        bool is_cm = (cm != 0);
+        if (close_mat_xyw(mat, canon_vp, is_cm, tol)) {
+            memcpy(out_patched, mat, 16 * sizeof(float));
+            if (is_cm) {
+                for (int c = 0; c < 4; c++) {
+                    float w = out_patched[c * 4 + 3];
+                    out_patched[c * 4 + 0] += jx_ndc * w;
+                    out_patched[c * 4 + 1] += eff_jy * w;
+                }
+            } else {
+                for (int c = 0; c < 4; c++) {
+                    float w = out_patched[3 * 4 + c];
+                    out_patched[0 * 4 + c] += jx_ndc * w;
+                    out_patched[1 * 4 + c] += eff_jy * w;
+                }
+            }
+            if (out_kind) *out_kind = FSR4_JITTER_MATCH_VP;
+            if (out_col_major) *out_col_major = is_cm;
+            return true;
+        }
+    }
+    return false;
+}
+
 // ============================================================================
-// Runtime Settings Queries (cheap, zero-overhead when OFF)
+// Runtime Settings Queries (zero-overhead when OFF)
 // ============================================================================
 
 bool fsr4_bridge_is_enabled(void) {
@@ -249,12 +391,12 @@ float fsr4_bridge_active_mip_lod_bias(void) {
 }
 
 // ============================================================================
-// Tagged CPU -> Render-Thread Camera Ring Buffer
+// Guest-Frame-Locked Canonical CPU Camera Ring (async 1-frame-ahead safe!)
 // ============================================================================
 
-enum { FSR4_CAM_RING = 16 };
+enum { FSR4_CAM_RING = 32 };
 struct CamRingEntry {
-    uint64_t scene_frame;
+    uint64_t guest_seq;
     bool     has_view;
     bool     has_proj;
     float    view34[12];
@@ -262,25 +404,70 @@ struct CamRingEntry {
 };
 
 static pthread_mutex_t g_ring_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_guest_frame_seq = 1;
+static std::atomic<uint64_t> g_render_guest_seq{1};
+static bool g_latest_view_valid = false;
+static bool g_latest_proj_valid = false;
+static float g_latest_view34[12];
+static float g_latest_near = 1.0f, g_latest_far = 25000.0f, g_latest_tany = 0.4663f, g_latest_asp = 16.0f / 9.0f;
 static CamRingEntry g_cam_ring[FSR4_CAM_RING];
-static uint32_t g_cam_ring_head = 0;
+
+static CamRingEntry *ring_slot_locked(uint64_t seq) {
+    CamRingEntry *e = &g_cam_ring[seq % FSR4_CAM_RING];
+    if (e->guest_seq != seq) {
+        memset(e, 0, sizeof *e);
+        e->guest_seq = seq;
+        if (g_latest_view_valid) {
+            memcpy(e->view34, g_latest_view34, sizeof e->view34);
+            e->has_view = true;
+        }
+        if (g_latest_proj_valid) {
+            e->near_z = g_latest_near;
+            e->far_z = g_latest_far;
+            e->tan_half_y = g_latest_tany;
+            e->aspect = g_latest_asp;
+            e->has_proj = true;
+        }
+    }
+    return e;
+}
+
+uint64_t fsr4_bridge_guest_frame_seq(void) {
+    pthread_mutex_lock(&g_ring_mu);
+    uint64_t s = g_guest_frame_seq;
+    pthread_mutex_unlock(&g_ring_mu);
+    return s;
+}
+
+uint64_t fsr4_bridge_guest_frame_present(void) {
+    pthread_mutex_lock(&g_ring_mu);
+    uint64_t finished = g_guest_frame_seq;
+    // Seal finished frame's slot with latest canonical view/proj if not yet stamped
+    (void)ring_slot_locked(finished);
+    uint64_t next = finished + 1;
+    g_guest_frame_seq = next;
+    // Pre-seed next frame slot so steady frames without rt_persp_update keep valid proj
+    (void)ring_slot_locked(next);
+    pthread_mutex_unlock(&g_ring_mu);
+    return finished;
+}
+
+void fsr4_bridge_set_render_guest_seq(uint64_t guest_seq) {
+    if (guest_seq > 0) g_render_guest_seq.store(guest_seq, std::memory_order_release);
+}
+
+uint64_t fsr4_bridge_render_guest_seq(void) {
+    return g_render_guest_seq.load(std::memory_order_acquire);
+}
 
 void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]) {
+    (void)scene_frame;
     if (!fsr4_bridge_is_enabled() || !view_3x4) return;
     for (int i = 0; i < 12; i++) if (!isfinite(view_3x4[i])) return;
     pthread_mutex_lock(&g_ring_mu);
-    CamRingEntry *e = nullptr;
-    for (int i = 0; i < FSR4_CAM_RING; i++) {
-        if (g_cam_ring[i].scene_frame == scene_frame && (g_cam_ring[i].has_view || g_cam_ring[i].has_proj)) {
-            e = &g_cam_ring[i];
-            break;
-        }
-    }
-    if (!e) {
-        e = &g_cam_ring[g_cam_ring_head++ % FSR4_CAM_RING];
-        memset(e, 0, sizeof *e);
-        e->scene_frame = scene_frame;
-    }
+    memcpy(g_latest_view34, view_3x4, sizeof g_latest_view34);
+    g_latest_view_valid = true;
+    CamRingEntry *e = ring_slot_locked(g_guest_frame_seq);
     memcpy(e->view34, view_3x4, sizeof e->view34);
     e->has_view = true;
     pthread_mutex_unlock(&g_ring_mu);
@@ -288,22 +475,17 @@ void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]) {
 
 void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z,
                                float tan_half_y, float aspect) {
+    (void)scene_frame;
     if (!fsr4_bridge_is_enabled()) return;
     if (!isfinite(near_z) || !isfinite(far_z) || !isfinite(tan_half_y) || !isfinite(aspect)) return;
-    if (far_z <= 100.0f || tan_half_y <= 0.01f || aspect <= 0.2f) return;
+    if (far_z <= 1000.0f || tan_half_y <= 0.05f || tan_half_y >= 2.0f || aspect <= 0.40f || aspect >= 4.0f) return;
     pthread_mutex_lock(&g_ring_mu);
-    CamRingEntry *e = nullptr;
-    for (int i = 0; i < FSR4_CAM_RING; i++) {
-        if (g_cam_ring[i].scene_frame == scene_frame && (g_cam_ring[i].has_view || g_cam_ring[i].has_proj)) {
-            e = &g_cam_ring[i];
-            break;
-        }
-    }
-    if (!e) {
-        e = &g_cam_ring[g_cam_ring_head++ % FSR4_CAM_RING];
-        memset(e, 0, sizeof *e);
-        e->scene_frame = scene_frame;
-    }
+    g_latest_near = near_z;
+    g_latest_far = far_z;
+    g_latest_tany = tan_half_y;
+    g_latest_asp = aspect;
+    g_latest_proj_valid = true;
+    CamRingEntry *e = ring_slot_locked(g_guest_frame_seq);
     e->near_z = near_z;
     e->far_z = far_z;
     e->tan_half_y = tan_half_y;
@@ -312,54 +494,26 @@ void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z,
     pthread_mutex_unlock(&g_ring_mu);
 }
 
-static bool ring_lookup_view(uint64_t scene_frame, float out_v34[12], bool *out_exact) {
-    bool found = false;
-    bool exact = false;
-    uint64_t best_sf = 0;
+static bool ring_fetch_locked_seq(uint64_t guest_seq, float out_v34[12],
+                                  float *out_near, float *out_far,
+                                  float *out_tany, float *out_asp) {
+    bool ok = false;
     pthread_mutex_lock(&g_ring_mu);
-    for (int i = 0; i < FSR4_CAM_RING; i++) {
-        const CamRingEntry *e = &g_cam_ring[i];
-        if (!e->has_view) continue;
-        if (e->scene_frame == scene_frame) {
-            memcpy(out_v34, e->view34, 12 * sizeof(float));
-            found = true;
-            exact = true;
-            break;
-        }
-        if (e->scene_frame <= scene_frame && e->scene_frame >= best_sf) {
-            best_sf = e->scene_frame;
-            memcpy(out_v34, e->view34, 12 * sizeof(float));
-            found = true;
-        }
+    const CamRingEntry *e = &g_cam_ring[guest_seq % FSR4_CAM_RING];
+    if (e->guest_seq == guest_seq && e->has_view && e->has_proj) {
+        memcpy(out_v34, e->view34, 12 * sizeof(float));
+        *out_near = e->near_z; *out_far = e->far_z;
+        *out_tany = e->tan_half_y; *out_asp = e->aspect;
+        ok = true;
+    } else if (g_latest_view_valid && g_latest_proj_valid) {
+        // Only if the ring slot wasn't stamped (e.g. first frame after enabling mid-game)
+        memcpy(out_v34, g_latest_view34, 12 * sizeof(float));
+        *out_near = g_latest_near; *out_far = g_latest_far;
+        *out_tany = g_latest_tany; *out_asp = g_latest_asp;
+        ok = true;
     }
     pthread_mutex_unlock(&g_ring_mu);
-    if (out_exact) *out_exact = exact;
-    return found;
-}
-
-static bool ring_lookup_proj(uint64_t scene_frame, float *near_z, float *far_z,
-                             float *tan_half_y, float *aspect) {
-    bool found = false;
-    uint64_t best_sf = 0;
-    pthread_mutex_lock(&g_ring_mu);
-    for (int i = 0; i < FSR4_CAM_RING; i++) {
-        const CamRingEntry *e = &g_cam_ring[i];
-        if (!e->has_proj) continue;
-        if (e->scene_frame == scene_frame) {
-            *near_z = e->near_z; *far_z = e->far_z;
-            *tan_half_y = e->tan_half_y; *aspect = e->aspect;
-            found = true;
-            break;
-        }
-        if (e->scene_frame <= scene_frame && e->scene_frame >= best_sf) {
-            best_sf = e->scene_frame;
-            *near_z = e->near_z; *far_z = e->far_z;
-            *tan_half_y = e->tan_half_y; *aspect = e->aspect;
-            found = true;
-        }
-    }
-    pthread_mutex_unlock(&g_ring_mu);
-    return found;
+    return ok;
 }
 
 // ============================================================================
@@ -382,7 +536,7 @@ layout(std140, set = 0, binding = 3) uniform BridgeParams {
     vec2  invRenderSize;
     float nearZ;
     float farZ;
-    uint  flags;
+    uint  flags;      // bit0: reset, bit1: reversed_z, bit2: upside_down, bit3: ndc_y_up
     uint  pad0;
 } p;
 
@@ -391,12 +545,13 @@ float sampleRawDepth(ivec2 px, ivec2 maxPx) {
 }
 
 float linearizeDepth(float rawZ) {
-    float n = max(p.nearZ, 0.01);
+    float n = max(p.nearZ, 0.05);
     float f = max(p.farZ, n + 1.0);
+    float z = clamp(rawZ, 0.0, 1.0);
     if ((p.flags & 2u) != 0u) {
-        return (n * f) / max(n + rawZ * (f - n), 1e-6);
+        return (n * f) / max(n + z * (f - n), 1e-6);
     }
-    return (n * f) / max(f - rawZ * (f - n), 1e-6);
+    return (n * f) / max(f - z * (f - n), 1e-6);
 }
 
 void main() {
@@ -409,7 +564,7 @@ void main() {
     ivec2 dMax = max(dAlloc - ivec2(1), ivec2(0));
     ivec2 dPx = clamp(ivec2((vec2(gid) + 0.5) * p.uvScale), ivec2(0), dMax);
     if ((p.flags & 4u) != 0u) {
-        dPx.y = clamp(int(p.depthAllocSize.y) - 1 - dPx.y, 0, dMax.y);
+        dPx.y = clamp(dAlloc.y - 1 - dPx.y, 0, dMax.y);
     }
 
     float rawD = sampleRawDepth(dPx, dMax);
@@ -427,12 +582,14 @@ void main() {
 
     vec2 mvPx = vec2(0.0);
     if ((p.flags & 1u) == 0u) {
+        bool yUp = (p.flags & 8u) != 0u;
         vec2 currUv = (vec2(gid) + 0.5) * p.invRenderSize;
-        vec2 ndcXY = currUv * 2.0 - 1.0;
-        float reprojZ = isSky ? (revZ ? 1e-5 : (1.0 - 1e-5)) : rawD;
+        vec2 ndcXY = yUp ? vec2(currUv.x * 2.0 - 1.0, 1.0 - currUv.y * 2.0) : (currUv * 2.0 - 1.0);
+        float reprojZ = isSky ? (revZ ? 1e-5 : (1.0 - 1e-5)) : clamp(rawD, 0.0, 1.0);
         vec4 prevClip = p.currToPrev * vec4(ndcXY, reprojZ, 1.0);
         if (abs(prevClip.w) > 1e-6) {
-            vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            vec2 prevUv = yUp ? vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5) : (prevNdc * 0.5 + 0.5);
             vec2 velUv = prevUv - currUv;
             if (!any(isnan(velUv)) && !any(isinf(velUv)) && all(lessThan(abs(velUv), vec2(4.0)))) {
                 mvPx = velUv * p.renderSize;
@@ -467,12 +624,13 @@ layout(std140, set = 0, binding = 5) uniform DebugParams {
 } dp;
 
 float linearizeDepth(float rawZ) {
-    float n = max(dp.nearZ, 0.01);
+    float n = max(dp.nearZ, 0.05);
     float f = max(dp.farZ, n + 1.0);
+    float z = clamp(rawZ, 0.0, 1.0);
     if ((dp.flags & 1u) != 0u) {
-        return (n * f) / max(n + rawZ * (f - n), 1e-6);
+        return (n * f) / max(n + z * (f - n), 1e-6);
     }
-    return (n * f) / max(f - rawZ * (f - n), 1e-6);
+    return (n * f) / max(f - z * (f - n), 1e-6);
 }
 
 void main() {
@@ -483,43 +641,51 @@ void main() {
 
     vec3 outCol = vec3(0.0);
     if (dp.mode == 1u) {
-        // Motion Vectors: static camera = pure black; +X pan right = red; -X pan left = green; |Y| = blue
+        // Motion Vectors: static = pure black; soft smooth directional gradient for 1..20 px/frame
         vec2 mv = texelFetch(uMotion, gid, 0).xy;
-        if ((dp.flags & 4u) != 0u) {
-            outCol = vec3(0.0, 0.0, 0.0);
-        } else if (length(mv) >= 0.02) {
-            float gain = 1.0 / 16.0;
-            outCol.r = clamp(max(mv.x, 0.0) * gain, 0.0, 1.0);
-            outCol.g = clamp(max(-mv.x, 0.0) * gain, 0.0, 1.0);
-            outCol.b = clamp(abs(mv.y) * gain, 0.0, 1.0);
+        if ((dp.flags & 4u) == 0u && length(mv) >= 0.03) {
+            float sx = clamp(mv.x / 20.0, -1.0, 1.0);
+            float sy = clamp(mv.y / 20.0, -1.0, 1.0);
+            // Smooth non-neon directional palette: +X warm red, -X soft green, +Y soft blue, -Y soft cyan
+            outCol.r = max(sx, 0.0) * 0.78 + max(-sy, 0.0) * 0.12;
+            outCol.g = max(-sx, 0.0) * 0.72 + max(-sy, 0.0) * 0.52;
+            outCol.b = max(sy, 0.0) * 0.78 + max(-sy, 0.0) * 0.52;
+            outCol = pow(clamp(outCol, 0.0, 1.0), vec3(0.85)) * 0.85;
         }
     } else if (dp.mode == 2u) {
-        // Linearized full-res reversed-Z depth
+        // Strictly monotonic Linear Depth: near = bright, far = dark, sky = pure black
         ivec2 dMax = max(ivec2(dp.depthAllocSize) - ivec2(1), ivec2(0));
         ivec2 dPx = clamp(gid, ivec2(0), dMax);
         float rawD = texelFetch(uDepth, dPx, 0).r;
-        float lin = linearizeDepth(rawD);
-        float v = clamp(log2(max(lin, 0.0) + 1.0) / 10.0, 0.0, 1.0);
-        outCol = vec3(v);
+        bool revZ = (dp.flags & 1u) != 0u;
+        bool isSky = revZ ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+        if (isSky) {
+            outCol = vec3(0.0);
+        } else {
+            float n = max(dp.nearZ, 0.05);
+            float f = max(dp.farZ, n + 1.0);
+            float lin = linearizeDepth(rawD);
+            float t = clamp(1.0 - log2(max(lin, n) / n) / log2(max(f / n, 2.0)), 0.0, 1.0);
+            outCol = vec3(t);
+        }
     } else if (dp.mode == 3u) {
-        // Reactive / disocclusion mask
         float m = texelFetch(uReactive, gid, 0).r;
         outCol = vec3(m);
     } else if (dp.mode == 4u) {
-        // Jitter Delta overlay: dimmed scene + magnified Halton (2,3) crosshair indicator
+        // Jitter Delta overlay: compact upper-left box BELOW FPS counter (clear of left thumbstick!)
         ivec2 cMax = max(ivec2(dp.colorAllocSize) - ivec2(1), ivec2(0));
-        vec3 base = texelFetch(uColor, clamp(gid, ivec2(0), cMax), 0).rgb * 0.65;
+        vec3 base = texelFetch(uColor, clamp(gid, ivec2(0), cMax), 0).rgb * 0.78;
         vec2 jNorm = clamp(dp.jitterPx * 2.0, vec2(-1.0), vec2(1.0));
-        outCol = base + vec3(max(jNorm.x, 0.0), max(jNorm.y, 0.0), max(-jNorm.x, 0.0)) * 0.12;
-        int box = 96;
-        ivec2 origin = ivec2(24, rh - 24 - box);
+        outCol = base;
+        int box = 88;
+        ivec2 origin = ivec2(20, 92);
         ivec2 loc = gid - origin;
         if (loc.x >= 0 && loc.x < box && loc.y >= 0 && loc.y < box) {
             outCol = vec3(0.05, 0.07, 0.10);
-            if (loc.x == 0 || loc.y == 0 || loc.x == box - 1 || loc.y == box - 1) outCol = vec3(0.9);
-            if (abs(loc.x - box / 2) <= 0 || abs(loc.y - box / 2) <= 0) outCol = vec3(0.35);
+            if (loc.x == 0 || loc.y == 0 || loc.x == box - 1 || loc.y == box - 1) outCol = vec3(0.88);
+            if (loc.x == box / 2 || loc.y == box / 2) outCol = vec3(0.32);
             ivec2 dotPos = ivec2(box / 2) + ivec2(jNorm * float(box / 2 - 8));
-            if (length(vec2(loc - dotPos)) < 5.0) outCol = vec3(0.2, 1.0, 0.35);
+            if (length(vec2(loc - dotPos)) < 4.5) outCol = vec3(0.20, 0.95, 0.40);
         }
     }
     imageStore(uOut, gid, vec4(clamp(outCol, 0.0, 1.0), 1.0));
@@ -554,18 +720,34 @@ struct DebugUboData {
 };
 
 struct BridgeState {
-    // Frame scene metadata (render thread)
-    NvnTexture *active_depth = nullptr;
-    uint64_t    depth_scene_frame = 0;
+    // Frame canonical full-res scene metadata (render thread)
+    uint64_t    pass_frame = ~0ull;
+    bool        has_canonical_pass = false;
+    NvnTexture *canonical_color0 = nullptr;
+    NvnTexture *canonical_depth = nullptr;
     uint32_t    render_w = 0, render_h = 0;
     uint32_t    alloc_w = 0, alloc_h = 0;
     uint32_t    depth_w = 0, depth_h = 0;
     VkFormat    color_fmt = VK_FORMAT_UNDEFINED;
     VkFormat    depth_fmt = VK_FORMAT_UNDEFINED;
     bool        drs_active = false;
+    bool        depth_reversed = true;
+    bool        depth_snap_valid = false;
+    uint64_t    depth_snap_frame = ~0ull;
     bool        ahb_ext_avail = false;
 
-    // Camera sync state (render thread)
+    // One-shot settled-gameplay diagnostic state
+    bool        in_world_seen = false;
+    bool        pass_diag_done = false;
+    uint64_t    pass_diag_frame = ~0ull;
+    int         pass_diag_lines = 0;
+    int         cam_diag_frames = 0;
+    bool        jitter_diag_done = false;
+    uint64_t    jitter_diag_frame = ~0ull;
+    int         jitter_diag_lines = 0;
+    uint32_t    jitter_diag_seen_mask = 0;
+
+    // Camera sync state (render thread, strictly CPU_RING)
     uint64_t    cam_locked_frame = ~0ull;
     uint64_t    last_captured_frame = ~0ull;
     int         sync_mode = FSR4_SYNC_NONE;
@@ -579,6 +761,7 @@ struct BridgeState {
     double      view_prev[16];
     double      vp_prev[16];
     float       near_z = 1.0f, far_z = 25000.0f;
+    float       tan_y = 0.4663f, aspect = 16.0f / 9.0f;
 
     // Jitter state (render thread)
     uint32_t    jitter_phase = 0;
@@ -587,7 +770,7 @@ struct BridgeState {
     float       jitter_ndc_x = 0.0f, jitter_ndc_y = 0.0f;
     bool        jitter_applied_this_frame = false;
 
-    // One-shot boot log counter (max 5 lines on enable)
+    // One-shot boot log counter
     int         boot_log_lines = 0;
     bool        fxaa_warn_logged = false;
     bool        last_enabled = false;
@@ -596,7 +779,10 @@ struct BridgeState {
     TexBackend  mv_img;
     TexBackend  reactive_img;
     TexBackend  debug_img;
+    TexBackend  depth_snap_img;
     uint32_t    res_w = 0, res_h = 0;
+    uint32_t    dsnap_w = 0, dsnap_h = 0;
+    VkFormat    dsnap_fmt = VK_FORMAT_UNDEFINED;
 
     VkDescriptorSetLayout mv_dsl = VK_NULL_HANDLE;
     VkPipelineLayout      mv_pl  = VK_NULL_HANDLE;
@@ -612,15 +798,6 @@ struct BridgeState {
 static BridgeState g_br;
 static std::atomic<bool> g_resize_pending{false};
 
-static const char *sync_mode_name(int m) {
-    switch (m) {
-    case FSR4_SYNC_GPU_UBO:      return "GPU_UBO";
-    case FSR4_SYNC_GPU_P_RING_V: return "GPU_P+RING_V";
-    case FSR4_SYNC_RING_TAG:     return "RING_TAG";
-    default:                     return "NONE";
-    }
-}
-
 static void drop_tex(TexBackend *t) {
     if (t->image) {
         vk_views_forget(t);
@@ -633,7 +810,11 @@ static void drop_images(void) {
     drop_tex(&g_br.mv_img);
     drop_tex(&g_br.reactive_img);
     drop_tex(&g_br.debug_img);
+    drop_tex(&g_br.depth_snap_img);
     g_br.res_w = g_br.res_h = 0;
+    g_br.dsnap_w = g_br.dsnap_h = 0;
+    g_br.dsnap_fmt = VK_FORMAT_UNDEFINED;
+    g_br.depth_snap_valid = false;
 }
 
 static void destroy_pipelines(void) {
@@ -658,11 +839,25 @@ void fsr4_bridge_on_swapchain_resize(void) {
 RT_ON_RESET(fsr4_bridge_reset) {
     drop_images();
     destroy_pipelines();
-    g_br.active_depth = nullptr;
-    g_br.depth_scene_frame = 0;
+    g_br.pass_frame = ~0ull;
+    g_br.has_canonical_pass = false;
+    g_br.canonical_color0 = nullptr;
+    g_br.canonical_depth = nullptr;
     g_br.render_w = g_br.render_h = 0;
     g_br.alloc_w = g_br.alloc_h = 0;
     g_br.depth_w = g_br.depth_h = 0;
+    g_br.depth_reversed = true;
+    g_br.depth_snap_valid = false;
+    g_br.depth_snap_frame = ~0ull;
+    g_br.in_world_seen = false;
+    g_br.pass_diag_done = false;
+    g_br.pass_diag_frame = ~0ull;
+    g_br.pass_diag_lines = 0;
+    g_br.cam_diag_frames = 0;
+    g_br.jitter_diag_done = false;
+    g_br.jitter_diag_frame = ~0ull;
+    g_br.jitter_diag_lines = 0;
+    g_br.jitter_diag_seen_mask = 0;
     g_br.cam_locked_frame = ~0ull;
     g_br.last_captured_frame = ~0ull;
     g_br.has_curr_cam = false;
@@ -675,9 +870,12 @@ RT_ON_RESET(fsr4_bridge_reset) {
     g_br.fxaa_warn_logged = false;
     g_br.last_enabled = false;
     pthread_mutex_lock(&g_ring_mu);
+    g_guest_frame_seq = 1;
+    g_latest_view_valid = false;
+    g_latest_proj_valid = false;
     memset(g_cam_ring, 0, sizeof g_cam_ring);
-    g_cam_ring_head = 0;
     pthread_mutex_unlock(&g_ring_mu);
+    g_render_guest_seq.store(1, std::memory_order_release);
 }
 
 static bool make_storage_tex(TexBackend *d, uint32_t w, uint32_t h, VkFormat fmt, VkCommandBuffer cb) {
@@ -698,16 +896,40 @@ static bool make_storage_tex(TexBackend *d, uint32_t w, uint32_t h, VkFormat fmt
         memset(d, 0, sizeof *d);
         return false;
     }
-    d->format = fmt;
-    d->width = w;
-    d->height = h;
-    d->depth = 1;
-    d->layers = 1;
-    d->levels = 1;
-    d->samples = 1;
-    d->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    d->base_type = VK_IMAGE_VIEW_TYPE_2D;
+    d->format = fmt; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
+    d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
     vk_image_init_layout(cb, d->image, d->aspect);
+    return true;
+}
+
+static bool ensure_depth_snap(uint32_t w, uint32_t h, VkFormat fmt, VkImageAspectFlags aspect, VkCommandBuffer cb) {
+    if (g_br.depth_snap_img.image && g_br.dsnap_w == w && g_br.dsnap_h == h && g_br.dsnap_fmt == fmt) {
+        return true;
+    }
+    drop_tex(&g_br.depth_snap_img);
+    VkImageCreateInfo ci = {};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ai = {};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &g_br.depth_snap_img.image, &g_br.depth_snap_img.mem, nullptr) != VK_SUCCESS) {
+        memset(&g_br.depth_snap_img, 0, sizeof g_br.depth_snap_img);
+        return false;
+    }
+    g_br.depth_snap_img.format = fmt;
+    g_br.depth_snap_img.width = w; g_br.depth_snap_img.height = h;
+    g_br.depth_snap_img.depth = 1; g_br.depth_snap_img.layers = 1; g_br.depth_snap_img.levels = 1;
+    g_br.depth_snap_img.samples = 1; g_br.depth_snap_img.aspect = aspect;
+    g_br.depth_snap_img.base_type = VK_IMAGE_VIEW_TYPE_2D;
+    vk_image_init_layout(cb, g_br.depth_snap_img.image, aspect);
+    g_br.dsnap_w = w; g_br.dsnap_h = h; g_br.dsnap_fmt = fmt;
     return true;
 }
 
@@ -716,11 +938,16 @@ static bool ensure_images(uint32_t w, uint32_t h, VkCommandBuffer cb) {
         g_br.res_w == w && g_br.res_h == h) {
         return true;
     }
-    drop_images();
+    drop_tex(&g_br.mv_img);
+    drop_tex(&g_br.reactive_img);
+    drop_tex(&g_br.debug_img);
     if (!make_storage_tex(&g_br.mv_img, w, h, VK_FORMAT_R16G16_SFLOAT, cb) ||
         !make_storage_tex(&g_br.reactive_img, w, h, VK_FORMAT_R8_UNORM, cb) ||
         !make_storage_tex(&g_br.debug_img, w, h, VK_FORMAT_R8G8B8A8_UNORM, cb)) {
-        drop_images();
+        drop_tex(&g_br.mv_img);
+        drop_tex(&g_br.reactive_img);
+        drop_tex(&g_br.debug_img);
+        g_br.res_w = g_br.res_h = 0;
         return false;
     }
     g_br.res_w = w;
@@ -734,10 +961,7 @@ static bool make_compute_pipe(const char *glsl, const char *name,
                               VkPipeline *out_pipe) {
     size_t nwords = 0;
     uint32_t *spv = vk_glsl_to_spirv(glsl, STAGE_COMPUTE, name, &nwords);
-    if (!spv || !nwords) {
-        free(spv);
-        return false;
-    }
+    if (!spv || !nwords) { free(spv); return false; }
     VkShaderModule mod = vk_module(spv, nwords);
     free(spv);
     if (!mod) return false;
@@ -750,7 +974,6 @@ static bool make_compute_pipe(const char *glsl, const char *name,
         vkDestroyShaderModule(g_vk.dev, mod, nullptr);
         return false;
     }
-
     VkPipelineLayoutCreateInfo pci = {};
     pci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pci.setLayoutCount = 1;
@@ -759,7 +982,6 @@ static bool make_compute_pipe(const char *glsl, const char *name,
         vkDestroyShaderModule(g_vk.dev, mod, nullptr);
         return false;
     }
-
     VkComputePipelineCreateInfo cci = {};
     cci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -775,7 +997,6 @@ static bool make_compute_pipe(const char *glsl, const char *name,
 static bool ensure_pipelines(void) {
     if (g_br.mv_pipe && g_br.dbg_pipe) return true;
     if (g_br.pipes_failed) return false;
-
     static const VkDescriptorSetLayoutBinding mv_b[4] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -802,77 +1023,56 @@ static bool ensure_pipelines(void) {
     return true;
 }
 
-static bool is_orthonormal_3x3(const float *m, bool col_major) {
-    float r0[3], r1[3], r2[3];
-    if (col_major) {
-        r0[0] = m[0]; r0[1] = m[4]; r0[2] = m[8];
-        r1[0] = m[1]; r1[1] = m[5]; r1[2] = m[9];
-        r2[0] = m[2]; r2[1] = m[6]; r2[2] = m[10];
+static bool settled_gameplay_now(void) {
+    return !framepace_on_title() && !widescreen_is_title_active() &&
+           !framepace_in_menu() && !widescreen_is_map_active();
+}
+
+static void lock_frame_cam_from_ring(uint64_t render_frame) {
+    if (g_br.cam_locked_frame == render_frame) return;
+    g_br.cam_locked_frame = render_frame;
+
+    uint64_t gseq = g_render_guest_seq.load(std::memory_order_acquire);
+    float v34[12], nz, fz, ty, asp;
+    if (ring_fetch_locked_seq(gseq, v34, &nz, &fz, &ty, &asp)) {
+        fsr4_bridge_view34_to_col44(v34, g_br.view_curr);
+        fsr4_bridge_build_proj_revz(nz, fz, ty, asp, false, g_br.proj_curr);
+        fsr4_bridge_mat4_mul_d(g_br.proj_curr, g_br.view_curr, g_br.vp_curr);
+        g_br.near_z = nz;
+        g_br.far_z = fz;
+        g_br.tan_y = ty;
+        g_br.aspect = asp;
+        g_br.sync_mode = FSR4_SYNC_CPU_RING;
+        g_br.has_curr_cam = true;
     } else {
-        r0[0] = m[0]; r0[1] = m[1]; r0[2] = m[2];
-        r1[0] = m[4]; r1[1] = m[5]; r1[2] = m[6];
-        r2[0] = m[8]; r2[1] = m[9]; r2[2] = m[10];
+        g_br.sync_mode = FSR4_SYNC_NONE;
+        g_br.has_curr_cam = false;
     }
-    for (int i = 0; i < 3; i++) {
-        if (!isfinite(r0[i]) || !isfinite(r1[i]) || !isfinite(r2[i])) return false;
-    }
-    float l0 = r0[0]*r0[0] + r0[1]*r0[1] + r0[2]*r0[2];
-    float l1 = r1[0]*r1[0] + r1[1]*r1[1] + r1[2]*r1[2];
-    float l2 = r2[0]*r2[0] + r2[1]*r2[1] + r2[2]*r2[2];
-    if (fabsf(l0 - 1.0f) > 0.08f || fabsf(l1 - 1.0f) > 0.08f || fabsf(l2 - 1.0f) > 0.08f) return false;
-    float d01 = r0[0]*r1[0] + r0[1]*r1[1] + r0[2]*r1[2];
-    float d02 = r0[0]*r2[0] + r0[1]*r2[1] + r0[2]*r2[2];
-    float d12 = r1[0]*r2[0] + r1[1]*r2[1] + r1[2]*r2[2];
-    return fabsf(d01) < 0.05f && fabsf(d02) < 0.05f && fabsf(d12) < 0.05f;
 }
 
-static bool looks_like_persp(const float *m, bool *out_col_major) {
-    for (int i = 0; i < 16; i++) if (!isfinite(m[i])) return false;
-    float p00 = m[0], p11 = m[5];
-    if (fabsf(p00) < 0.25f || fabsf(p00) > 8.0f || fabsf(p11) < 0.25f || fabsf(p11) > 8.0f) return false;
-    float asp = fabsf(p11 / p00);
-    if (asp < 0.45f || asp > 4.2f) return false;
-    // Column-major perspective (GL/Vulkan/NVN): m[11] = +/-1, m[15] = 0, m[3] = m[7] = 0
-    if (fabsf(fabsf(m[11]) - 1.0f) < 1e-3f && fabsf(m[15]) < 1e-3f &&
-        fabsf(m[3]) < 1e-3f && fabsf(m[7]) < 1e-3f && fabsf(m[14]) > 0.005f && fabsf(m[14]) < 200.0f) {
-        if (out_col_major) *out_col_major = true;
-        return true;
-    }
-    // Row-major perspective: m[14] = +/-1, m[15] = 0, m[12] = m[13] = 0
-    if (fabsf(fabsf(m[14]) - 1.0f) < 1e-3f && fabsf(m[15]) < 1e-3f &&
-        fabsf(m[12]) < 1e-3f && fabsf(m[13]) < 1e-3f && fabsf(m[11]) > 0.005f && fabsf(m[11]) < 200.0f) {
-        if (out_col_major) *out_col_major = false;
-        return true;
-    }
-    return false;
+void fsr4_bridge_on_depth_clear(VkCommandBuffer cb, NvnTexture *depth) {
+    if (!fsr4_bridge_is_enabled() || !depth || !g_br.has_canonical_pass) return;
+    if (depth != g_br.canonical_depth) return;
+    if (g_br.depth_snap_valid && g_br.depth_snap_frame == g_br.pass_frame) return;
+    TexBackend *db = (TexBackend *)depth->backend;
+    if (!db || !db->image || !(db->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    if (!ensure_depth_snap(db->width, db->height, db->format, db->aspect, cb)) return;
+
+    vk_full_barrier(cb);
+    VkImageCopy region = {};
+    region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    region.extent = {db->width, db->height, 1};
+    vkCmdCopyImage(cb, db->image, VK_IMAGE_LAYOUT_GENERAL,
+                   g_br.depth_snap_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    vk_full_barrier(cb);
+    g_br.depth_snap_valid = true;
+    g_br.depth_snap_frame = g_br.pass_frame;
 }
 
-static bool try_extract_view_near(const float *f, uint64_t nfloats, uint64_t proj_k, double out_v[16]) {
-    // Check common offsets around BOTW's P at +0x70 (float 28): V at +0x30 (12), +0x40 (16), or +0x00 (0)
-    const int64_t cands[] = {(int64_t)proj_k - 16, (int64_t)proj_k - 12, (int64_t)proj_k + 16, 0, 4, 16};
-    for (size_t i = 0; i < sizeof cands / sizeof cands[0]; i++) {
-        int64_t vk = cands[i];
-        if (vk < 0 || (uint64_t)(vk + 12) > nfloats || (uint64_t)vk == proj_k) continue;
-        // 3x4 row-major view matrix (sead::Matrix34f layout)
-        if (is_orthonormal_3x3(f + vk, false) &&
-            isfinite(f[vk + 3]) && isfinite(f[vk + 7]) && isfinite(f[vk + 11])) {
-            fsr4_bridge_view34_to_col44(f + vk, out_v);
-            return true;
-        }
-        // 4x4 column-major view matrix
-        if ((uint64_t)(vk + 16) <= nfloats &&
-            fabsf(f[vk + 3]) < 1e-3f && fabsf(f[vk + 7]) < 1e-3f &&
-            fabsf(f[vk + 11]) < 1e-3f && fabsf(f[vk + 15] - 1.0f) < 1e-3f &&
-            is_orthonormal_3x3(f + vk, true)) {
-            for (int j = 0; j < 16; j++) out_v[j] = (double)f[vk + j];
-            return true;
-        }
-    }
-    return false;
-}
-
-void fsr4_bridge_note_scene_pass(NvnTexture *color0, NvnTexture *depth,
-                                 float vp_w, float vp_h, uint64_t scene_frame) {
+void fsr4_bridge_note_scene_pass(NvnTexture *color0, int ncolor, NvnTexture *depth,
+                                 float vp_w, float vp_h, uint64_t render_frame,
+                                 bool clearing_depth, float depth_clear_val) {
     if (g_resize_pending.exchange(false, std::memory_order_acq_rel)) {
         drop_images();
         g_br.has_prev_cam = false;
@@ -885,165 +1085,153 @@ void fsr4_bridge_note_scene_pass(NvnTexture *color0, NvnTexture *depth,
             g_br.last_enabled = false;
             g_br.boot_log_lines = 0;
             g_br.has_prev_cam = false;
+            g_br.has_canonical_pass = false;
         }
         return;
     }
     g_br.last_enabled = true;
     if (!color0 || !depth) return;
-    // Reject BOTW's half-res (800x450) AO/SSR depth copies: require depth dims >= 90% of color0
-    if ((float)depth->width < (float)color0->width * 0.9f ||
-        (float)depth->height < (float)color0->height * 0.9f) {
-        return;
+    TexBackend *cb_tex = (TexBackend *)color0->backend;
+    TexBackend *db_tex = (TexBackend *)depth->backend;
+    if (!cb_tex || !db_tex || !cb_tex->image || !db_tex->image) return;
+    if (!(db_tex->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+
+    // New frame: reset canonical pass candidate
+    if (g_br.pass_frame != render_frame) {
+        g_br.pass_frame = render_frame;
+        g_br.has_canonical_pass = false;
+        g_br.canonical_color0 = nullptr;
+        g_br.canonical_depth = nullptr;
+        g_br.depth_snap_valid = false;
     }
-    TexBackend *cb = (TexBackend *)color0->backend;
-    TexBackend *db = (TexBackend *)depth->backend;
-    if (!cb || !db || !cb->image || !db->image) return;
-    if (!(db->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
 
     float sx = 1.0f, sy = 1.0f;
     renderer_texture_scale(color0, &sx, &sy);
-    uint32_t rw = (vp_w > 1.0f) ? (uint32_t)lroundf(vp_w * sx) : cb->width;
-    uint32_t rh = (vp_h > 1.0f) ? (uint32_t)lroundf(vp_h * sy) : cb->height;
-    if (rw < 16u) rw = cb->width;
-    if (rh < 16u) rh = cb->height;
-    if (rw > cb->width) rw = cb->width;
-    if (rh > cb->height) rh = cb->height;
+    uint32_t rw = (vp_w > 1.0f) ? (uint32_t)lroundf(vp_w * sx) : cb_tex->width;
+    uint32_t rh = (vp_h > 1.0f) ? (uint32_t)lroundf(vp_h * sy) : cb_tex->height;
+    if (rw < 16u) rw = cb_tex->width;
+    if (rh < 16u) rh = cb_tex->height;
+    if (rw > cb_tex->width) rw = cb_tex->width;
+    if (rh > cb_tex->height) rh = cb_tex->height;
 
-    g_br.active_depth = depth;
-    g_br.depth_scene_frame = scene_frame;
-    g_br.render_w = rw;
-    g_br.render_h = rh;
-    g_br.alloc_w = cb->width;
-    g_br.alloc_h = cb->height;
-    g_br.depth_w = db->width;
-    g_br.depth_h = db->height;
-    g_br.color_fmt = cb->format;
-    g_br.depth_fmt = db->format;
-    g_br.drs_active = (rw + 1u < cb->width || rh + 1u < cb->height);
+    bool better = fsr4_depth_pass_better(
+        g_br.render_w, g_br.render_h, g_br.alloc_w, g_br.alloc_h, (uint32_t)g_br.depth_fmt,
+        rw, rh, cb_tex->width, cb_tex->height, (uint32_t)db_tex->format,
+        g_br.has_canonical_pass);
 
-    // Update active render scale relative to Switch docked 900p for Auto mipLodBias
-    float rs = (float)rh / 900.0f;
-    g_active_render_scale.store(rs, std::memory_order_relaxed);
+    if (better && (float)depth->width >= (float)color0->width * 0.9f &&
+        (float)depth->height >= (float)color0->height * 0.9f) {
+        g_br.has_canonical_pass = true;
+        g_br.canonical_color0 = color0;
+        g_br.canonical_depth = depth;
+        g_br.render_w = rw;
+        g_br.render_h = rh;
+        g_br.alloc_w = cb_tex->width;
+        g_br.alloc_h = cb_tex->height;
+        g_br.depth_w = db_tex->width;
+        g_br.depth_h = db_tex->height;
+        g_br.color_fmt = cb_tex->format;
+        g_br.depth_fmt = db_tex->format;
+        g_br.drs_active = (rw + 1u < cb_tex->width || rh + 1u < cb_tex->height);
+        if (clearing_depth) {
+            g_br.depth_reversed = (depth_clear_val <= 0.5f);
+        }
+        g_active_render_scale.store((float)rh / 900.0f, std::memory_order_relaxed);
+    }
+
+    // One-shot [fsr4-pass-diag] on ONE settled gameplay frame (max 16 lines)
+    if (!g_br.pass_diag_done && settled_gameplay_now() && g_br.has_curr_cam) {
+        if (g_br.pass_diag_frame == ~0ull) g_br.pass_diag_frame = render_frame;
+        if (g_br.pass_diag_frame == render_frame && g_br.pass_diag_lines < 15) {
+            LOG("[fsr4-pass-diag] ncolor=%d c0=%ux%u d=%ux%u d_vkfmt=%d vp=%.0fx%.0f scaled=%ux%u%s\n",
+                ncolor, cb_tex->width, cb_tex->height, db_tex->width, db_tex->height,
+                (int)db_tex->format, vp_w, vp_h, rw, rh, better ? " [SELECTED]" : "");
+            g_br.pass_diag_lines++;
+        }
+    }
+
+    lock_frame_cam_from_ring(render_frame);
 }
 
-bool fsr4_bridge_maybe_patch_gbuf_ubo(const float *ubo_f, uint64_t size_bytes,
-                                      uint64_t scene_frame, bool allow_jitter,
-                                      float *out_patched_proj_16, uint32_t *out_byte_off) {
-    if (!fsr4_bridge_is_enabled() || !ubo_f || size_bytes < 0x100) return false;
+bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t size_bytes,
+                                      uint64_t render_frame, bool allow_jitter,
+                                      float *out_patched_16, uint32_t *out_byte_off) {
+    if (!fsr4_bridge_is_enabled() || !ubo_f || size_bytes < 64 || slot_idx < 0 || slot_idx >= 5) return false;
+    lock_frame_cam_from_ring(render_frame);
+    if (!g_br.has_curr_cam || !g_br.has_canonical_pass) return false;
 
-    uint64_t nfloats = (size_bytes > 0x1000 ? 0x1000 : size_bytes) / 4;
-    uint64_t proj_k = ~0ull;
-    bool col_major = true;
+    bool scene_ok = allow_jitter && fsr4_bridge_jitter_active() &&
+                    settled_gameplay_now() && !widescreen_in_cutscene();
+    if (!scene_ok || !out_patched_16 || !out_byte_off) return false;
 
-    // Fast path: BOTW main camera G-buffer cbuf has P at +0x70 (float index 28)
-    if (nfloats >= 28 + 16 && looks_like_persp(ubo_f + 28, &col_major)) {
-        proj_k = 28;
-    } else {
-        for (uint64_t k = 0; k + 16 <= nfloats && k <= 256; k += 4) {
-            if (looks_like_persp(ubo_f + k, &col_major)) {
-                proj_k = k;
-                break;
-            }
-        }
-    }
-    if (proj_k == ~0ull) return false;
-
-    // Lock frame camera ONCE per scene_frame directly on the Vulkan render thread
-    if (g_br.cam_locked_frame != scene_frame) {
-        g_br.cam_locked_frame = scene_frame;
-        double pmat[16];
-        if (col_major) {
-            for (int i = 0; i < 16; i++) pmat[i] = (double)ubo_f[proj_k + i];
-        } else {
-            for (int r = 0; r < 4; r++)
-                for (int c = 0; c < 4; c++)
-                    pmat[c * 4 + r] = (double)ubo_f[proj_k + r * 4 + c];
-        }
-        // Extract near/far estimate from reversed-Z or standard-Z projection matrix
-        double p22 = pmat[10], p32 = pmat[14];
-        if (isfinite(p32) && fabs(p32) > 1e-4) {
-            if (p22 >= 0.0) {
-                g_br.near_z = (float)fabs(p32 / (1.0 + p22));
-                g_br.far_z  = (p22 > 1e-6) ? (float)fabs(p32 / p22) : 25000.0f;
-            } else {
-                g_br.near_z = (float)fabs(p32 / (p22 - 1.0));
-                g_br.far_z  = (float)fabs(p32 / p22);
-            }
-            if (!(g_br.near_z > 0.01f && g_br.near_z < 50.0f)) g_br.near_z = 1.0f;
-            if (!(g_br.far_z > g_br.near_z + 10.0f && g_br.far_z < 200000.0f)) g_br.far_z = 25000.0f;
-        }
-
-        double vmat[16];
-        if (try_extract_view_near(ubo_f, nfloats, proj_k, vmat)) {
-            g_br.sync_mode = FSR4_SYNC_GPU_UBO;
-            memcpy(g_br.view_curr, vmat, sizeof vmat);
-            memcpy(g_br.proj_curr, pmat, sizeof pmat);
-            fsr4_bridge_mat4_mul_d(pmat, vmat, g_br.vp_curr);
-            g_br.has_curr_cam = true;
-        } else {
-            float v34[12];
-            bool exact = false;
-            if (ring_lookup_view(scene_frame, v34, &exact)) {
-                fsr4_bridge_view34_to_col44(v34, g_br.view_curr);
-                memcpy(g_br.proj_curr, pmat, sizeof pmat);
-                fsr4_bridge_mat4_mul_d(pmat, g_br.view_curr, g_br.vp_curr);
-                g_br.sync_mode = exact ? FSR4_SYNC_RING_TAG : FSR4_SYNC_GPU_P_RING_V;
-                g_br.has_curr_cam = true;
-            }
-        }
-    }
-
-    // Shadow-safe GPU vertex-UBO sub-pixel jitter (guest RAM & unjittered proj stay untouched!)
-    if (!allow_jitter || !fsr4_bridge_jitter_active() || !out_patched_proj_16 || !out_byte_off) {
-        return false;
-    }
-    bool scene_ok = !framepace_on_title() && !widescreen_is_title_active() &&
-                    !framepace_in_menu() && !widescreen_is_map_active() && !widescreen_in_cutscene();
-    if (g_br.jitter_frame != scene_frame) {
-        g_br.jitter_frame = scene_frame;
-        if (scene_ok) g_br.jitter_phase = (g_br.jitter_phase + 1u) % 32u;
-        fsr4_bridge_compute_jitter(g_br.jitter_phase, g_br.render_w, g_br.render_h, scene_ok,
+    if (g_br.jitter_frame != render_frame) {
+        g_br.jitter_frame = render_frame;
+        g_br.jitter_phase = (g_br.jitter_phase + 1u) % 32u;
+        fsr4_bridge_compute_jitter(g_br.jitter_phase, g_br.render_w, g_br.render_h, true,
                                    &g_br.jitter_px_x, &g_br.jitter_px_y,
                                    &g_br.jitter_ndc_x, &g_br.jitter_ndc_y);
-        g_br.jitter_applied_this_frame = scene_ok && g_br.render_w > 0 && g_br.render_h > 0;
+        g_br.jitter_applied_this_frame = (g_br.render_w > 0 && g_br.render_h > 0);
     }
     if (!g_br.jitter_applied_this_frame) return false;
 
-    memcpy(out_patched_proj_16, ubo_f + proj_k, 16 * sizeof(float));
-    if (col_major) {
-        float sgn = (out_patched_proj_16[11] < 0.0f) ? -1.0f : 1.0f;
-        out_patched_proj_16[8] += sgn * g_br.jitter_ndc_x;
-        out_patched_proj_16[9] += sgn * g_br.jitter_ndc_y;
-    } else {
-        float sgn = (out_patched_proj_16[14] < 0.0f) ? -1.0f : 1.0f;
-        out_patched_proj_16[2] += sgn * g_br.jitter_ndc_x;
-        out_patched_proj_16[6] += sgn * g_br.jitter_ndc_y;
+    uint64_t nfloats = (size_bytes > 0x1000 ? 0x1000 : size_bytes) / 4;
+    // Surgical numerical match ONLY (never blind heuristic patching!)
+    for (uint64_t k = 0; k + 16 <= nfloats && k <= 256; k += 4) {
+        int kind = FSR4_JITTER_MATCH_NONE;
+        bool col_major = true;
+        if (fsr4_bridge_match_and_jitter_mat4(ubo_f + k, g_br.proj_curr, g_br.vp_curr,
+                                              g_br.jitter_ndc_x, g_br.jitter_ndc_y,
+                                              true /* BOTWRecompAndroid negative-height viewport: NDC +Y UP */,
+                                              out_patched_16, &kind, &col_major)) {
+            *out_byte_off = (uint32_t)(k * 4);
+            if (!g_br.jitter_diag_done && settled_gameplay_now() && g_br.jitter_diag_lines < 6) {
+                LOG("[fsr4-jitter-diag] MATCH slot=%d size=0x%llx off=+0x%x kind=%s layout=%s\n",
+                    slot_idx, (unsigned long long)size_bytes, *out_byte_off,
+                    kind == FSR4_JITTER_MATCH_PROJ ? "PROJ" : "VP", col_major ? "col" : "row");
+                g_br.jitter_diag_lines++;
+                g_br.jitter_diag_done = true;
+            }
+            return true;
+        }
     }
-    *out_byte_off = (uint32_t)(proj_k * 4);
-    return true;
+
+    // One-shot diagnostic on settled gameplay if no matrix in slot 0..4 matched
+    if (!g_br.jitter_diag_done && settled_gameplay_now()) {
+        if (g_br.jitter_diag_frame == ~0ull) g_br.jitter_diag_frame = render_frame;
+        if (g_br.jitter_diag_frame == render_frame &&
+            !(g_br.jitter_diag_seen_mask & (1u << slot_idx)) && g_br.jitter_diag_lines < 5) {
+            g_br.jitter_diag_seen_mask |= (1u << slot_idx);
+            LOG("[fsr4-jitter-diag] NO_MATCH slot=%d size=0x%llx (skipping patch; camera safe)\n",
+                slot_idx, (unsigned long long)size_bytes);
+            g_br.jitter_diag_lines++;
+        } else if (g_br.jitter_diag_frame != render_frame) {
+            g_br.jitter_diag_done = true;
+        }
+    }
+    return false;
 }
 
 static void maybe_log_boot_info(void) {
-    if (g_br.boot_log_lines >= 5) return;
+    if (g_br.boot_log_lines >= 5 || !g_br.in_world_seen) return;
     if (g_br.boot_log_lines == 0) {
         LOG("[fsr4-bridge] enabled: color_fmt=%d color_res=%ux%u (alloc %ux%u) depth_fmt=%d depth_res=%ux%u\n",
             (int)g_br.color_fmt, g_br.render_w, g_br.render_h, g_br.alloc_w, g_br.alloc_h,
             (int)g_br.depth_fmt, g_br.depth_w, g_br.depth_h);
-        LOG("[fsr4-bridge] drs_active=%d view_sync_mode=%s revZ=1 upside_down=0 jitter=%d mip_bias=%.2f\n",
-            g_br.drs_active ? 1 : 0, sync_mode_name(g_br.sync_mode),
+        LOG("[fsr4-bridge] drs_active=%d view_sync_mode=CPU_RING revZ=%d upside_down=0 jitter=%d mip_bias=%.2f\n",
+            g_br.drs_active ? 1 : 0, g_br.depth_reversed ? 1 : 0,
             fsr4_bridge_jitter_active() ? 1 : 0, fsr4_bridge_active_mip_lod_bias());
         LOG("[fsr4-bridge] AHB_ext(VK_ANDROID_external_memory_android_hardware_buffer)=%s\n",
             g_br.ahb_ext_avail ? "available" : "unavailable");
         g_br.boot_log_lines = 3;
     }
     if (fsr4_bridge_bypass_fxaa() && !g_br.fxaa_warn_logged && g_br.boot_log_lines < 5) {
-        LOG("[fsr4-bridge] note: runtime FXAA bypassed while jitter is active to preserve sub-pixel detail\n");
+        LOG("[fsr4-bridge] note: runtime FXAA bypassed while jitter is active\n");
         g_br.fxaa_warn_logged = true;
         g_br.boot_log_lines++;
     }
 }
 
-static VkImageView color_view(TexBackend *b, VkImageAspectFlags aspect) {
+static VkImageView get_view_2d(TexBackend *b, VkImageAspectFlags aspect) {
     static const VkComponentMapping id = {};
     return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, aspect);
 }
@@ -1053,16 +1241,22 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                                     TexBackend **out_override_img,
                                     VkImageView *out_override_view, float *out_sx, float *out_sy) {
     (void)out_w; (void)out_h;
-    if (!fsr4_bridge_is_enabled()) return false;
-    if (!color_tex || !color_b || !color_b->image) return false;
+    if (!fsr4_bridge_is_enabled() || !color_tex || !color_b || !color_b->image) return false;
 
     uint64_t sf = vk_scene_frame();
     if (sf == g_br.last_captured_frame) return false;
     g_br.last_captured_frame = sf;
 
-    if (!g_br.active_depth || !g_br.active_depth->backend) return false;
-    TexBackend *depth_b = (TexBackend *)g_br.active_depth->backend;
-    if (!depth_b->image || !(depth_b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return false;
+    if (settled_gameplay_now() && g_br.has_canonical_pass) g_br.in_world_seen = true;
+    if (g_br.pass_diag_frame != ~0ull && g_br.pass_frame > g_br.pass_diag_frame) g_br.pass_diag_done = true;
+
+    TexBackend *depth_b = nullptr;
+    if (g_br.depth_snap_valid && g_br.depth_snap_frame == g_br.pass_frame && g_br.depth_snap_img.image) {
+        depth_b = &g_br.depth_snap_img;
+    } else if (g_br.canonical_depth && g_br.canonical_depth->backend) {
+        depth_b = (TexBackend *)g_br.canonical_depth->backend;
+    }
+    if (!depth_b || !depth_b->image || !(depth_b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return false;
 
     uint32_t rw = g_br.render_w ? g_br.render_w : color_b->width;
     uint32_t rh = g_br.render_h ? g_br.render_h : color_b->height;
@@ -1078,51 +1272,48 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     g_br.depth_h = depth_b->height;
     g_br.drs_active = (rw + 1u < color_b->width || rh + 1u < color_b->height);
 
-    // Fallback: if G-buffer cbuf didn't provide a camera this frame, try tagged ring buffer
-    if (!g_br.has_curr_cam || g_br.cam_locked_frame != sf) {
-        float v34[12], nz, fz, ty, asp;
-        bool exact_v = false;
-        if (ring_lookup_view(sf, v34, &exact_v) && ring_lookup_proj(sf, &nz, &fz, &ty, &asp)) {
-            fsr4_bridge_view34_to_col44(v34, g_br.view_curr);
-            fsr4_bridge_build_proj_revz(nz, fz, ty, asp, false, g_br.proj_curr);
-            fsr4_bridge_mat4_mul_d(g_br.proj_curr, g_br.view_curr, g_br.vp_curr);
-            g_br.near_z = nz;
-            g_br.far_z = fz;
-            g_br.sync_mode = FSR4_SYNC_RING_TAG;
-            g_br.has_curr_cam = true;
-        }
-    }
-
+    lock_frame_cam_from_ring(sf);
     maybe_log_boot_info();
 
     bool in_menu = framepace_in_menu() || widescreen_is_map_active() || framepace_on_title();
     bool menu_resumed = g_br.prev_in_menu && !in_menu;
     g_br.prev_in_menu = in_menu;
 
+    const char *cut_reason = "no_cam";
     bool do_reset = true;
     double curr_to_prev[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    double vp_delta = 0.0;
     if (g_br.has_curr_cam) {
-        do_reset = fsr4_bridge_detect_cut(g_br.view_prev, g_br.view_curr,
-                                          g_br.prev_rw, g_br.prev_rh, rw, rh,
-                                          g_br.has_prev_cam, menu_resumed);
+        cut_reason = fsr4_bridge_detect_cut_reason(g_br.view_prev, g_br.view_curr,
+                                                   g_br.prev_rw, g_br.prev_rh, rw, rh,
+                                                   g_br.has_prev_cam, menu_resumed);
+        do_reset = (strcmp(cut_reason, "none") != 0);
         if (!do_reset) {
             double inv_curr[16];
             if (fsr4_bridge_mat4_inv_d(g_br.vp_curr, inv_curr)) {
                 fsr4_bridge_mat4_mul_d(g_br.vp_prev, inv_curr, curr_to_prev);
-                // Snap near-identity to exact identity so static camera stays pure black (0, 0)
-                double max_err = 0.0;
                 for (int i = 0; i < 16; i++) {
                     double want = (i % 5 == 0) ? 1.0 : 0.0;
                     double e = fabs(curr_to_prev[i] - want);
-                    if (e > max_err) max_err = e;
+                    if (e > vp_delta) vp_delta = e;
                 }
-                if (max_err < 1e-6) {
+                if (vp_delta < 1e-6) {
                     memset(curr_to_prev, 0, sizeof curr_to_prev);
                     curr_to_prev[0] = curr_to_prev[5] = curr_to_prev[10] = curr_to_prev[15] = 1.0;
                 }
             } else {
                 do_reset = true;
+                cut_reason = "inv_fail";
             }
+        }
+        if (g_br.in_world_seen && g_br.cam_diag_frames < 6) {
+            double cx = -(g_br.view_curr[0]*g_br.view_curr[12] + g_br.view_curr[1]*g_br.view_curr[13] + g_br.view_curr[2]*g_br.view_curr[14]);
+            double cy = -(g_br.view_curr[4]*g_br.view_curr[12] + g_br.view_curr[5]*g_br.view_curr[13] + g_br.view_curr[6]*g_br.view_curr[14]);
+            double cz = -(g_br.view_curr[8]*g_br.view_curr[12] + g_br.view_curr[9]*g_br.view_curr[13] + g_br.view_curr[10]*g_br.view_curr[14]);
+            LOG("[fsr4-cam-diag] guest_seq=%llu sync=CPU_RING pos=(%.2f,%.2f,%.2f) n=%.2f f=%.0f tanY=%.4f asp=%.4f vp_d=%.5f reset=%s\n",
+                (unsigned long long)g_render_guest_seq.load(std::memory_order_relaxed),
+                cx, cy, cz, g_br.near_z, g_br.far_z, g_br.tan_y, g_br.aspect, vp_delta, cut_reason);
+            g_br.cam_diag_frames++;
         }
         memcpy(g_br.view_prev, g_br.view_curr, sizeof g_br.view_prev);
         memcpy(g_br.vp_prev, g_br.vp_curr, sizeof g_br.vp_prev);
@@ -1133,14 +1324,13 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
 
     if (!ensure_pipelines() || !ensure_images(rw, rh, cb)) return false;
 
-    VkImageView depth_v = color_view(depth_b, VK_IMAGE_ASPECT_DEPTH_BIT);
-    VkImageView mv_v    = color_view(&g_br.mv_img, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView react_v = color_view(&g_br.reactive_img, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView depth_v = get_view_2d(depth_b, VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkImageView mv_v    = get_view_2d(&g_br.mv_img, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView react_v = get_view_2d(&g_br.reactive_img, VK_IMAGE_ASPECT_COLOR_BIT);
     if (!depth_v || !mv_v || !react_v) return false;
 
     vk_full_barrier(cb);
 
-    // 1. Dispatch Motion Vector + Reactive Mask compute pass
     BridgeUboData ubo = {};
     for (int i = 0; i < 16; i++) ubo.curr_to_prev[i] = (float)curr_to_prev[i];
     ubo.render_size[0] = (float)rw;
@@ -1153,7 +1343,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     ubo.inv_render_size[1] = 1.0f / (float)rh;
     ubo.near_z = g_br.near_z;
     ubo.far_z = g_br.far_z;
-    ubo.flags = (do_reset ? 1u : 0u) | 2u;  // bit1: reversed-Z (near=1, far=0)
+    ubo.flags = (do_reset ? 1u : 0u) | (g_br.depth_reversed ? 2u : 0u) | 8u;  // bit3: ndc_y_up
 
     VkSpan us = vk_transient_copy(&ubo, sizeof ubo, 256);
     VkDescriptorSet mv_ds = vk_alloc_set(g_br.mv_dsl);
@@ -1178,10 +1368,9 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
         return false;
     }
 
-    // 2. Dispatch Debug View compute pass (rendered over RS_SCENE strictly BEFORE 2D HUD)
     vk_full_barrier(cb);
-    VkImageView col_v = color_view(color_b, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView out_v = color_view(&g_br.debug_img, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView col_v = get_view_2d(color_b, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView out_v = get_view_2d(&g_br.debug_img, VK_IMAGE_ASPECT_COLOR_BIT);
     if (!col_v || !out_v) return false;
 
     DebugUboData dubo = {};
@@ -1196,7 +1385,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     dubo.near_z = g_br.near_z;
     dubo.far_z = g_br.far_z;
     dubo.mode = (uint32_t)dbg_mode;
-    dubo.flags = 1u | (do_reset ? 4u : 0u);  // bit0=reversed_z, bit2=reset
+    dubo.flags = (g_br.depth_reversed ? 1u : 0u) | (do_reset ? 4u : 0u);
 
     VkSpan dus = vk_transient_copy(&dubo, sizeof dubo, 256);
     VkDescriptorSet dbg_ds = vk_alloc_set(g_br.dbg_dsl);

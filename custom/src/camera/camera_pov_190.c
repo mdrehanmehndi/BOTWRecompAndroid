@@ -397,7 +397,8 @@ bool cam_pov_190_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_
     if (g_game_version >= 182 && GUEST_LO && (cam < GUEST_LO || cam + 0x5c > GUEST_HI)) return false;
 
     bool user_wants_offset = cam_pov_190_any_pose_feature_enabled();
-    if (!user_wants_offset) return false;
+    bool need_fsr4_view = fsr4_bridge_is_enabled();
+    if (!user_wants_offset && !need_fsr4_view) return false;
 
     float f[9];
     memcpy(f, (const void *)(uintptr_t)(cam + 0x38), sizeof f);
@@ -430,6 +431,39 @@ bool cam_pov_190_lookat(uint64_t cam, uint64_t dst, float out_eye[3], float out_
     bool is_world_cam = (fabsf(orig_eye[0]) + fabsf(orig_eye[1]) + fabsf(orig_eye[2])) > 1.0f &&
                         orig_up[1] > 0.35f && orig_dist >= 0.85f && orig_dist <= 30.0f;
     if (!is_world_cam) return false;
+
+    if (!user_wants_offset) {
+        // Vanilla camera (cam_preset 1): capture canonical 3x4 view matrix WITHOUT modifying guest camera!
+        if (is_mgr_cam && need_fsr4_view) {
+            double zx = (double)orig_eye[0] - (double)orig_at[0];
+            double zy = (double)orig_eye[1] - (double)orig_at[1];
+            double zz = (double)orig_eye[2] - (double)orig_at[2];
+            double zlen = sqrt(zx * zx + zy * zy + zz * zz);
+            if (zlen > 1e-5) {
+                zx /= zlen; zy /= zlen; zz /= zlen;
+                double ulen = sqrt((double)orig_up[0]*orig_up[0] + (double)orig_up[1]*orig_up[1] + (double)orig_up[2]*orig_up[2]);
+                double ux = (ulen > 1e-5) ? orig_up[0] / ulen : 0.0;
+                double uy = (ulen > 1e-5) ? orig_up[1] / ulen : 1.0;
+                double uz = (ulen > 1e-5) ? orig_up[2] / ulen : 0.0;
+                double xx = uy * zz - uz * zy, xy = uz * zx - ux * zz, xz = ux * zy - uy * zx;
+                double xlen = sqrt(xx * xx + xy * xy + xz * xz);
+                if (xlen > 1e-5) {
+                    xx /= xlen; xy /= xlen; xz /= xlen;
+                    double yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+                    double tx = -(xx * orig_eye[0] + xy * orig_eye[1] + xz * orig_eye[2]);
+                    double ty = -(yx * orig_eye[0] + yy * orig_eye[1] + yz * orig_eye[2]);
+                    double tz = -(zx * orig_eye[0] + zy * orig_eye[1] + zz * orig_eye[2]);
+                    float vmat[12] = {
+                        (float)xx, (float)xy, (float)xz, (float)tx,
+                        (float)yx, (float)yy, (float)yz, (float)ty,
+                        (float)zx, (float)zy, (float)zz, (float)tz,
+                    };
+                    fsr4_bridge_push_cpu_view(0, vmat);
+                }
+            }
+        }
+        return false;
+    }
 
     float link_pos[3] = {0.0f, 0.0f, 0.0f};
     bool have_link = cam_read_player_pos_checked(link_pos);

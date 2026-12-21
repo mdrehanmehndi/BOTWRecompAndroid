@@ -2066,6 +2066,9 @@ static void present_game_half(void) {
 void vk_present_now(NvnTexture *t, uint64_t asked);
 void backend_present(NvnTexture *t) {
     if (!vk_async_on()) {
+        extern uint64_t fsr4_bridge_guest_frame_present(void);
+        extern void fsr4_bridge_set_render_guest_seq(uint64_t guest_seq);
+        fsr4_bridge_set_render_guest_seq(fsr4_bridge_guest_frame_present());
         uint64_t asked = plat_now_ns();
         if (g_benchmark) bench_handoff(asked);
         vk_present_now(t, asked);
