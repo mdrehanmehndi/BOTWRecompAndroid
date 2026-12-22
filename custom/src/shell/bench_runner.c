@@ -1,25 +1,27 @@
-// Zero-root automated AnTuTu benchmark driver (Phase 4.1b).
-// Triggered solely by /storage/emulated/0/Log/bench_run.txt; deletes trigger before _exit(0).
+// Zero-root automated AnTuTu benchmark driver (Phase 4.2).
+// Uses real v1.9.0 ScreenMgr screen IDs; writes compact bench_result.json.
+// Triggered solely by /storage/emulated/0/Log/bench_run.txt; deletes triggers before _exit(0).
 #include "bench_runner.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
-#include <math.h>
 #include <pthread.h>
 
-#define BENCH_TRIGGER_PATH "/storage/emulated/0/Log/bench_run.txt"
-#define BENCH_RESULT_PATH  "/storage/emulated/0/Log/bench_result.json"
+#define BENCH_TRIGGER_PATH  "/storage/emulated/0/Log/bench_run.txt"
+#define BENCH_SHOT_NOW_PATH "/storage/emulated/0/Log/bench_shot_now.txt"
+#define BENCH_RESULT_PATH   "/storage/emulated/0/Log/bench_result.json"
+#define BENCH_THERMAL_ZONE  "/sys/class/thermal/thermal_zone10/temp"
 
-extern bool framepace_on_title(void);
-extern bool framepace_in_menu(void);
+extern bool framepace_screen_active_190(int sid);
 extern uint64_t renderer_present_count(void);
 extern void log_line_raw(const char *s) __attribute__((weak));
 
 typedef struct {
     double fps_sum, p1_min, gpu_sum, fb_sum, up_sum, ud_sum, temp_max;
-    uint64_t iv3_sum, samples;
+    double k0_sum, game_sum, hit_sum;
+    uint64_t iv3_sum, c_dw_sum, c_mrt_sum, c_nodw_sum, reused_sum, samples;
 } BenchAgg;
 
 static pthread_mutex_t g_bm_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -34,9 +36,28 @@ static uint64_t bm_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static double bm_read_temp_c(double fallback_c) {
+    FILE *f = fopen(BENCH_THERMAL_ZONE, "r");
+    if (!f) return fallback_c;
+    long raw = 0;
+    bool ok = (fscanf(f, "%ld", &raw) == 1);
+    fclose(f);
+    if (!ok || raw <= 0) return fallback_c;
+    return (raw > 200) ? ((double)raw / 1000.0) : (double)raw;
+}
+
 static void bm_log(const char *msg) {
     if (log_line_raw) log_line_raw(msg);
     fprintf(stderr, "%s", msg);
+}
+
+static void bm_create_shot_flag(void) {
+    FILE *f = fopen(BENCH_SHOT_NOW_PATH, "w");
+    if (f) {
+        fputs("1\n", f);
+        fflush(f);
+        fclose(f);
+    }
 }
 
 static int bm_bucket(int phase) {
@@ -47,7 +68,9 @@ static int bm_bucket(int phase) {
 }
 
 static void bm_agg_add(BenchAgg *a, double fps, double p1, double gpu, double fb,
-                       double up, double ud, uint64_t iv3, double temp) {
+                       double up, double ud, uint64_t iv3, double temp,
+                       uint64_t c_dw, uint64_t c_mrt, uint64_t c_nodw, uint64_t reused,
+                       double k0_mb, double game_mb, double hit_pct) {
     a->fps_sum += fps;
     if (a->samples == 0 || (p1 > 0 && p1 < a->p1_min)) a->p1_min = p1;
     a->gpu_sum += gpu;
@@ -55,14 +78,24 @@ static void bm_agg_add(BenchAgg *a, double fps, double p1, double gpu, double fb
     a->up_sum += up;
     a->ud_sum += ud;
     a->iv3_sum += iv3;
+    a->c_dw_sum += c_dw;
+    a->c_mrt_sum += c_mrt;
+    a->c_nodw_sum += c_nodw;
+    a->reused_sum += reused;
+    a->k0_sum += k0_mb;
+    a->game_sum += game_mb;
+    a->hit_sum += hit_pct;
     if (temp > a->temp_max) a->temp_max = temp;
     a->samples++;
 }
 
 static const char *bm_phase_name(int p) {
     switch (p) {
-    case BENCH_PHASE_TITLE: return "title";
-    case BENCH_PHASE_WAIT_WORLD: return "wait_world";
+    case BENCH_PHASE_BOOT_WAIT: return "boot_wait";
+    case BENCH_PHASE_TITLE_CONTINUE: return "title_continue";
+    case BENCH_PHASE_LOAD_MENU: return "load_menu";
+    case BENCH_PHASE_LOADING_WAIT: return "loading_wait";
+    case BENCH_PHASE_SETTLE_WORLD: return "settle_world";
     case BENCH_PHASE_RAIN_IDLE: return "rain_idle";
     case BENCH_PHASE_BOMB_1: return "bomb_1";
     case BENCH_PHASE_BOMB_2: return "bomb_2";
@@ -76,34 +109,43 @@ static void bm_write_and_exit(void) {
     if (g_sm.cleanup_done) return;
     g_sm.cleanup_done = true;
     const char *names[4] = {"rain_idle", "bomb_blast", "rune_wheel", "overall"};
+    double end_temp = bm_read_temp_c(0.0);
     FILE *f = fopen(BENCH_RESULT_PATH, "w");
     if (f) {
-        fprintf(f, "{\n");
+        fprintf(f, "{\n  \"entered_world\": %s,\n", g_sm.entered_world ? "true" : "false");
         for (int i = 0; i < 4; i++) {
             const BenchAgg *a = &g_agg[i];
             double n = a->samples ? (double)a->samples : 1.0;
-            fprintf(f, "  \"%s\": {\"samples\": %llu, \"avg_fps\": %.2f, \"p1_fps\": %.2f, \"botw_gpu_ms\": %.2f, "
-                       "\"fbcopy_f\": %.2f, \"upload_mb_f\": %.2f, \"us_draw\": %.2f, \"interval3_frames\": %llu, \"temp_c\": %.1f}%s\n",
+            double tc = a->temp_max > 0.0 ? a->temp_max : end_temp;
+            fprintf(f,
+                    "  \"%s\": {\"n\": %llu, \"avg_fps\": %.2f, \"p1_fps\": %.2f, \"botw_gpu_ms\": %.2f, "
+                    "\"fbcopy_f\": %.2f, \"fb_c_dw\": %llu, \"fb_c_mrt_nodw\": %llu, \"fb_c_nodw\": %llu, \"fb_reused\": %llu, "
+                    "\"upload_mb_f\": %.2f, \"up_cbuf_k0_mb\": %.2f, \"up_cbuf_game_mb\": %.2f, \"cbuf_hit_pct\": %.1f, "
+                    "\"us_draw\": %.2f, \"iv3\": %llu, \"temp_c\": %.1f}%s\n",
                     names[i], (unsigned long long)a->samples,
                     a->fps_sum / n, a->p1_min, a->gpu_sum / n,
-                    a->fb_sum / n, a->up_sum / n, a->ud_sum / n,
-                    (unsigned long long)a->iv3_sum, a->temp_max, i < 3 ? "," : "");
+                    a->fb_sum / n, (unsigned long long)a->c_dw_sum,
+                    (unsigned long long)a->c_mrt_sum, (unsigned long long)a->c_nodw_sum,
+                    (unsigned long long)a->reused_sum,
+                    a->up_sum / n, a->k0_sum / n, a->game_sum / n, a->hit_sum / n,
+                    a->ud_sum / n, (unsigned long long)a->iv3_sum, tc,
+                    i < 3 ? "," : "");
         }
         fprintf(f, "}\n");
         fflush(f);
         fclose(f);
     }
-    for (int i = 0; i < 4; i++) {
-        const BenchAgg *a = &g_agg[i];
-        double n = a->samples ? (double)a->samples : 1.0;
-        char line[320];
-        snprintf(line, sizeof line,
-                 "[bench-summary] %s avg_fps=%.2f p1_fps=%.2f botw_gpu_ms=%.2f fbcopy_f=%.2f upload_mb_f=%.2f us_draw=%.2f interval3_frames=%llu temp_c=%.1f\n",
-                 names[i], a->fps_sum / n, a->p1_min, a->gpu_sum / n, a->fb_sum / n,
-                 a->up_sum / n, a->ud_sum / n, (unsigned long long)a->iv3_sum, a->temp_max);
-        bm_log(line);
-    }
+    char line[256];
+    const BenchAgg *ov = &g_agg[3];
+    double n = ov->samples ? (double)ov->samples : 1.0;
+    snprintf(line, sizeof line,
+             "[bench-summary] entered_world=%d fps=%.2f gpu=%.2f fbcopy/f=%.2f up_mb/f=%.2f (k0=%.2f game=%.2f hit=%.1f%%) temp=%.1fC\n",
+             g_sm.entered_world ? 1 : 0, ov->fps_sum / n, ov->gpu_sum / n, ov->fb_sum / n,
+             ov->up_sum / n, ov->k0_sum / n, ov->game_sum / n, ov->hit_sum / n,
+             ov->temp_max > 0.0 ? ov->temp_max : end_temp);
+    bm_log(line);
     unlink(BENCH_TRIGGER_PATH);
+    unlink(BENCH_SHOT_NOW_PATH);
     fflush(NULL);
     _exit(0);
 }
@@ -115,8 +157,8 @@ bool bench_runner_active(void) {
         if (g_bm_init) {
             memset(&g_sm, 0, sizeof g_sm);
             memset(g_agg, 0, sizeof g_agg);
-            g_sm.phase = BENCH_PHASE_TITLE;
-            bm_log("[bench] trigger detected: auto-starting Faron Tower rain/bomb/wheel bench\n");
+            g_sm.phase = BENCH_PHASE_BOOT_WAIT;
+            bm_log("[bench] trigger detected: auto-starting v1.9.0 screen-ID Faron Tower bench\n");
         }
     }
     bool on = g_bm_init == 1 && g_sm.phase != BENCH_PHASE_OFF;
@@ -128,31 +170,51 @@ bool bench_runner_tick_input(uint64_t *out_btn, int32_t *out_lx, int32_t *out_ly
                              int32_t *out_rx, int32_t *out_ry) {
     if (!bench_runner_active()) return false;
     pthread_mutex_lock(&g_bm_lock);
-    bool on_title = framepace_on_title();
-    bool in_world = !on_title && !framepace_in_menu() && renderer_present_count() > 20;
-    bool override = bench_sm_step(&g_sm, bm_now_ns(), on_title, in_world, out_btn, out_lx, out_ly, out_rx, out_ry);
+    BenchScreens sc = {
+        .sid1  = framepace_screen_active_190(1),
+        .sid29 = framepace_screen_active_190(29),
+        .sid30 = framepace_screen_active_190(30),
+        .sid37 = framepace_screen_active_190(37),
+        .sid56 = framepace_screen_active_190(56),
+        .sid78 = framepace_screen_active_190(78),
+    };
+    bool override = bench_sm_step(&g_sm, bm_now_ns(), &sc, out_btn, out_lx, out_ly, out_rx, out_ry);
+    bool take_shot = g_sm.want_shot;
+    g_sm.want_shot = false;
     if (g_sm.phase != g_last_logged_phase) {
         g_last_logged_phase = g_sm.phase;
-        char line[128];
-        snprintf(line, sizeof line, "[bench] phase -> %s (frame %llu)\n",
-                 bm_phase_name(g_sm.phase), (unsigned long long)renderer_present_count());
+        char line[160];
+        snprintf(line, sizeof line, "[bench] phase -> %s (frame %llu, sids=%d%d%d%d%d%d)\n",
+                 bm_phase_name(g_sm.phase), (unsigned long long)renderer_present_count(),
+                 sc.sid1 ? 1 : 0, sc.sid29 ? 1 : 0, sc.sid30 ? 1 : 0,
+                 sc.sid37 ? 1 : 0, sc.sid56 ? 1 : 0, sc.sid78 ? 1 : 0);
         bm_log(line);
     }
     bool finish = g_sm.finished;
     pthread_mutex_unlock(&g_bm_lock);
+    if (take_shot) bm_create_shot_flag();
     if (finish) bm_write_and_exit();
     return override;
 }
 
 void bench_runner_note_window(double avg_fps, double p1_fps, double botw_gpu_ms,
                               double fbcopy_f, double upload_mb_f, double us_draw,
-                              uint64_t iv3_frames, double temp_c) {
+                              uint64_t iv3_frames, double temp_c,
+                              uint64_t fb_c_dw, uint64_t fb_c_mrt_nodw,
+                              uint64_t fb_c_nodw, uint64_t fb_reused,
+                              double up_cbuf_k0_mb, double up_cbuf_game_mb,
+                              double cbuf_hit_pct) {
     if (!bench_runner_active()) return;
+    double t = bm_read_temp_c(temp_c);
     pthread_mutex_lock(&g_bm_lock);
     int b = bm_bucket(g_sm.phase);
     if (b >= 0) {
-        bm_agg_add(&g_agg[b], avg_fps, p1_fps, botw_gpu_ms, fbcopy_f, upload_mb_f, us_draw, iv3_frames, temp_c);
-        bm_agg_add(&g_agg[3], avg_fps, p1_fps, botw_gpu_ms, fbcopy_f, upload_mb_f, us_draw, iv3_frames, temp_c);
+        bm_agg_add(&g_agg[b], avg_fps, p1_fps, botw_gpu_ms, fbcopy_f, upload_mb_f, us_draw,
+                   iv3_frames, t, fb_c_dw, fb_c_mrt_nodw, fb_c_nodw, fb_reused,
+                   up_cbuf_k0_mb, up_cbuf_game_mb, cbuf_hit_pct);
+        bm_agg_add(&g_agg[3], avg_fps, p1_fps, botw_gpu_ms, fbcopy_f, upload_mb_f, us_draw,
+                   iv3_frames, t, fb_c_dw, fb_c_mrt_nodw, fb_c_nodw, fb_reused,
+                   up_cbuf_k0_mb, up_cbuf_game_mb, cbuf_hit_pct);
     }
     pthread_mutex_unlock(&g_bm_lock);
 }

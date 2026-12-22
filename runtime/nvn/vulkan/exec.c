@@ -68,6 +68,7 @@ typedef VkSpan CbwinSpan;
 #include "warm_cache_fastpath.h"
 #include "vfx_snap_guard.h"
 #include "fb_policy.h"
+#include "cbuf_dedup.h"
 #include "push_desc_cache.h"
 #ifdef __ANDROID__
 #include "device_compat.h"
@@ -95,9 +96,10 @@ static uint64_t stat_desc_checks, stat_desc_skips; // (push descriptors: total s
 static uint64_t stat_vtx_checks, stat_vtx_skips;   // (vertex buffer binds: checked / skipped)
 static uint64_t stat_draw_ns, stat_frames_last;    // (lightweight us/draw & fbcopy/f tracking)
 static uint64_t stat_draw_sample_tick;             // (sample SDL_GetTicksNS every 16th draw when !prof)
-enum { UP_OTHER = 0, UP_VTX, UP_IDX, UP_CBUF, UP_GSNAP, UP_CS, UP_TEX, UP_N };
+enum { UP_OTHER = 0, UP_VTX, UP_IDX, UP_CBUF, UP_CBUF_K0, UP_CBUF_GAME, UP_GSNAP, UP_CS, UP_TEX, UP_N };
 static uint64_t stat_upload_bucket[UP_N];
 static int g_up_bucket = UP_OTHER;
+static uint64_t stat_cbuf_checks, stat_cbuf_hits;
 static uint64_t stat_fb_color_dwrite, stat_fb_color_nodwrite, stat_fb_color_mrt_nodwrite;
 static uint64_t stat_fb_depth, stat_fb_inplace, stat_fb_reused;
 static VfxGpuWriteGuard g_vfx_guard;               // (render-thread only: in-flight GPU-written heap ranges)
@@ -1744,9 +1746,40 @@ static uint16_t gcopy_active[GCOPY_TAB];
 static int gcopy_nactive;
 static uint64_t gcopy_active_seq;
 static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory written mid-list)
+static CbufDrvRing g_cbuf_drv_ring;
+static uint64_t g_cbuf_drv_frame = ~0ull;
+static CbufDedupCache g_cbuf_dedup;
+static int cbuf_dedup_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_VK_CBUF_DEDUP");
+        on = (e && *e) ? (atoi(e) != 0) : 1;
+    }
+    return on;
+}
+static bool vk_transient_pin(VkBuffer buf, uint64_t *done_io, uint64_t pending) {
+    if (!buf) return false;
+    if (*done_io == ~0ull) *done_io = vk_completed_seq();
+    uint64_t done = *done_io;
+    for (int i = 0; i < nchunks; i++) {
+        if (chunks[i].buf == buf) {
+            if (chunks[i].seq <= done) return false;
+            if (chunks[i].seq < pending) chunks[i].seq = pending;
+            return true;
+        }
+    }
+    return false;
+}
 static void cbwin_cache_drop(void);
-static void guest_copy_flush(void) { gcopy_gen++; gcopy_nactive = 0; cbwin_cache_drop(); }
+static void guest_copy_flush(void) {
+    gcopy_gen++;
+    gcopy_nactive = 0;
+    cbuf_dedup_invalidate_all(&g_cbuf_dedup);
+    cbuf_drv_reset(&g_cbuf_drv_ring);
+    cbwin_cache_drop();
+}
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
+    cbuf_dedup_invalidate_range(&g_cbuf_dedup, lo, hi);
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
     if (gcopy_active_seq != seq) return;
     // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (PR #752).
@@ -1767,6 +1800,42 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     stat_cb_copied += size;
     gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s;
+    return s;
+}
+static VkSpan guest_copy_cbuf(uint64_t addr, uint64_t size) {
+    if (!cbuf_dedup_on()) return guest_copy(addr, size);
+    uint64_t frame = renderer_present_count();
+    uint64_t pending = vk_pending_seq();
+    uint64_t done = ~0ull;
+    cbuf_dedup_begin_frame(&g_cbuf_dedup, frame);
+    stat_cbuf_checks++;
+    uint64_t hit_seq = 0, hit_buf = 0, hit_off = 0;
+    if (cbuf_addr_lookup(&g_cbuf_dedup, addr, size, &hit_seq, &hit_buf, &hit_off)) {
+        VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
+        if (hit_seq == pending || vk_transient_pin(vb, &done, pending)) {
+            stat_cbuf_hits++;
+            return (VkSpan){vb, hit_off, NULL};
+        }
+    }
+    uint64_t h0 = 0, h1 = 0;
+    bool hashed = false;
+    if (size <= CBUF_HASH_MAX_SIZE) {
+        cbuf_hash128((const void *)(uintptr_t)addr, size, &h0, &h1);
+        hashed = true;
+        if (cbuf_hash_lookup(&g_cbuf_dedup, size, h0, h1, &hit_seq, &hit_buf, &hit_off)) {
+            VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
+            if (hit_seq == pending || vk_transient_pin(vb, &done, pending)) {
+                cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, hit_buf, hit_off);
+                stat_cbuf_hits++;
+                return (VkSpan){vb, hit_off, NULL};
+            }
+        }
+    }
+    VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    stat_cb_copied += size;
+    uint64_t bh = (uint64_t)(uintptr_t)s.buf;
+    cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, bh, s.off);
+    if (hashed) cbuf_hash_store(&g_cbuf_dedup, pending, size, h0, h1, bh, s.off);
     return s;
 }
 #ifdef __ANDROID__
@@ -2420,9 +2489,14 @@ const char *renderer_stats(void) {
              compiles, (double)stat_build_wait_ns / 1e6, (unsigned long long)stat_feedback_copies, (unsigned long long)stat_feedback_reads, (unsigned long long)stat_inplace_breaks, up_mb,
              (unsigned long long)stat_pipe_binds, (unsigned long long)stat_set_binds, (unsigned long long)stat_push_calls,
              push_desc_active, desc_skip_pct, vtx_skip_pct, fbcopy_per_f, us_per_draw);
-    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu\n",
+    double cbuf_k0_mb = stat_upload_bucket[UP_CBUF_K0] / 1048576.0;
+    double cbuf_game_mb = stat_upload_bucket[UP_CBUF_GAME] / 1048576.0;
+    double cbuf_total_mb = (stat_upload_bucket[UP_CBUF] + stat_upload_bucket[UP_CBUF_K0] + stat_upload_bucket[UP_CBUF_GAME]) / 1048576.0;
+    double cbuf_hit_pct = stat_cbuf_checks ? (100.0 * (double)stat_cbuf_hits / (double)stat_cbuf_checks) : 0.0;
+    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f hit=%.0f%%) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu\n",
         stat_upload_bucket[UP_VTX] / 1048576.0, stat_upload_bucket[UP_IDX] / 1048576.0,
-        stat_upload_bucket[UP_CBUF] / 1048576.0, stat_upload_bucket[UP_GSNAP] / 1048576.0,
+        cbuf_total_mb, cbuf_k0_mb, cbuf_game_mb, cbuf_hit_pct,
+        stat_upload_bucket[UP_GSNAP] / 1048576.0,
         stat_upload_bucket[UP_CS] / 1048576.0, stat_upload_bucket[UP_TEX] / 1048576.0,
         stat_upload_bucket[UP_OTHER] / 1048576.0,
         (unsigned long long)stat_fb_color_dwrite, (unsigned long long)stat_fb_color_nodwrite,
@@ -2433,18 +2507,27 @@ const char *renderer_stats(void) {
     {
         extern void bench_runner_note_window(double avg_fps, double p1_fps, double botw_gpu_ms,
                                              double fbcopy_f, double upload_mb_f, double us_draw,
-                                             uint64_t iv3_frames, double temp_c);
+                                             uint64_t iv3_frames, double temp_c,
+                                             uint64_t fb_c_dw, uint64_t fb_c_mrt_nodw,
+                                             uint64_t fb_c_nodw, uint64_t fb_reused,
+                                             double up_cbuf_k0_mb, double up_cbuf_game_mb,
+                                             double cbuf_hit_pct);
         extern uint32_t framepace_interval(void);
         double avg_fps = win_s > 0.0 ? (double)df / win_s : 0.0;
         bench_runner_note_window(avg_fps, avg_fps, g_pace_gpu_ms, fbcopy_per_f,
                                  up_mb / (double)df, us_per_draw,
-                                 framepace_interval() == 3 ? df : 0, 0.0);
+                                 framepace_interval() == 3 ? df : 0, 0.0,
+                                 stat_fb_color_dwrite, stat_fb_color_mrt_nodwrite,
+                                 stat_fb_color_nodwrite, stat_fb_reused,
+                                 cbuf_k0_mb / (double)df, cbuf_game_mb / (double)df,
+                                 cbuf_hit_pct);
     }
 #endif
     stat_feedback_copies = stat_feedback_reads = stat_inplace_breaks = stat_upload_bytes = stat_build_wait_ns = stat_pipe_binds = stat_set_binds = 0;
     stat_push_calls = 0;
     stat_desc_checks = stat_desc_skips = stat_vtx_checks = stat_vtx_skips = stat_draw_ns = 0;
     memset(stat_upload_bucket, 0, sizeof stat_upload_bucket);
+    stat_cbuf_checks = stat_cbuf_hits = 0;
     stat_fb_color_dwrite = stat_fb_color_nodwrite = stat_fb_color_mrt_nodwrite = 0;
     stat_fb_depth = stat_fb_inplace = stat_fb_reused = 0;
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
@@ -5392,7 +5475,7 @@ static int vfx_fb_opt_mode(void) {
     static int mode = -1;
     if (mode < 0) {
         const char *e = getenv("LARECOMP_VK_VFX_FEEDBACK_OPT");
-        mode = (e && *e) ? atoi(e) : 1;
+        mode = (e && *e) ? atoi(e) : 2;
     }
     return mode;
 }
@@ -6202,7 +6285,7 @@ static void panefix_log(const char *why, const float *f) {
 static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz);
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     int prev_b = g_up_bucket;
-    g_up_bucket = UP_CBUF;
+    g_up_bucket = (k == 0) ? UP_CBUF_K0 : UP_CBUF_GAME;
     VkDescriptorBufferInfo info = cbuf_info_inner(stage, si, k, gx, gy, gz);
     g_up_bucket = prev_b;
     return info;
@@ -6230,13 +6313,31 @@ static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, 
         }
         uint64_t size = si->cbuf_size[0] > sizeof drv ? sizeof drv : (si->cbuf_size[0] ? si->cbuf_size[0] : 256);
         if (size < 0x500 && stage == 5) size = 0x500;
-        return ubo_span(copy_dedupe(stage == 5 ? DEDUPE_DRV_C : stage == 1 ? DEDUPE_DRV_F : DEDUPE_DRV_V, drv, size, 256), size);
+        if (!cbuf_dedup_on())
+            return ubo_span(copy_dedupe(stage == 5 ? DEDUPE_DRV_C : stage == 1 ? DEDUPE_DRV_F : DEDUPE_DRV_V, drv, size, 256), size);
+        int ds = (stage == 5) ? 2 : (stage == 1) ? 1 : 0;
+        uint64_t frame = renderer_present_count();
+        if (g_cbuf_drv_frame != frame) { g_cbuf_drv_frame = frame; cbuf_drv_reset(&g_cbuf_drv_ring); }
+        uint64_t pending = vk_pending_seq(), done = ~0ull;
+        uint64_t h0 = 0, h1 = 0, hit_seq = 0, hit_buf = 0, hit_off = 0;
+        cbuf_hash128(drv, size, &h0, &h1);
+        stat_cbuf_checks++;
+        if (cbuf_drv_lookup(&g_cbuf_drv_ring, ds, drv, size, h0, h1, &hit_seq, &hit_buf, &hit_off)) {
+            VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
+            if (hit_seq == pending || vk_transient_pin(vb, &done, pending)) {
+                stat_cbuf_hits++;
+                return ubo_span((VkSpan){vb, hit_off, NULL}, size);
+            }
+        }
+        VkSpan sp = vk_transient_copy(drv, size, 256);
+        cbuf_drv_store(&g_cbuf_drv_ring, ds, pending, drv, size, h0, h1, (uint64_t)(uintptr_t)sp.buf, sp.off);
+        return ubo_span(sp, size);
     }
     if (k == 1) {  // compiler constants stored after the shader code
         NvnShaderStage *ss = &st.program->stages[stage];
         uint64_t size = ss->const_size ? ss->const_size : 16;
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
-        return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
+        return ubo_span(guest_copy_cbuf(ss->code_addr + ss->const_offset, size), size);  // (constant: deduped per frame)
     }
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
@@ -6992,7 +7093,7 @@ static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, 
     stat_cb_n[dk]++, stat_cb_bytes[dk] += size;
     if (dk && ct_on()) LOG("[ct] dyncbuf stage %d k %d addr %llx size %llx (bound %llx) fs %016llx\n", stage, k, (unsigned long long)r.addr,
                            (unsigned long long)size, (unsigned long long)r.size, (unsigned long long)g_cur_fs_hash);
-    return ubo_span(guest_copy(r.addr, size), size);
+    return ubo_span(guest_copy_cbuf(r.addr, size), size);
 }
 
 // Global memory (shader LDG/STG, maxwell_gmem_base = HEAP_BASE): the guest heap imported as a GPU buffer
@@ -13146,7 +13247,10 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         }
-        case CMD_BARRIER: snapshots_flush_fb_dirty("barrier"); break;
+        case CMD_BARRIER:
+            snapshots_flush_fb_dirty("barrier");
+            cbuf_dedup_invalidate_all(&g_cbuf_dedup);
+            break;
         case CMD_FENCE_SYNC: {
             static int fence_flush = -1;
             if (fence_flush < 0) fence_flush = getenv("LARECOMP_FENCE_FLUSH") ? 1 : 0;

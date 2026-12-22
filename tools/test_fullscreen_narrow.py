@@ -1142,6 +1142,7 @@ void fsr4_bridge_push_cpu_proj_ex(uint64_t scene_frame, uint64_t proj_ptr, float
             run_winfg_tests(compiler)
             run_phase41_perf_vfx_tests(compiler)
         run_phase41b_tests(compiler)
+        run_phase42_tests(compiler)
 
 def run_fsr4_bridge_tests(compiler):
     br_hdr = (ROOT / 'custom/src/vulkan/fsr4_bridge.h').read_text(encoding='utf-8')
@@ -1968,54 +1969,206 @@ int main(void) {
         assert(framepace_should_snap_unpause(true, false, &iv, 3, 22.0) == true && iv == 3);
     }
 
-    /* 4. bench_runner state machine (L -> A -> L bomb sequence, never Pause/Save) */
-    {
-        BenchSm sm = {0};
-        sm.phase = BENCH_PHASE_TITLE;
-        uint64_t b = 0; int32_t lx = 0, ly = 0, rx = 0, ry = 0;
-        const uint64_t MS = 1000000ull;
-
-        /* Title taps A at 650ms */
-        assert(bench_sm_step(&sm, 100 * MS, true, false, &b, &lx, &ly, &rx, &ry) == true && b == 0);
-        assert(bench_sm_step(&sm, 750 * MS, true, false, &b, &lx, &ly, &rx, &ry) == true && b == BENCH_BTN_A);
-        /* Transition into world + 30 settle frames */
-        assert(bench_sm_step(&sm, 1000 * MS, false, true, &b, &lx, &ly, &rx, &ry) == true && sm.phase == BENCH_PHASE_WAIT_WORLD);
-        for (int i = 0; i < 30; i++) bench_sm_step(&sm, (1010 + i * 16) * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(sm.phase == BENCH_PHASE_RAIN_IDLE);
-        /* 4s still rain_idle -> bomb_1 */
-        uint64_t t_rain = sm.phase_start_ns;
-        bench_sm_step(&sm, t_rain + 4000 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(sm.phase == BENCH_PHASE_BOMB_1);
-        /* Bomb sequence: L (0..160) -> A (500..660) -> L (850..1010) -> advance at 3350 */
-        uint64_t tb = sm.phase_start_ns;
-        bench_sm_step(&sm, tb + 50 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(b == BENCH_BTN_L);
-        bench_sm_step(&sm, tb + 550 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(b == BENCH_BTN_A);
-        bench_sm_step(&sm, tb + 900 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(b == BENCH_BTN_L);
-        bench_sm_step(&sm, tb + 3400 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(sm.phase == BENCH_PHASE_BOMB_2);
-        /* Skip bomb_2 -> rune_wheel */
-        bench_sm_step(&sm, sm.phase_start_ns + 3400 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(sm.phase == BENCH_PHASE_RUNE_WHEEL);
-        uint64_t tw = sm.phase_start_ns;
-        bench_sm_step(&sm, tw + 200 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(ly == 32767 && b == BENCH_BTN_UP);
-        bench_sm_step(&sm, tw + 1000 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(ly == 32767 && b == 0);
-        bench_sm_step(&sm, tw + 3200 * MS, false, true, &b, &lx, &ly, &rx, &ry);
-        assert(sm.phase == BENCH_PHASE_DONE && sm.finished);
-        /* Never returns true after DONE */
-        assert(bench_sm_step(&sm, tw + 4000 * MS, false, true, &b, &lx, &ly, &rx, &ry) == false);
-    }
-
-    printf("PASS: phase4.1b host unit tests (fbcopy coalescing & #129 guard, set0 cache, Rune-Wheel unpause & interval clamp, bench_runner SM)\n");
+    printf("PASS: phase4.1b host unit tests (fbcopy coalescing & #129 guard, set0 cache, Rune-Wheel unpause & interval clamp)\n");
     return 0;
 }
 '''
     with tempfile.TemporaryDirectory(prefix='phase41b-test-') as directory:
         binary = Path(directory) / 'test_phase41b'
+        subprocess.run(
+            compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE',
+                        '-Wall', '-Wextra', '-Werror', f'-I{ROOT}', '-x', 'c', '-', '-o', str(binary)],
+            input=test_src.encode('utf-8'),
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)
+
+
+def run_phase42_tests(compiler):
+    test_src = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "runtime/nvn/vulkan/fb_policy.h"
+#include "runtime/nvn/vulkan/cbuf_dedup.h"
+#include "custom/src/shell/bench_runner.h"
+
+int main(void) {
+    /* 1. fbcopy mode 2: c_mrt_nodw coalesced, c_dw strictly NEVER coalesced, mode 0 off */
+    {
+        assert(fb_snap_policy_should_coalesce(0, false, false, 4, false) == false);
+        assert(fb_snap_policy_should_coalesce(2, false, false, 4, false) == true);
+        assert(fb_snap_policy_should_coalesce(2, false, false, 1, false) == true);
+        assert(fb_snap_policy_should_coalesce(2, true, false, 4, false) == true);
+        assert(fb_snap_policy_should_coalesce(2, false, true, 1, false) == false);
+        assert(fb_snap_policy_should_coalesce(2, false, true, 4, false) == false);
+        assert(fb_snap_policy_should_coalesce(2, false, false, 4, true) == false);
+    }
+
+    /* 2. cbuf_drv_ring: 16-slot multi-shader alternation, content change miss, reset */
+    {
+        static CbufDrvRing ring;
+        memset(&ring, 0, sizeof ring);
+        uint8_t a[0x100], b[0x100], c[0x100];
+        memset(a, 0x11, sizeof a);
+        memset(b, 0x22, sizeof b);
+        memset(c, 0x33, sizeof c);
+        uint64_t h0, h1, oseq = 0, obuf = 0, ooff = 0;
+
+        cbuf_hash128(a, sizeof a, &h0, &h1);
+        assert(!cbuf_drv_lookup(&ring, 0, a, sizeof a, h0, h1, &oseq, &obuf, &ooff));
+        cbuf_drv_store(&ring, 0, 5, a, sizeof a, h0, h1, 0xAAA, 0x100);
+
+        cbuf_hash128(b, sizeof b, &h0, &h1);
+        cbuf_drv_store(&ring, 0, 5, b, sizeof b, h0, h1, 0xBBB, 0x200);
+
+        /* Alternation hits both a and b (single-slot dedupe would miss both) */
+        cbuf_hash128(a, sizeof a, &h0, &h1);
+        assert(cbuf_drv_lookup(&ring, 0, a, sizeof a, h0, h1, &oseq, &obuf, &ooff));
+        assert(oseq == 5 && obuf == 0xAAA && ooff == 0x100);
+
+        cbuf_hash128(b, sizeof b, &h0, &h1);
+        assert(cbuf_drv_lookup(&ring, 0, b, sizeof b, h0, h1, &oseq, &obuf, &ooff));
+        assert(oseq == 5 && obuf == 0xBBB && ooff == 0x200);
+
+        /* Unseen content misses */
+        cbuf_hash128(c, sizeof c, &h0, &h1);
+        assert(!cbuf_drv_lookup(&ring, 0, c, sizeof c, h0, h1, &oseq, &obuf, &ooff));
+
+        /* Reset invalidates */
+        cbuf_drv_reset(&ring);
+        cbuf_hash128(a, sizeof a, &h0, &h1);
+        assert(!cbuf_drv_lookup(&ring, 0, a, sizeof a, h0, h1, &oseq, &obuf, &ooff));
+    }
+
+    /* 3. CbufDedupCache: 4-way addr hit, cross-addr content hash hit, invalidation */
+    {
+        static CbufDedupCache cc;
+        memset(&cc, 0, sizeof cc);
+        cbuf_dedup_begin_frame(&cc, 10);
+        uint8_t buf1[256], buf2[256];
+        memset(buf1, 0x5A, sizeof buf1);
+        memset(buf2, 0x5A, sizeof buf2);
+        uint64_t h0, h1, oseq = 0, obuf = 0, ooff = 0;
+
+        cbuf_hash128(buf1, sizeof buf1, &h0, &h1);
+        assert(!cbuf_addr_lookup(&cc, 0x10000, 256, &oseq, &obuf, &ooff));
+        assert(!cbuf_hash_lookup(&cc, 256, h0, h1, &oseq, &obuf, &ooff));
+        cbuf_addr_store(&cc, 7, 0x10000, 256, 0x1234, 0x400);
+        cbuf_hash_store(&cc, 7, 256, h0, h1, 0x1234, 0x400);
+
+        /* Same addr/size hits */
+        assert(cbuf_addr_lookup(&cc, 0x10000, 256, &oseq, &obuf, &ooff));
+        assert(oseq == 7 && obuf == 0x1234 && ooff == 0x400);
+
+        /* Different addr with identical bytes hits hash cache */
+        uint64_t g0, g1;
+        cbuf_hash128(buf2, sizeof buf2, &g0, &g1);
+        assert(g0 == h0 && g1 == h1);
+        assert(cbuf_hash_lookup(&cc, 256, g0, g1, &oseq, &obuf, &ooff));
+        assert(obuf == 0x1234 && ooff == 0x400);
+
+        /* Changed content misses hash cache */
+        buf2[128] ^= 0xFF;
+        cbuf_hash128(buf2, sizeof buf2, &g0, &g1);
+        assert(!cbuf_hash_lookup(&cc, 256, g0, g1, &oseq, &obuf, &ooff));
+
+        /* Range invalidation drops overlapping addr */
+        cbuf_dedup_invalidate_range(&cc, 0x10080, 0x100C0);
+        assert(!cbuf_addr_lookup(&cc, 0x10000, 256, &oseq, &obuf, &ooff));
+
+        /* Barrier/frame reset invalidates both */
+        cbuf_addr_store(&cc, 8, 0x20000, 256, 0x5678, 0x800);
+        cbuf_dedup_invalidate_all(&cc);
+        assert(!cbuf_addr_lookup(&cc, 0x20000, 256, &oseq, &obuf, &ooff));
+        assert(!cbuf_hash_lookup(&cc, 256, h0, h1, &oseq, &obuf, &ooff));
+
+        /* Frame change resets */
+        cbuf_addr_store(&cc, 9, 0x30000, 256, 0x9999, 0x0);
+        cbuf_dedup_begin_frame(&cc, 11);
+        assert(!cbuf_addr_lookup(&cc, 0x30000, 256, &oseq, &obuf, &ooff));
+    }
+
+    /* 4. bench_runner v1.9.0 Screen-ID state machine */
+    {
+        BenchSm sm;
+        memset(&sm, 0, sizeof sm);
+        sm.phase = BENCH_PHASE_BOOT_WAIT;
+        BenchScreens s_boot = {0};
+        BenchScreens s_title = {.sid1 = true};
+        BenchScreens s_loadmenu = {.sid1 = true, .sid56 = true};
+        BenchScreens s_loading = {.sid78 = true};
+        BenchScreens s_world = {.sid29 = true, .sid30 = true, .sid37 = true};
+        uint64_t b = 0; int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        const uint64_t MS = 1000000ull;
+
+        /* BOOT_WAIT ignores non-title boot frames */
+        for (int i = 0; i < 40; i++) bench_sm_step(&sm, (uint64_t)(i * 16) * MS, &s_boot, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_BOOT_WAIT && b == 0);
+        /* 29 title frames stay in BOOT_WAIT; 30th advances to TITLE_CONTINUE */
+        for (int i = 0; i < 29; i++) bench_sm_step(&sm, (1000 + i * 16) * MS, &s_title, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_BOOT_WAIT);
+        bench_sm_step(&sm, 1500 * MS, &s_title, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_TITLE_CONTINUE);
+
+        /* TITLE_CONTINUE taps A (120ms hold, 900ms cooldown) */
+        bench_sm_step(&sm, sm.phase_start_ns + 50 * MS, &s_title, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_A);
+        bench_sm_step(&sm, sm.phase_start_ns + 300 * MS, &s_title, &b, &lx, &ly, &rx, &ry);
+        assert(b == 0);
+        bench_sm_step(&sm, sm.phase_start_ns + 1050 * MS, &s_title, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_A);
+
+        /* sid=56 opens LOAD_MENU */
+        bench_sm_step(&sm, sm.phase_start_ns + 1200 * MS, &s_loadmenu, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_LOAD_MENU);
+        bench_sm_step(&sm, sm.phase_start_ns + 50 * MS, &s_loadmenu, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_A);
+        /* sid=56 closes -> LOADING_WAIT (no input) */
+        bench_sm_step(&sm, sm.phase_start_ns + 400 * MS, &s_loading, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_LOADING_WAIT && b == 0);
+
+        /* 29+30+37 active without 1/56/78 -> SETTLE_WORLD (45 frames) */
+        bench_sm_step(&sm, sm.phase_start_ns + 5000 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_SETTLE_WORLD && sm.entered_world);
+        for (int i = 0; i < 44; i++) bench_sm_step(&sm, sm.phase_start_ns + (uint64_t)((i + 1) * 16) * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_RAIN_IDLE);
+
+        /* rain_idle 4s -> bomb_1 */
+        bench_sm_step(&sm, sm.phase_start_ns + 4000 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_BOMB_1);
+        uint64_t tb = sm.phase_start_ns;
+        bench_sm_step(&sm, tb + 50 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_L);
+        bench_sm_step(&sm, tb + 650 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_A);
+        bench_sm_step(&sm, tb + 1050 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_L && !sm.want_shot);
+        bench_sm_step(&sm, tb + 1250 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(sm.want_shot && sm.shot_fired);
+        sm.want_shot = false;
+        bench_sm_step(&sm, tb + 3500 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_BOMB_2);
+
+        /* bomb_2 -> rune_wheel -> done */
+        bench_sm_step(&sm, sm.phase_start_ns + 3500 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_RUNE_WHEEL);
+        uint64_t tw = sm.phase_start_ns;
+        bench_sm_step(&sm, tw + 200 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(ly == 32767 && b == BENCH_BTN_UP);
+        bench_sm_step(&sm, tw + 1000 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(ly == 32767 && b == 0);
+        bench_sm_step(&sm, tw + 3150 * MS, &s_world, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_DONE && sm.finished);
+        assert(bench_sm_step(&sm, tw + 4000 * MS, &s_world, &b, &lx, &ly, &rx, &ry) == false);
+    }
+
+    printf("PASS: phase4.2 host unit tests (fb mode 2, cbuf_dedup, Screen-ID bench_runner SM)\n");
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='phase42-test-') as directory:
+        binary = Path(directory) / 'test_phase42'
         subprocess.run(
             compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE',
                         '-Wall', '-Wextra', '-Werror', f'-I{ROOT}', '-x', 'c', '-', '-o', str(binary)],

@@ -7,8 +7,8 @@
 
 // opt_mode:
 //   0 = kill-switch (LARECOMP_VK_VFX_FEEDBACK_OPT=0): exact legacy copy on every CMD_BARRIER
-//   1 = default: coalesce read-only depth + single-RT (ncolor <= 1) non-depth-writing VFX color
-//   2 = aggressive opt-in: also coalesce MRT (ncolor >= 2) non-depth-writing draws
+//   1 = conservative: coalesce read-only depth + single-RT (ncolor <= 1) non-depth-writing VFX color
+//   2 = default (Phase 4.2): also coalesce MRT (ncolor >= 2) non-depth-writing draws
 static inline bool fb_snap_policy_should_coalesce(int opt_mode, bool is_depth, bool depth_write,
                                                   int ncolor, bool is_large_snap) {
     if (opt_mode <= 0 || is_large_snap) return false;

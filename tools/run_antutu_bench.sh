@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Zero-root automated AnTuTu (com.antutu.ABenchMark) benchmark via Shizuku `rish`.
-# Uses the user's Faron Tower rain save WITHOUT opening Pause/Save menus.
+# Token-safe: prints ONLY bench_result.json + ls -lh bench_shot.png
+# (plus tail -n 15 botwrecomp-log.txt ONLY if bench_result.json is missing).
 set -euo pipefail
 
-SO_PATH="${1:-/storage/emulated/0/Download/libmain-v082-fsr4-phase4_1b-fbcopy-bench-hotfix.so}"
+SO_PATH="${1:-/storage/emulated/0/Download/libmain-v082-fsr4-phase4_2-cbuf-mrt-hotfix.so}"
 PKG="com.antutu.ABenchMark"
 HOTFIX_DIR="/storage/emulated/0/Download/BOTWRecompHotfix"
 LOG_DIR="/storage/emulated/0/Log"
 TRIGGER="${LOG_DIR}/bench_run.txt"
+SHOT_FLAG="${LOG_DIR}/bench_shot_now.txt"
 RESULT="${LOG_DIR}/bench_result.json"
 SHOT="${LOG_DIR}/bench_shot.png"
 LOG_FILE="${LOG_DIR}/botwrecomp-log.txt"
@@ -23,40 +25,52 @@ fi
 
 mkdir -p "$HOTFIX_DIR" "$LOG_DIR"
 cp -f "$SO_PATH" "${HOTFIX_DIR}/libmain.so"
-rm -f "$RESULT" "$SHOT"
-echo "phase4.1b" > "$TRIGGER"
+rm -f "$RESULT" "$SHOT" "$SHOT_FLAG"
+echo "phase4.2" > "$TRIGGER"
 
 ACTIVITY=$(rish -c "cmd package resolve-activity --brief ${PKG}" | tail -n 1 | tr -d '\r')
-echo "Launching ${ACTIVITY}..."
-rish -c "am force-stop ${PKG}" || true
+rish -c "am force-stop ${PKG}" >/dev/null 2>&1 || true
 sleep 1
-rish -c "am start -n ${ACTIVITY}"
+rish -c "am start -n ${ACTIVITY}" >/dev/null
 
-sleep 22
-rish -c "screencap -p ${SHOT}" || true
-echo "Captured screenshot: ${SHOT}"
-
-# Wait up to 75s total for bench_runner _exit(0) (deletes bench_run.txt on exit)
-for i in $(seq 1 53); do
+# Poll every 0.2s for up to 110s (550 iterations)
+shot_done=0
+for i in $(seq 1 550); do
+  if [ "$shot_done" -eq 0 ] && [ -f "$SHOT_FLAG" ]; then
+    rish -c "screencap -p ${SHOT}" >/dev/null 2>&1 || true
+    rm -f "$SHOT_FLAG"
+    shot_done=1
+  fi
   if [ ! -f "$TRIGGER" ] && [ -f "$RESULT" ]; then
     break
   fi
-  if ! rish -c "pidof ${PKG}" >/dev/null 2>&1; then
-    break
+  if [ $((i % 10)) -eq 0 ]; then
+    if ! rish -c "pidof ${PKG}" >/dev/null 2>&1; then
+      break
+    fi
   fi
-  sleep 1
+  sleep 0.2
 done
 
 # Safety stop & restore Termux
-rish -c "am force-stop ${PKG}" || true
-rm -f "$TRIGGER"
+rish -c "am force-stop ${PKG}" >/dev/null 2>&1 || true
+rm -f "$TRIGGER" "$SHOT_FLAG"
 rish -c "am start -n com.termux/.app.TermuxActivity" >/dev/null 2>&1 || true
 
 echo "=== bench_result.json ==="
-[ -f "$RESULT" ] && cat "$RESULT" || echo "(missing)"
-echo "=== summary lines ==="
-if [ -f "$LOG_FILE" ]; then
-  grep -E '\[bench|\[vk-xray\]|\[fsr4-prof\]|\[pace\]|\[vk-cap\] push|\[vk\] targets|\[hotfix\]' "$LOG_FILE" | tail -n 60 || true
+if [ -f "$RESULT" ]; then
+  cat "$RESULT"
 else
-  echo "(no ${LOG_FILE})"
+  echo "(missing)"
+  if [ -f "$LOG_FILE" ]; then
+    echo "=== tail -n 15 botwrecomp-log.txt ==="
+    tail -n 15 "$LOG_FILE"
+  fi
+fi
+
+echo "=== bench_shot.png ==="
+if [ -f "$SHOT" ]; then
+  ls -lh "$SHOT"
+else
+  echo "(missing)"
 fi
