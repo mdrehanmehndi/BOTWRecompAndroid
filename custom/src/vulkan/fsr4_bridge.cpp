@@ -16,6 +16,7 @@
 #include <time.h>
 
 #define FSR4_BRIDGE_VULKAN 1
+#define WINFG_VULKAN 1
 
 extern "C" {
 #include "custom_settings.h"
