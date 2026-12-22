@@ -29,6 +29,9 @@
 
 #include "imgui.h"
 
+#include "fsr4_bridge.h"
+#include "winfg/winfg.h"
+
 extern "C" {
 #include "platform.h"
 #include "../settings.h"
@@ -39,6 +42,8 @@ uint64_t renderer_present_count(void);  // vulkan/device.c: the game's frames
 int vk_fg_status(const char **why);     // vulkan/lsfg/lsfg_present.c: 1 generating, 2 on and waiting, 0 off, -1 unavailable
 bool framepace_on(void);                // hle/framepace.c: the frame pacer runs the game (else its own 30)
 int framepace_target(void);             // hle/framepace.c: the frame rate aimed at now (0: no limit)
+int fps_mode_now(void);                 // hle/framepace.c: active FPS mode index
+void vk_overlay_output_info(uint32_t *out_sc_w, uint32_t *out_sc_h, double *out_hz); // vulkan/device.c
 uint64_t vk_frame_counter(void);        // vulkan/device.c: the window's presents of game frames
 bool vk_present_generated(void);        // vulkan/device.c: a generated frame's overlay is being drawn
 unsigned vk_background_count(void);     // vulkan/device.c: the times the app went to the background
@@ -251,14 +256,28 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         if (hcount < HN) hcount++;
     }
 
+    WinFgHudInfo wfg;
+    Fsr4HudInfo f4;
+    uint32_t sc_w = 0, sc_h = 0;
+    double disp_hz = 0.0;
+    winfg_get_hud_info(&wfg);
+    fsr4_bridge_get_hud_info(&f4);
+    vk_overlay_output_info(&sc_w, &sc_h, &disp_hz);
+    if (disp_hz <= 0.0 && wfg.display_hz > 0.0f) disp_hz = wfg.display_hz;
+
     // what is shown (an item switched off reads "--")
-    bool gen = fg == 1 || fg == 2;
+    bool gen = fg == 1 || fg == 2 || wfg.active;
     float fps = NAN, presented = NAN, ms = NAN, gms = NAN, soc = NAN, bat = NAN;
     int level = -1, thermal = -1;
     long rss = -1, total = 0, avail = 0;
     char cpu[64] = "--";
     if (items & OVERLAY_FPS || g_settings.overlay_style == 2) {  // (the frame rate alone: whatever the switches say)
-        fps = gen ? game_fps : shown, presented = shown;
+        if (wfg.active && wfg.real_fps > 0.5f && wfg.pres_fps > 0.5f) {
+            fps = wfg.real_fps;
+            presented = wfg.pres_fps;
+        } else {
+            fps = gen ? game_fps : shown, presented = shown;
+        }
         ms = fps > 0 ? 1000.0f / fps : NAN;
     }
     if (items & OVERLAY_GPU) gms = gpu_ms;
@@ -296,9 +315,16 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     outline = bg < 0.35f;
     float size = (g_settings.overlay_scale >= 40 && g_settings.overlay_scale <= 150 ? g_settings.overlay_scale : 75) / 100.0f;
     float alpha = (g_settings.overlay_opacity >= 20 && g_settings.overlay_opacity <= 100 ? g_settings.overlay_opacity : 100) / 100.0f;
-    char a[16], b[16], s[160], f[48];
-    if (isfinite(presented) && presented > fps + 1) snprintf(f, sizeof f, "%s > %s FPS", number(a, fps), number(b, presented));
-    else snprintf(f, sizeof f, "%s FPS", number(a, fps));
+    char a[16], b[16], c_gain[16], s[192], f[64];
+    if (wfg.active && isfinite(fps) && isfinite(presented) && presented > fps + 1.0f) {
+        snprintf(f, sizeof f, "Base %s -> %s FPS (+%s | %s)",
+                 number(a, fps), number(b, presented), number(c_gain, presented - fps),
+                 wfg.eff_mult == WINFG_MULT_15X ? "1.5x" : "2.0x");
+    } else if (isfinite(presented) && presented > fps + 1) {
+        snprintf(f, sizeof f, "%s > %s FPS", number(a, fps), number(b, presented));
+    } else {
+        snprintf(f, sizeof f, "%s FPS", number(a, fps));
+    }
     char ram[24];
     if (rss < 0) strcpy(ram, "--");
     else snprintf(ram, sizeof ram, "%ld MB", rss);
@@ -341,7 +367,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     // the frame rate alone: as wide as its widest reading, the panel's left bar off
     static const float FSZ = 17;
     float fw = fmaxf(text_w(f, FSZ), text_w(widest[0], FSZ));
-    float W = detail ? 270 : only_fps ? fw + 20 : cx - CGAP + 12 + (custom ? bw + CGAP - 4 : 0), H = detail ? 286 : only_fps ? 30 : 34;
+    float W = detail ? 300 : only_fps ? fw + 20 : cx - CGAP + 12 + (custom ? bw + CGAP - 4 : 0), H = detail ? 318 : only_fps ? 30 : 34;
     // a unit is a dp, as Swap2's (this draws at the swapchain's size, the screen's scaled by display.y / its height)
     u = (g_screen_dp > 0 ? g_screen_dp : 2.75f) * size * (g_screen_h_px > 0 ? display.y / g_screen_h_px : scale);
     u = fminf(u, fminf(display.x / W, display.y / H));
@@ -370,21 +396,23 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     } else {
         // (the maker's name in a badge, not a recreation of its logo)
         if (custom) {
-            float w = fminf(fmaxf(82, bw), 150);  // (right-aligned at 260, as TURNIP's)
-            badge(drv, 260 - w, 9, w, 0xFF4A2A12, 0xFFFF9F43);
+            float w = fminf(fmaxf(82, bw), 150);
+            badge(drv, (W - 10) - w, 9, w, 0xFF4A2A12, 0xFFFF9F43);
         }
         else {
-            bg_rect(178, 9, 260, 29, 5, 0xFF203A50);
-            text(brand, 184, 23, 10, 0xFF6DE6EF);
+            bg_rect(W - 92, 9, W - 10, 29, 5, 0xFF203A50);
+            text(brand, W - 86, 23, 10, 0xFF6DE6EF);
         }
         text("BOTW / MONITOR", 12, 23, 10, 0xFF92A5BC);
         char title[96];
         snprintf(title, sizeof title, "%s", gpu[0] ? gpu : "GPU");
-        for (int n = (int)strlen(title); n > 1 && text_w(title, 12) > 245;) title[--n] = 0;
+        for (int n = (int)strlen(title); n > 1 && text_w(title, 12) > (W - 24);) title[--n] = 0;
         text(title, 12, 47, 12, 0xFFFFFFFF);
-        text(f, 12, 72, 19, fcol);
+        float fsz_main = 19;
+        while (fsz_main > 12.0f && text_w(f, fsz_main) > (W - 95)) fsz_main -= 1.0f;
+        text(f, 12, 72, fsz_main, fcol);
         snprintf(s, sizeof s, "%s ms", number(a, ms));
-        text(s, 175, 72, 15, 0xFFFFFFFF);
+        text(s, W - 12 - text_w(s, 14), 72, 14, 0xFFFFFFFF);
         chart(0, 82, 0xFF50DBEB, "FPS");
         if (items & OVERLAY_LOW1) text(low1s, 253 - text_w(low1s, 9), 82 + 11, 9, 0xFFFFCE78);  // (the FPS chart's top right)
         chart(1, 123, 0xFFFFCE78, "ms");
@@ -405,7 +433,69 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
         else snprintf(th, sizeof th, "%d", thermal);
         snprintf(s, sizeof s, "Free RAM %s  T:%s", fr, th);
         text(s, 12, 263, 10, 0xFFE3EAF5);
-        text("500 ms samples \xc2\xb7 48 s history", 12, 279, 9, 0xFF92A5BC);
+
+        // Phase 3.3 Line 1: Win-FG status + live Screen Hz (amber "60 Hz!" warning if stuck <= 65 Hz!)
+        bool hz_stuck_60 = (disp_hz > 0.0 && disp_hz <= 65.0) && (wfg.enabled || fps_mode_now() >= 4);
+        char hzs[24];
+        if (disp_hz > 0.0) snprintf(hzs, sizeof hzs, hz_stuck_60 ? "%.0f Hz!" : "%.0f Hz", disp_hz);
+        else snprintf(hzs, sizeof hzs, "-- Hz");
+        char fg_prefix[96];
+        if (wfg.enabled && wfg.active) {
+            snprintf(fg_prefix, sizeof fg_prefix, "Win-FG: %s %s (%.1fms) | ",
+                     wfg.mode == WINFG_MODE_HYBRID_LINK ? "Hybrid" : "Fast",
+                     wfg.eff_mult == WINFG_MULT_15X ? "1.5x" : "2.0x",
+                     wfg.gpu_ms);
+        } else if (wfg.enabled && wfg.paused) {
+            snprintf(fg_prefix, sizeof fg_prefix, "Win-FG: Paused (%s) | ",
+                     wfg.pause_reason[0] ? wfg.pause_reason : "menu/fade");
+        } else {
+            snprintf(fg_prefix, sizeof fg_prefix, "Screen: ");
+        }
+        float l1_sz = 9.5f;
+        float l1_w = text_w(fg_prefix, l1_sz) + text_w(hzs, l1_sz);
+        while (l1_sz > 7.5f && l1_w > (W - 24)) { l1_sz -= 0.5f; l1_w = text_w(fg_prefix, l1_sz) + text_w(hzs, l1_sz); }
+        text(fg_prefix, 12, 280, l1_sz, wfg.active ? 0xFF6DE6EF : 0xFFE3EAF5);
+        text(hzs, 12 + text_w(fg_prefix, l1_sz), 280, l1_sz, hz_stuck_60 ? 0xFFFF9F43 : 0xFF5BE37D);
+
+        // Phase 3.3 Line 2: Live Resolution Pipeline + Jitter & HTP ms
+        char pipe_pre[128], pipe_jit[24], pipe_suf[32];
+        pipe_jit[0] = '\0';
+        pipe_suf[0] = '\0';
+        uint32_t out_w = f4.output_w ? f4.output_w : sc_w;
+        uint32_t out_h = f4.output_h ? f4.output_h : sc_h;
+        uint32_t rw = f4.render_w ? f4.render_w : (sc_w ? sc_w : 1280u);
+        uint32_t rh = f4.render_h ? f4.render_h : (sc_h ? sc_h : 720u);
+        bool jit_miss = f4.jitter_enabled && !f4.jitter_matching;
+        if (f4.enabled && f4.upscaler_mode == FSR4_UPSCALER_NPU && !f4.npu_fallback && f4.upscaled_w) {
+            snprintf(pipe_pre, sizeof pipe_pre, "%ux%u -> FSR4(NPU) %ux%u -> %ux%u | ",
+                     rw, rh, f4.upscaled_w, f4.upscaled_h, out_w, out_h);
+            snprintf(pipe_jit, sizeof pipe_jit, "%s", f4.jitter_enabled ? (jit_miss ? "Jit:MISS!" : "Jit:ON") : "Jit:OFF");
+            snprintf(pipe_suf, sizeof pipe_suf, " HTP:%.1fms", f4.htp_ms);
+        } else if (f4.enabled && (f4.upscaler_mode == FSR4_UPSCALER_SGSR2 || f4.npu_fallback) && f4.upscaled_w) {
+            snprintf(pipe_pre, sizeof pipe_pre, "%ux%u -> %s %ux%u -> %ux%u | ",
+                     rw, rh, f4.npu_fallback ? "SGSR2(fb)" : "SGSR2", f4.upscaled_w, f4.upscaled_h, out_w, out_h);
+            snprintf(pipe_jit, sizeof pipe_jit, "%s", f4.jitter_enabled ? (jit_miss ? "Jit:MISS!" : "Jit:ON") : "Jit:OFF");
+        } else {
+            const char *up_tag = g_settings.upscaler == UPSCALE_SGSR1 ? "SGSR1"
+                               : g_settings.upscaler == UPSCALE_FSR1 ? "FSR1" : "Native";
+            snprintf(pipe_pre, sizeof pipe_pre, "%ux%u -> %s %ux%u", rw, rh, up_tag, out_w, out_h);
+        }
+        float l2_sz = 9.0f;
+        float l2_w = text_w(pipe_pre, l2_sz) + text_w(pipe_jit, l2_sz) + text_w(pipe_suf, l2_sz);
+        while (l2_sz > 7.0f && l2_w > (W - 24)) {
+            l2_sz -= 0.5f;
+            l2_w = text_w(pipe_pre, l2_sz) + text_w(pipe_jit, l2_sz) + text_w(pipe_suf, l2_sz);
+        }
+        float px = 12;
+        text(pipe_pre, px, 295, l2_sz, 0xFFC8D6E5);
+        px += text_w(pipe_pre, l2_sz);
+        if (pipe_jit[0]) {
+            text(pipe_jit, px, 295, l2_sz, jit_miss ? 0xFFFF9F43 : (f4.jitter_enabled ? 0xFF5BE37D : 0xFF92A5BC));
+            px += text_w(pipe_jit, l2_sz);
+        }
+        if (pipe_suf[0]) text(pipe_suf, px, 295, l2_sz, 0xFF6DE6EF);
+
+        text("500 ms samples \xc2\xb7 48 s history", 12, 311, 9, 0xFF92A5BC);
     }
     ImGui::Dummy(ImVec2(W * u, H * u));
     ImGui::End();

@@ -54,6 +54,42 @@ void main() {
 }
 )GLSL";
 
+static const char *k_wfg_copy_unorm_glsl = R"GLSL(#version 450
+// UNORM-view compute copy+downsample (used only for _SRGB sources so hardware sRGB decode never runs)
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uDst;
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = imageSize(uDst);
+    if (gid.x >= dim.x || gid.y >= dim.y) return;
+    vec2 uv = (vec2(gid) + 0.5) / vec2(dim);
+    vec3 rgb = clamp(textureLod(uSrc, uv, 0.0).rgb, vec3(0.0), vec3(1.0));
+    imageStore(uDst, gid, vec4(rgb, 1.0));
+}
+)GLSL";
+
+static const char *k_wfg_luma_mean_glsl = R"GLSL(#version 450
+// Tiny 1-workgroup mean luma reducer (0 B shared memory) for dark-fade & sudden-cut auto-pause
+layout(local_size_x = 1, local_size_y = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D uCoarse;
+layout(std430, set = 0, binding = 1) buffer LumaOut {
+    uint st_fg; uint st_snap; uint st_halo; uint st_tot;
+    float mean_luma; float pad0; float pad1; float pad2;
+};
+void main() {
+    float acc = 0.0;
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            vec2 uv = (vec2(float(x), float(y)) + 0.5) / 8.0;
+            float v = textureLod(uCoarse, uv, 0.0).r;
+            acc += (isnan(v) || isinf(v)) ? 0.0 : clamp(v, 0.0, 1.0);
+        }
+    }
+    mean_luma = acc * (1.0 / 64.0);
+}
+)GLSL";
+
 static const char *k_of3_downsample_glsl = R"GLSL(#version 450
 // win-fg model 3 (MIT, adapted from AMD FidelityFX SDK 4-tap box pyramid reduce)
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -295,7 +331,7 @@ void main() {
     }
     // Sharp foreground Link silhouette cliff only (never smooth grassy hillside slopes!)
     float relSpan = (dMax - dMin) / max(dMin, 0.5);
-    float cliff = (relSpan > 0.35 && dC < 8.0 && dC <= dMin * 1.10) ? 1.0 : 0.0;
+    float cliff = (dC < 6.5 && relSpan > 0.40 && dC <= dMin * 1.15) ? 1.0 : 0.0;
     imageStore(uCliffOut, gid, vec4(min(dC, 60000.0), min(dMin, 60000.0), cliff, min(dP, 60000.0)));
 }
 )GLSL";
@@ -354,7 +390,9 @@ void main() {
         if (abs(dYm - dC) > dLim) ym = c;
         if (abs(dYp - dC) > dLim) yp = c;
         d = vec2(med5(c.x, xm.x, xp.x, ym.x, yp.x), med5(c.y, xm.y, xp.y, ym.y, yp.y));
-        bool isFg = (react >= 0.45) || (onCliff > 0.5 && dC < 8.0 && dC <= dMin * 1.10);
+        bool inLinkBand = (abs(uv.x - 0.5) < 0.16 && uv.y > 0.25 && uv.y < 0.92);
+        bool isFg = (onCliff > 0.5 && dC < 6.5 && dC <= dMin * 1.15) ||
+                    (dC < 6.5 && inLinkBand && react >= 0.65);
         // Zero stale N-3 C1 global-motion affine in Hybrid mode (static world already has exact Frame N camera MV!).
         vec2 ofFull = d;
         if (isFg) {
@@ -405,6 +443,12 @@ layout(set = 0, binding = 7, rgba8) uniform writeonly image2D uOut;
 layout(std430, set = 0, binding = 8) buffer Stats { uint st_fg; uint st_snap; uint st_halo; uint st_tot; };
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 float luma(vec3 c) { return dot(c, LUMA); }
+vec3 safeRgb(vec3 c) {
+    vec3 s = vec3(isnan(c.r) || isinf(c.r) ? 0.0 : c.r,
+                  isnan(c.g) || isinf(c.g) ? 0.0 : c.g,
+                  isnan(c.b) || isinf(c.b) ? 0.0 : c.b);
+    return clamp(s, vec3(0.0), vec3(1.0));
+}
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     ivec2 dim = imageSize(uOut);
@@ -432,19 +476,21 @@ void main() {
 
     if (hybrid != 0u) {
         vec4 clC = textureLod(uCliff, uv, 0.0);
-        float dC = clC.x;
+        float dC = clC.x, dMin = clC.y;
         float react = textureLod(uReactive, uv, 0.0).r;
-        bool isFg = (sBwd.w > 0.5) || (react >= 0.45) || (clC.z > 0.5 && dC < 8.0);
+        bool inLinkBand = (abs(uv.x - 0.5) < 0.16 && uv.y > 0.25 && uv.y < 0.92);
+        bool isFg = (sBwd.w > 0.5) || (clC.z > 0.5 && dC < 6.5 && dC <= dMin * 1.15) ||
+                    (dC < 6.5 && inLinkBand && react >= 0.65);
         float eA = abs(luma(C0) - luma(C1));
         float contentDiff = length(currC - prevC);
         if (isFg) {
             if (sampleStat) atomicAdd(st_fg, 1u);
-            // Foreground Link layer: tightened snap gate eliminates double-image tear during fast camera spins!
-            if (eA > 0.06 || contentDiff > 0.14) {
+            // Foreground Link layer: balanced snap gate eliminates double-image tear during fast camera spins!
+            if (eA > 0.09 || contentDiff > 0.20) {
                 if (sampleStat) atomicAdd(st_snap, 1u);
-                imageStore(uOut, gid, vec4(currC, 1.0));
+                imageStore(uOut, gid, vec4(safeRgb(currC), 1.0));
             } else {
-                imageStore(uOut, gid, vec4(mix(C0, C1, alpha), 1.0));
+                imageStore(uOut, gid, vec4(safeRgb(mix(C0, C1, alpha)), 1.0));
             }
             return;
         }
@@ -456,17 +502,17 @@ void main() {
         bool badC = (dCurrSample < thresh);
         if (badP && badC) {
             if (sampleStat) atomicAdd(st_halo, 1u);
-            imageStore(uOut, gid, vec4(currC, 1.0));
+            imageStore(uOut, gid, vec4(safeRgb(currC), 1.0));
         } else if (badP) {
             if (sampleStat) atomicAdd(st_halo, 1u);
-            imageStore(uOut, gid, vec4(C1, 1.0));
+            imageStore(uOut, gid, vec4(safeRgb(C1), 1.0));
         } else if (badC) {
             if (sampleStat) atomicAdd(st_halo, 1u);
-            imageStore(uOut, gid, vec4(C0, 1.0));
+            imageStore(uOut, gid, vec4(safeRgb(C0), 1.0));
         } else {
             float trust = 1.0 - smoothstep(0.05, 0.22, eA);
             vec3 outc = mix(mix(prevC, currC, alpha), mix(C0, C1, alpha), trust);
-            imageStore(uOut, gid, vec4(outc, 1.0));
+            imageStore(uOut, gid, vec4(safeRgb(outc), 1.0));
         }
         return;
     }
@@ -491,7 +537,7 @@ void main() {
     float snapToCurr = (1.0 - smoothstep(0.10, 0.25, trust)) * smoothstep(0.20, 0.40, contentDiff);
     if (sampleStat && snapToCurr > 0.5) atomicAdd(st_snap, 1u);
     crossfade = mix(crossfade, currC, snapToCurr);
-    imageStore(uOut, gid, vec4(mix(crossfade, warped, trust), 1.0));
+    imageStore(uOut, gid, vec4(safeRgb(mix(crossfade, warped, trust)), 1.0));
 }
 )GLSL";
 
@@ -520,8 +566,9 @@ struct GmSlot {
 struct StatSlot {
     VkBuffer buf = VK_NULL_HANDLE;
     VmaAllocation mem = nullptr;
-    uint32_t *mapped = nullptr;
+    uint8_t *mapped = nullptr; // 0..15: uint32_t st[4]; 16..19: float mean_luma
     bool written = false;
+    bool luma_written = false;
 };
 
 struct WinFgState {
@@ -531,15 +578,16 @@ struct WinFgState {
     VkSampler smp_lin = VK_NULL_HANDLE;
     VkSampler smp_near = VK_NULL_HANDLE;
 
-    WfgPipe p_luma, p_down, p_gm_red, p_gm_warp, p_flow, p_reg, p_cliff, p_expand, p_synth;
+    WfgPipe p_luma, p_copy_unorm, p_luma_mean, p_down, p_gm_red, p_gm_warp, p_flow, p_reg, p_cliff, p_expand, p_synth;
 
     uint32_t scene_w = 0, scene_h = 0;
     VkFormat scene_fmt = VK_FORMAT_UNDEFINED;
+    int flow_scale_mode = -1;
     uint32_t flow_w = 0, flow_h = 0;
     uint32_t pyr_w[WFG_PYR_LEVELS] = {}, pyr_h[WFG_PYR_LEVELS] = {};
 
-    TexBackend real_hist[2];        // Ping-pong full-res real scenes (RGBA8_UNORM)
-    TexBackend out_gen;             // Full-res generated midpoint frame (RGBA8_UNORM)
+    TexBackend real_hist[2];        // Ping-pong flow-res real scenes (RGBA8_UNORM / BGRA8_UNORM)
+    TexBackend out_gen;             // Flow-res generated midpoint frame (RGBA8_UNORM / BGRA8_UNORM)
     TexBackend luma_pyr[2][WFG_PYR_LEVELS]; // R32F luma pyramids
     TexBackend luma_warp[WFG_PYR_LEVELS];   // C1 stabilized curr luma levels
     TexBackend flow_lvl[WFG_PYR_LEVELS];    // Coarse-to-fine RGBA16F flow
@@ -555,6 +603,11 @@ struct WinFgState {
     int gm_engaged = 0;
 
     bool have_prev = false;
+    bool reset_pending = false;
+    uint32_t valid_hist_frames = 0;
+    uint32_t warmup_rem = 0;
+    float prev_mean_luma = -1.0f;
+    bool have_prev_luma = false;
     uint64_t frame_cnt = 0;
     VkImageLayout out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -563,10 +616,16 @@ struct WinFgState {
     bool qp_tried = false;
     bool qp_used[4] = {};
     double gpu_ms_sum = 0.0;
+    double last_gpu_ms = 0.0;
     uint32_t gpu_n = 0;
     uint32_t prof_gen = 0;
     uint64_t stat_fg = 0, stat_snap = 0, stat_halo = 0, stat_tot = 0;
     double real_fps = 0.0, pres_fps = 0.0;
+    int last_eff_mult = WINFG_MULT_20X;
+    float last_display_hz = 0.0f;
+    bool hud_paused = false;
+    bool hud_active = false;
+    char pause_reason[20] = "idle";
 };
 
 static WinFgState g_wf;
@@ -595,7 +654,12 @@ static void drop_images(void) {
     free_tex(&g_wf.cliff_map);
     free_tex(&g_wf.dummy_1x1);
     g_wf.scene_w = g_wf.scene_h = g_wf.flow_w = g_wf.flow_h = 0;
+    g_wf.flow_scale_mode = -1;
     g_wf.have_prev = false;
+    g_wf.valid_hist_frames = 0;
+    g_wf.warmup_rem = 3u;
+    g_wf.have_prev_luma = false;
+    g_wf.prev_mean_luma = -1.0f;
     g_wf.out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
@@ -611,6 +675,8 @@ static void destroy_all(void) {
     drop_images();
     if (g_vk.dev) {
         destroy_pipe(&g_wf.p_luma);
+        destroy_pipe(&g_wf.p_copy_unorm);
+        destroy_pipe(&g_wf.p_luma_mean);
         destroy_pipe(&g_wf.p_down);
         destroy_pipe(&g_wf.p_gm_red);
         destroy_pipe(&g_wf.p_gm_warp);
@@ -662,9 +728,20 @@ static bool make_tex(TexBackend *d, uint32_t w, uint32_t h, VkFormat fmt, VkImag
     return true;
 }
 
-static VkImageView view_2d(TexBackend *b, VkImageAspectFlags asp) {
+static VkImageView view_2d_fmt(TexBackend *b, VkFormat fmt, VkImageAspectFlags asp) {
     static const VkComponentMapping id = {};
-    return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, asp);
+    return vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, fmt, 0, 1, 0, 1, id, asp);
+}
+
+static VkImageView view_2d(TexBackend *b, VkImageAspectFlags asp) {
+    return view_2d_fmt(b, b->format, asp);
+}
+
+static VkFormat unorm_view_fmt(VkFormat f) {
+    if (f == VK_FORMAT_R8G8B8A8_SRGB) return VK_FORMAT_R8G8B8A8_UNORM;
+    if (f == VK_FORMAT_B8G8R8A8_SRGB) return VK_FORMAT_B8G8R8A8_UNORM;
+    if (f == VK_FORMAT_A8B8G8R8_SRGB_PACK32) return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    return f;
 }
 
 static bool make_pipe(WfgPipe *out, const char *glsl, const char *name,
@@ -713,6 +790,7 @@ static bool ensure_pipelines(void) {
         return VkDescriptorSetLayoutBinding{b, t, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     };
     const VkDescriptorSetLayoutBinding b_luma[]   = {B(0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(1,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)};
+    const VkDescriptorSetLayoutBinding b_lmean[]  = {B(0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)};
     const VkDescriptorSetLayoutBinding b_gmred[]  = {B(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), B(1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(3,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)};
     const VkDescriptorSetLayoutBinding b_gmwarp[] = {B(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), B(1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(2,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)};
     const VkDescriptorSetLayoutBinding b_flow[]   = {B(0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(3,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)};
@@ -720,15 +798,17 @@ static bool ensure_pipelines(void) {
     const VkDescriptorSetLayoutBinding b_exp[]    = {B(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), B(1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(3,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(4,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(5,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE), B(6,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)};
     const VkDescriptorSetLayoutBinding b_synth[]  = {B(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), B(1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(3,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(4,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(5,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(6,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), B(7,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE), B(8,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)};
 
-    bool ok = make_pipe(&g_wf.p_luma,    k_of3_luma_glsl,       "of3_luma.comp",       b_luma,   2, 0) &&
-              make_pipe(&g_wf.p_down,    k_of3_downsample_glsl, "of3_downsample.comp", b_luma,   2, 0) &&
-              make_pipe(&g_wf.p_gm_red,  k_of3_gm_reduce_glsl,  "of3_gm_reduce.comp",  b_gmred,  4, 0) &&
-              make_pipe(&g_wf.p_gm_warp, k_of3_gm_prewarp_glsl, "of3_gm_prewarp.comp", b_gmwarp, 3, 0) &&
-              make_pipe(&g_wf.p_flow,    k_of3_flow_glsl,       "of3_flow.comp",       b_flow,   4, 16) &&
-              make_pipe(&g_wf.p_reg,     k_of3_flowreg_glsl,    "of3_flowreg.comp",    b_flow,   4, 16) &&
-              make_pipe(&g_wf.p_cliff,   k_wfg_depth_cliff_glsl,"wfg_depth_cliff.comp",b_cliff,  3, 16) &&
-              make_pipe(&g_wf.p_expand,  k_of3_expand_glsl,     "of3_expand.comp",     b_exp,    7, 16) &&
-              make_pipe(&g_wf.p_synth,   k_wfg_synth_glsl,      "wfg_synth.comp",      b_synth,  9, 0);
+    bool ok = make_pipe(&g_wf.p_luma,       k_of3_luma_glsl,       "of3_luma.comp",       b_luma,   2, 0) &&
+              make_pipe(&g_wf.p_copy_unorm, k_wfg_copy_unorm_glsl, "wfg_copy_unorm.comp", b_luma,   2, 0) &&
+              make_pipe(&g_wf.p_luma_mean,  k_wfg_luma_mean_glsl,  "wfg_luma_mean.comp",  b_lmean,  2, 0) &&
+              make_pipe(&g_wf.p_down,       k_of3_downsample_glsl, "of3_downsample.comp", b_luma,   2, 0) &&
+              make_pipe(&g_wf.p_gm_red,     k_of3_gm_reduce_glsl,  "of3_gm_reduce.comp",  b_gmred,  4, 0) &&
+              make_pipe(&g_wf.p_gm_warp,    k_of3_gm_prewarp_glsl, "of3_gm_prewarp.comp", b_gmwarp, 3, 0) &&
+              make_pipe(&g_wf.p_flow,       k_of3_flow_glsl,       "of3_flow.comp",       b_flow,   4, 16) &&
+              make_pipe(&g_wf.p_reg,        k_of3_flowreg_glsl,    "of3_flowreg.comp",    b_flow,   4, 16) &&
+              make_pipe(&g_wf.p_cliff,      k_wfg_depth_cliff_glsl,"wfg_depth_cliff.comp",b_cliff,  3, 16) &&
+              make_pipe(&g_wf.p_expand,     k_of3_expand_glsl,     "of3_expand.comp",     b_exp,    7, 16) &&
+              make_pipe(&g_wf.p_synth,      k_wfg_synth_glsl,      "wfg_synth.comp",      b_synth,  9, 0);
 
     // Host-visible ring buffers for C1 GM partials & [winfg-prof] stats
     VmaAllocationCreateInfo ai = {};
@@ -743,13 +823,13 @@ static bool ensure_pipelines(void) {
         g_wf.gm_slots[i].mapped = (float *)info.pMappedData;
     }
     for (uint32_t i = 0; i < WFG_STAT_SLOTS && ok; i++) {
-        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 16u,
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 32u,
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                   VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
         VmaAllocationInfo info = {};
         ok = (vmaCreateBuffer(g_vk.vma, &bci, &ai, &g_wf.stat_slots[i].buf, &g_wf.stat_slots[i].mem, &info) == VK_SUCCESS);
-        g_wf.stat_slots[i].mapped = (uint32_t *)info.pMappedData;
-        if (g_wf.stat_slots[i].mapped) memset(g_wf.stat_slots[i].mapped, 0, 16u);
+        g_wf.stat_slots[i].mapped = (uint8_t *)info.pMappedData;
+        if (g_wf.stat_slots[i].mapped) memset(g_wf.stat_slots[i].mapped, 0, 32u);
     }
     if (!g_wf.qp_tried) {
         g_wf.qp_tried = true;
@@ -764,7 +844,7 @@ static bool ensure_pipelines(void) {
         return false;
     }
     g_wf.pipes_ok = true;
-    LOG("[winfg] Native Model 3 + Hybrid Link-Shield initialized (9 shaders, 0 B shared mem)\n");
+    LOG("[winfg] Native Model 3 + Hybrid Link-Shield initialized (11 shaders, 0 B shared mem)\n");
     return true;
 }
 
@@ -773,24 +853,29 @@ static VkFormat raw_unorm_fmt(VkFormat f) {
     return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
-static bool ensure_images(uint32_t sw, uint32_t sh, VkFormat src_fmt, VkCommandBuffer cb) {
+static bool can_linear_blit_fmt(VkFormat src_fmt, VkFormat dst_fmt) {
+    if (winfg_is_srgb_vk_format((uint32_t)src_fmt)) return false;
+    VkFormatProperties sp = {}, dp = {};
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, src_fmt, &sp);
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, dst_fmt, &dp);
+    return (sp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+           (sp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+           (dp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+}
+
+static bool ensure_images(uint32_t sw, uint32_t sh, VkFormat src_fmt, int flow_scale_mode, VkCommandBuffer cb) {
     VkFormat fmt = raw_unorm_fmt(src_fmt);
-    if (g_wf.scene_w == sw && g_wf.scene_h == sh && g_wf.scene_fmt == fmt && g_wf.out_gen.image) return true;
+    if (g_wf.scene_w == sw && g_wf.scene_h == sh && g_wf.scene_fmt == fmt &&
+        g_wf.flow_scale_mode == flow_scale_mode && g_wf.out_gen.image) return true;
     drop_images();
-    // Cap flow & out_gen pyramid base at <= 1920x1080 so even 2548x1800 / 3000x2120 runs ~2.5-3.5 ms/frame!
-    uint32_t fw = sw, fh = sh;
-    if (fw > WFG_MAX_FLOW_W || fh > WFG_MAX_FLOW_H) {
-        float sc = fminf((float)WFG_MAX_FLOW_W / (float)fw, (float)WFG_MAX_FLOW_H / (float)fh);
-        fw = (uint32_t)lroundf((float)fw * sc);
-        fh = (uint32_t)lroundf((float)fh * sc);
-        if (fw < 16u) fw = 16u;
-        if (fh < 16u) fh = 16u;
-    }
+    // Allocate real_hist[0..1] AND out_gen at flow_w x flow_h (NOT 3000x2120!) -> cuts memory bandwidth ~3-4x!
+    uint32_t fw = 0, fh = 0;
+    winfg_compute_flow_dims(sw, sh, flow_scale_mode, &fw, &fh);
     const VkImageUsageFlags u_col = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const VkImageUsageFlags u_st  = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    bool ok = make_tex(&g_wf.real_hist[0], sw, sh, fmt, u_col, cb) &&
-              make_tex(&g_wf.real_hist[1], sw, sh, fmt, u_col, cb) &&
+    bool ok = make_tex(&g_wf.real_hist[0], fw, fh, fmt, u_col, cb) &&
+              make_tex(&g_wf.real_hist[1], fw, fh, fmt, u_col, cb) &&
               make_tex(&g_wf.out_gen,      fw, fh, fmt, u_col, cb) &&
               make_tex(&g_wf.dummy_1x1,    1u, 1u, VK_FORMAT_R16G16B16A16_SFLOAT, u_st | VK_IMAGE_USAGE_TRANSFER_DST_BIT, cb);
     for (uint32_t l = 0; l < WFG_PYR_LEVELS && ok; l++) {
@@ -813,12 +898,17 @@ static bool ensure_images(uint32_t sw, uint32_t sh, VkFormat src_fmt, VkCommandB
     if (!ok) { drop_images(); return false; }
     VkClearColorValue zero = {};
     VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cb, g_wf.dummy_1x1.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, g_wf.real_hist[0].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, g_wf.real_hist[1].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, g_wf.out_gen.image,      VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
+    vkCmdClearColorImage(cb, g_wf.dummy_1x1.image,    VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
     g_wf.scene_w = sw; g_wf.scene_h = sh;
     g_wf.scene_fmt = fmt;
+    g_wf.flow_scale_mode = flow_scale_mode;
     g_wf.flow_w = fw; g_wf.flow_h = fh;
     g_wf.out_layout = VK_IMAGE_LAYOUT_GENERAL;
-    LOG("[winfg] resized scene=%ux%u flow=%ux%u finest=%ux%u (5 pyr levels)\n", sw, sh, fw, fh, rw, rh);
+    LOG("[winfg] resized scene=%ux%u(fmt=%d) -> hist/flow=%ux%u(fmt=%d) finest=%ux%u scale_mode=%d\n",
+        sw, sh, (int)src_fmt, fw, fh, (int)fmt, rw, rh, flow_scale_mode);
     return true;
 }
 
@@ -899,6 +989,14 @@ extern "C" int winfg_mode_now(void) {
     return custom_settings_get()->winfg_mode;
 }
 
+extern "C" int winfg_mult_now(void) {
+    return custom_settings_get()->winfg_mult;
+}
+
+extern "C" int winfg_flow_scale_now(void) {
+    return custom_settings_get()->winfg_flow_scale;
+}
+
 extern "C" bool winfg_hud_sep_enabled(void) {
     return custom_settings_get()->winfg_hud_sep;
 }
@@ -909,11 +1007,41 @@ extern "C" void winfg_on_reset(void) {
 
 extern "C" void winfg_on_resize(void) {
     drop_images();
+    g_wf.reset_pending = true;
 }
 
-extern "C" void winfg_note_present_fps(double real_fps, double pres_fps) {
+extern "C" void winfg_on_pause(const char *reason) {
+    g_wf.hud_paused = true;
+    g_wf.hud_active = false;
+    g_wf.valid_hist_frames = 0;
+    g_wf.warmup_rem = 3u;
+    g_wf.have_prev = false;
+    snprintf(g_wf.pause_reason, sizeof g_wf.pause_reason, "%s", (reason && *reason) ? reason : "menu/fade");
+}
+
+extern "C" void winfg_note_present_fps(double real_fps, double pres_fps, int eff_mult, float display_hz) {
     g_wf.real_fps = real_fps;
     g_wf.pres_fps = pres_fps;
+    g_wf.last_eff_mult = eff_mult;
+    if (display_hz > 0.0f) g_wf.last_display_hz = display_hz;
+}
+
+extern "C" void winfg_get_hud_info(WinFgHudInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    const CustomSettings *cs = custom_settings_get();
+    out->enabled = (cs->winfg_mode != WINFG_MODE_OFF);
+    out->active = out->enabled && g_wf.hud_active && !g_wf.hud_paused;
+    out->paused = out->enabled && g_wf.hud_paused;
+    out->mode = cs->winfg_mode;
+    out->req_mult = cs->winfg_mult;
+    out->eff_mult = g_wf.last_eff_mult;
+    out->flow_scale = cs->winfg_flow_scale;
+    out->real_fps = (float)g_wf.real_fps;
+    out->pres_fps = (float)g_wf.pres_fps;
+    out->gpu_ms = (float)g_wf.last_gpu_ms;
+    out->display_hz = g_wf.last_display_hz;
+    snprintf(out->pause_reason, sizeof out->pause_reason, "%s", g_wf.pause_reason);
 }
 
 extern "C" void winfg_compute_midpoint_schedule_c(uint64_t now_ns, uint64_t last_real_ns,
@@ -924,8 +1052,10 @@ extern "C" void winfg_compute_midpoint_schedule_c(uint64_t now_ns, uint64_t last
 }
 
 extern "C" bool winfg_dispatch(const WinFgFrameParams *p, TexBackend **out_gen, TexBackend **out_prev_real) {
+    if (out_gen) *out_gen = nullptr;
+    if (out_prev_real) *out_prev_real = nullptr;
     if (!p || !p->cb || !p->curr_scene || !p->curr_scene->image || p->mode == WINFG_MODE_OFF) return false;
-    if (!ensure_pipelines() || !ensure_images(p->curr_scene->width, p->curr_scene->height, p->curr_scene->format, p->cb)) return false;
+    if (!ensure_pipelines() || !ensure_images(p->curr_scene->width, p->curr_scene->height, p->curr_scene->format, p->flow_scale, p->cb)) return false;
 
     VkCommandBuffer cb = p->cb;
     const uint32_t sw = g_wf.scene_w, sh = g_wf.scene_h;
@@ -935,22 +1065,30 @@ extern "C" bool winfg_dispatch(const WinFgFrameParams *p, TexBackend **out_gen, 
     const uint32_t rslot = g_wf.ring_idx;
     g_wf.ring_idx = (g_wf.ring_idx + 1u) % WFG_GM_SLOTS;
 
-    // 1. Harvest C1 GM partials, [winfg-prof] stats, and GPU timestamps from 3 frames ago (strictly non-blocking!)
+    // 1. Harvest C1 GM partials, [winfg-prof] stats, mean luma, and GPU timestamps from 3 frames ago (non-blocking!)
     if (g_wf.gm_slots[rslot].written && g_wf.gm_slots[rslot].mapped) {
         solve_gm_partials(g_wf.gm_slots[rslot].mapped);
     }
     if (g_wf.stat_slots[rslot].written && g_wf.stat_slots[rslot].mapped) {
-        const uint32_t *st = g_wf.stat_slots[rslot].mapped;
+        const uint32_t *st = (const uint32_t *)g_wf.stat_slots[rslot].mapped;
         g_wf.stat_fg   += st[0];
         g_wf.stat_snap += st[1];
         g_wf.stat_halo += st[2];
         g_wf.stat_tot  += st[3];
     }
+    float sampled_luma = -1.0f;
+    if (g_wf.stat_slots[rslot].luma_written && g_wf.stat_slots[rslot].mapped) {
+        memcpy(&sampled_luma, g_wf.stat_slots[rslot].mapped + 16, sizeof(float));
+    }
     if (g_wf.qp && g_wf.qp_used[rslot]) {
         uint64_t ts[2] = {};
         if (vkGetQueryPoolResults(g_vk.dev, g_wf.qp, rslot * 2u, 2u, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] >= ts[0]) {
             double ms = (double)(ts[1] - ts[0]) * (double)g_vk.props.limits.timestampPeriod * 1e-6;
-            if (ms >= 0.0 && ms < 200.0) { g_wf.gpu_ms_sum += ms; g_wf.gpu_n++; }
+            if (ms >= 0.0 && ms < 200.0) {
+                g_wf.gpu_ms_sum += ms;
+                g_wf.gpu_n++;
+                g_wf.last_gpu_ms = g_wf.last_gpu_ms > 0.0 ? (g_wf.last_gpu_ms * 0.8 + ms * 0.2) : ms;
+            }
         }
     }
     if (g_wf.qp) {
@@ -958,24 +1096,51 @@ extern "C" bool winfg_dispatch(const WinFgFrameParams *p, TexBackend **out_gen, 
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_wf.qp, rslot * 2u);
     }
 
-    // 2. Copy exact raw bytes into real_hist[cur] via vkCmdCopyImage (ZERO sRGB->linear pow(c, 2.2) conversion!)
+    // 2. Format-converting linear downsample into real_hist[cur] (flow_w x flow_h) in ONE op!
+    //    NEVER use raw vkCmdCopyImage across differing formats (e.g. A2B10G10R10 [64] -> RGBA8 [37])!
     VkImageLayout src_lay = p->curr_scene_readonly ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-    mem_bar(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-    VkImageCopy cp = {
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
-        {sw, sh, 1},
-    };
-    vkCmdCopyImage(cb, p->curr_scene->image, src_lay,
-                   g_wf.real_hist[cur].image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
-    mem_bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    bool use_blit = can_linear_blit_fmt(p->curr_scene->format, g_wf.real_hist[cur].format);
+    if (use_blit) {
+        mem_bar(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        VkImageBlit bl = {};
+        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.srcOffsets[0] = {0, 0, 0};
+        bl.srcOffsets[1] = {(int32_t)sw, (int32_t)sh, 1};
+        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bl.dstOffsets[0] = {0, 0, 0};
+        bl.dstOffsets[1] = {(int32_t)fw, (int32_t)fh, 1};
+        vkCmdBlitImage(cb, p->curr_scene->image, src_lay,
+                       g_wf.real_hist[cur].image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
+        mem_bar(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    } else {
+        // _SRGB source (or non-blittable): UNORM-view compute copy/downsample so hardware sRGB decode never runs!
+        mem_bar(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        VkFormat uvf = unorm_view_fmt(p->curr_scene->format);
+        VkDescriptorSet ds = vk_alloc_set(g_wf.p_copy_unorm.dsl);
+        VkDescriptorImageInfo i0 = {g_wf.smp_lin, view_2d_fmt(p->curr_scene, uvf, VK_IMAGE_ASPECT_COLOR_BIT), src_lay};
+        VkDescriptorImageInfo i1 = {VK_NULL_HANDLE, view_2d(&g_wf.real_hist[cur], VK_IMAGE_ASPECT_COLOR_BIT), VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet ws[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i0, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &i1, nullptr, nullptr},
+        };
+        vkUpdateDescriptorSets(g_vk.dev, 2, ws, 0, nullptr);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_wf.p_copy_unorm.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_wf.p_copy_unorm.pl, 0, 1, &ds, 0, nullptr);
+        vkCmdDispatch(cb, (fw + 15u) / 16u, (fh + 15u) / 16u, 1u);
+        mem_bar(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
 
-    // 3. Extract luma pyramid level 0 & downsample levels 1..4
+    // 3. Extract luma pyramid level 0 & downsample levels 1..4 + mean luma fade/cut probe
     {
         VkDescriptorSet ds = vk_alloc_set(g_wf.p_luma.dsl);
         VkDescriptorImageInfo i0 = {g_wf.smp_lin, view_2d(&g_wf.real_hist[cur], VK_IMAGE_ASPECT_COLOR_BIT), VK_IMAGE_LAYOUT_GENERAL};
@@ -1004,16 +1169,53 @@ extern "C" bool winfg_dispatch(const WinFgFrameParams *p, TexBackend **out_gen, 
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_wf.p_down.pl, 0, 1, &ds, 0, nullptr);
         vkCmdDispatch(cb, (g_wf.pyr_w[l] + 15u) / 16u, (g_wf.pyr_h[l] + 15u) / 16u, 1u);
     }
+    // Mean luma probe into stat_slots[rslot] offset 16 (tiny 1x1 dispatch, 0 B shared mem)
+    {
+        mem_bar(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        VkDescriptorSet ds = vk_alloc_set(g_wf.p_luma_mean.dsl);
+        VkDescriptorImageInfo i0 = {g_wf.smp_lin, view_2d(&g_wf.luma_pyr[cur][WFG_PYR_LEVELS - 1], VK_IMAGE_ASPECT_COLOR_BIT), VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo b1 = {g_wf.stat_slots[rslot].buf, 0, 32u};
+        VkWriteDescriptorSet ws[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i0, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &b1, nullptr},
+        };
+        vkUpdateDescriptorSets(g_vk.dev, 2, ws, 0, nullptr);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_wf.p_luma_mean.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_wf.p_luma_mean.pl, 0, 1, &ds, 0, nullptr);
+        vkCmdDispatch(cb, 1u, 1u, 1u);
+        g_wf.stat_slots[rslot].luma_written = true;
+    }
 
-    if (!g_wf.have_prev) {
-        g_wf.have_prev = true;
+    // Dark-fade / sudden-cut / reset warmup gate (skip 3 frames on black fade, cut, or resize!)
+    bool ext_reset = g_wf.reset_pending;
+    g_wf.reset_pending = false;
+    bool fade_skip = winfg_update_fade_cut_gate(sampled_luma, g_wf.prev_mean_luma, g_wf.have_prev_luma,
+                                                ext_reset, &g_wf.warmup_rem, &g_wf.valid_hist_frames);
+    if (sampled_luma >= 0.0f && isfinite(sampled_luma)) {
+        g_wf.prev_mean_luma = sampled_luma;
+        g_wf.have_prev_luma = true;
+    }
+
+    if (!g_wf.have_prev || fade_skip || p->copy_only) {
+        if (!g_wf.have_prev) g_wf.have_prev = true;
+        if (fade_skip) {
+            g_wf.hud_paused = true;
+            g_wf.hud_active = false;
+            snprintf(g_wf.pause_reason, sizeof g_wf.pause_reason, "%s",
+                     (sampled_luma >= 0.0f && sampled_luma < 0.04f) ? "dark fade" : "warmup");
+        }
         g_wf.frame_cnt++;
         if (g_wf.qp) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_wf.qp, rslot * 2u + 1u);
             g_wf.qp_used[rslot] = false;
         }
-        return false;
+        return p->copy_only && !fade_skip;
     }
+
+    g_wf.hud_paused = false;
+    g_wf.hud_active = true;
+    g_wf.pause_reason[0] = '\0';
 
     mem_bar(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1221,10 +1423,12 @@ extern "C" bool winfg_dispatch(const WinFgFrameParams *p, TexBackend **out_gen, 
         double fg_pct   = 100.0 * (double)g_wf.stat_fg   / tot;
         double snap_pct = 100.0 * (double)g_wf.stat_snap / tot;
         double halo_pct = 100.0 * (double)g_wf.stat_halo / tot;
-        LOG("[winfg-prof] mode=%s hud_sep=%d res=%ux%u->%ux%u real_fps=%.1f pres_fps=%.1f | gpu_ms=%.1f | gen=%u fg_pct=%.1f%% snap_pct=%.1f%% halo_rej=%.1f%% gm=%d paced=%d\n",
+        LOG("[winfg-prof] mode=%s mult=%s flow=%ux%u hud_sep=%d res=%ux%u->%ux%u real_fps=%.1f pres_fps=%.1f hz=%.0f | gpu_ms=%.1f | gen=%u fg_pct=%.1f%% snap_pct=%.1f%% halo_rej=%.1f%% gm=%d paced=%d\n",
             hybrid ? "HYBRID_LINK" : "FAST_2X",
+            (p->mult == WINFG_MULT_15X) ? "1.5x" : "2.0x",
+            fw, fh,
             p->hud_sep_active ? 1 : 0, sw, sh, p->disp_w, p->disp_h,
-            g_wf.real_fps, g_wf.pres_fps, gpu_ms,
+            g_wf.real_fps, g_wf.pres_fps, g_wf.last_display_hz, gpu_ms,
             g_wf.prof_gen, fg_pct, snap_pct, halo_pct,
             g_wf.gm_engaged, p->paced ? 1 : 0);
         fflush(stderr);

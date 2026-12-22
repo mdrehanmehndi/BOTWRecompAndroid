@@ -9739,13 +9739,14 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
 static struct {
     TexBackend hudless_img;
     uint64_t hudless_frame;
+    uint64_t scene_frame;
     bool hudless_valid;
     bool diag_logged;
     VkDescriptorSetLayout stamp_dsl;
     VkPipelineLayout stamp_pl;
     VkPipeline stamp_pipe;
     VkFormat stamp_fmt;
-} g_wfg_hud = {.hudless_frame = ~0ull};
+} g_wfg_hud = {.hudless_frame = ~0ull, .scene_frame = ~0ull};
 
 static void wfg_hud_drop(void) {
     if (g_wfg_hud.hudless_img.image) {
@@ -9754,6 +9755,7 @@ static void wfg_hud_drop(void) {
         memset(&g_wfg_hud.hudless_img, 0, sizeof g_wfg_hud.hudless_img);
     }
     g_wfg_hud.hudless_frame = ~0ull;
+    g_wfg_hud.scene_frame = ~0ull;
     g_wfg_hud.hudless_valid = false;
 }
 
@@ -9785,11 +9787,13 @@ static bool wfg_hud_ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt, VkComma
 }
 
 static void wfg_hud_capture_after_scene(VkCommandBuffer cb) {
-    if (!winfg_is_enabled() || !winfg_hud_sep_enabled()) return;
+    if (!winfg_is_enabled()) return;
     if (g_cur_fs_hash != (uint64_t)WFG_HUD_SCENE_SHADER) return;
     if (st.rt.ncolor < 1 || !st.rt.color[0]) return;
     NvnTexture *rt = st.rt.color[0];
     if (vk_texture_scale_group(rt) != RS_OUT) return;
+    g_wfg_hud.scene_frame = renderer_present_count();
+    if (!winfg_hud_sep_enabled()) return;
     TexBackend *rt_b = vk_tex(rt, false);
     if (!rt_b || !rt_b->image || rt_b->samples != 1 || rt_b->depth != 1) return;
     vk_end_pass();
@@ -11957,8 +11961,11 @@ static int g_present_scaled = -1;  // (-1: no game image presented yet - the sta
 // menu.mm: the last present scaled the final image up, or nothing presented yet (the row stays usable before playing)
 bool vk_present_scaled(void) { return g_present_scaled != 0; }
 
-// Diff-mask HUD stamp pipeline (Phase 3.2): samples (w_gen, hudless_3d, final_with_hud) via raw_view()
-// (UNORM views, ZERO pow(c, 2.2) darkening!) and stamps crisp native HUD incl. minimap/stamina wheel.
+// Diff-mask HUD stamp pipeline (Phase 3.3):
+// - 5-tap local-clamped CAS/unsharp polish (strength 0.30, zero ringing) on upscaled uGen
+//   so generated frames match real 3000x2120 crispness (eliminates sharp<->soft flicker!).
+// - Tightened smoothstep(0.004, 0.022, diff) with 2-texel dilation (axial + diagonal) and
+//   verbatim finC.rgb stamp when m >= 0.99 so semi-transparent minimap borders/pins never shimmer!
 static const char *k_wfg_hud_stamp_frag =
     "#version 450\n"
     "layout(location = 0) in vec2 uv;\n"
@@ -11966,24 +11973,44 @@ static const char *k_wfg_hud_stamp_frag =
     "layout(set = 0, binding = 0) uniform sampler2D uGen;\n"
     "layout(set = 0, binding = 1) uniform sampler2D uHudless;\n"
     "layout(set = 0, binding = 2) uniform sampler2D uFinal;\n"
+    "float hudDiff(vec2 p) {\n"
+    "    vec3 d = abs(texture(uFinal, p).rgb - texture(uHudless, p).rgb);\n"
+    "    return max(max(d.r, d.g), d.b);\n"
+    "}\n"
     "void main() {\n"
-    "    vec2 tsz = 1.0 / vec2(textureSize(uFinal, 0));\n"
-    "    vec4 genC = texture(uGen, uv);\n"
-    "    vec4 hudC = texture(uHudless, uv);\n"
-    "    vec4 finC = texture(uFinal, uv);\n"
-    "    vec3 d0 = abs(finC.rgb - hudC.rgb);\n"
-    "    float diff = max(max(d0.r, d0.g), d0.b);\n"
-    "    vec2 o0 = vec2(-tsz.x, 0.0), o1 = vec2(tsz.x, 0.0), o2 = vec2(0.0, -tsz.y), o3 = vec2(0.0, tsz.y);\n"
-    "    vec3 dn0 = abs(texture(uFinal, uv + o0).rgb - texture(uHudless, uv + o0).rgb);\n"
-    "    vec3 dn1 = abs(texture(uFinal, uv + o1).rgb - texture(uHudless, uv + o1).rgb);\n"
-    "    vec3 dn2 = abs(texture(uFinal, uv + o2).rgb - texture(uHudless, uv + o2).rgb);\n"
-    "    vec3 dn3 = abs(texture(uFinal, uv + o3).rgb - texture(uHudless, uv + o3).rgb);\n"
-    "    diff = max(diff, max(max(dn0.r, dn0.g), dn0.b));\n"
-    "    diff = max(diff, max(max(dn1.r, dn1.g), dn1.b));\n"
-    "    diff = max(diff, max(max(dn2.r, dn2.g), dn2.b));\n"
-    "    diff = max(diff, max(max(dn3.r, dn3.g), dn3.b));\n"
-    "    float m = smoothstep(0.015, 0.055, diff);\n"
-    "    o = vec4(mix(genC.rgb, finC.rgb, m), 1.0);\n"
+    "    ivec2 finSz = textureSize(uFinal, 0);\n"
+    "    ivec2 genSz = textureSize(uGen, 0);\n"
+    "    vec2 tsz = 1.0 / vec2(finSz);\n"
+    "    vec3 genC = texture(uGen, uv).rgb;\n"
+    "    if (genSz.x + 1 < finSz.x || genSz.y + 1 < finSz.y) {\n"
+    "        vec2 gsz = 1.0 / vec2(genSz);\n"
+    "        vec3 gL = texture(uGen, uv + vec2(-gsz.x, 0.0)).rgb;\n"
+    "        vec3 gR = texture(uGen, uv + vec2( gsz.x, 0.0)).rgb;\n"
+    "        vec3 gU = texture(uGen, uv + vec2(0.0, -gsz.y)).rgb;\n"
+    "        vec3 gD = texture(uGen, uv + vec2(0.0,  gsz.y)).rgb;\n"
+    "        vec3 blur = (gL + gR + gU + gD) * 0.25;\n"
+    "        vec3 mn = min(genC, min(min(gL, gR), min(gU, gD)));\n"
+    "        vec3 mx = max(genC, max(max(gL, gR), max(gU, gD)));\n"
+    "        genC = clamp(genC + 0.30 * (genC - blur), mn, mx);\n"
+    "    }\n"
+    "    vec3 finC = texture(uFinal, uv).rgb;\n"
+    "    float diff = hudDiff(uv);\n"
+    "    // 2-texel dilation (axial + diagonal) protects semi-transparent minimap borders/pins/stamina\n"
+    "    diff = max(diff, hudDiff(uv + vec2(-tsz.x, 0.0)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2( tsz.x, 0.0)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2(0.0, -tsz.y)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2(0.0,  tsz.y)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2(-tsz.x, -tsz.y)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2( tsz.x, -tsz.y)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2(-tsz.x,  tsz.y)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2( tsz.x,  tsz.y)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2(-2.0 * tsz.x, 0.0)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2( 2.0 * tsz.x, 0.0)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2(0.0, -2.0 * tsz.y)));\n"
+    "    diff = max(diff, hudDiff(uv + vec2(0.0,  2.0 * tsz.y)));\n"
+    "    float m = smoothstep(0.004, 0.022, diff);\n"
+    "    vec3 outc = (m >= 0.99) ? finC : mix(genC, finC, m);\n"
+    "    o = vec4(clamp(outc, vec3(0.0), vec3(1.0)), 1.0);\n"
     "}\n";
 
 static VkPipeline wfg_hud_stamp_pipeline(VkFormat fmt) {
@@ -12101,12 +12128,31 @@ void vk_present_draw_winfg_gen(VkCommandBuffer cb, TexBackend *gen, TexBackend *
     vkCmdSetViewport(cb, 0, 1, &full);
 }
 
-bool vk_winfg_prepare(TexBackend *composite, TexBackend **out_gen, TexBackend **out_hudless, bool *out_hud_sep) {
+bool vk_winfg_prepare(TexBackend *composite, int eff_mult, bool copy_only,
+                      TexBackend **out_gen, TexBackend **out_hudless, bool *out_hud_sep) {
+    if (out_gen) *out_gen = NULL;
+    if (out_hudless) *out_hudless = NULL;
+    if (out_hud_sep) *out_hud_sep = false;
     if (!winfg_is_enabled() || !composite || !composite->image) return false;
     uint64_t fno = renderer_present_count();
+    extern bool framepace_is_movie_state(void);
+    extern bool framepace_in_menu(void);
+    extern bool framepace_on_title(void);
+    extern bool widescreen_is_title_active(void);
+    extern bool widescreen_is_map_active(void);
+    extern int winfg_flow_scale_now(void);
+    extern void winfg_on_pause(const char *reason);
+    bool is_movie = framepace_is_movie_state();
+    bool is_menu = framepace_in_menu() || framepace_on_title() || widescreen_is_title_active() || widescreen_is_map_active();
+    bool scene_captured = (g_wfg_hud.scene_frame == fno);
     bool want_sep = winfg_hud_sep_enabled();
     bool hud_sep = (want_sep && g_wfg_hud.hudless_valid && g_wfg_hud.hudless_img.image &&
                     g_wfg_hud.hudless_frame == fno);
+    // Auto-pause Win-FG on title screen, save-select, pause menu, loading screens, and Demo*.webm movies!
+    if (is_movie || is_menu || !scene_captured || (want_sep && !hud_sep)) {
+        winfg_on_pause(is_movie ? "movie" : is_menu ? "menu" : "loading");
+        return false;
+    }
     TexBackend *src_scene = hud_sep ? &g_wfg_hud.hudless_img : composite;
     TexBackend *gen = NULL, *prev_real = NULL;
     WinFgBridgeInputs bi;
@@ -12122,8 +12168,11 @@ bool vk_winfg_prepare(TexBackend *composite, TexBackend **out_gen, TexBackend **
         .curr_scene_readonly = false,
         .disp_w = g_vk.sc_extent.width,
         .disp_h = g_vk.sc_extent.height,
-        .alpha = 0.48f,
+        .alpha = 0.50f,
         .mode = winfg_mode_now(),
+        .mult = eff_mult,
+        .flow_scale = winfg_flow_scale_now(),
+        .copy_only = copy_only,
         .hud_sep_active = hud_sep,
         .paced = true,
         .frame_seq = fno,

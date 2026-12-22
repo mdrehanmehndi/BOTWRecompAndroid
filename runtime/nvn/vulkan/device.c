@@ -1585,44 +1585,68 @@ double vk_display_hz(void) {
     return m ? m->refresh_rate : 0;
 }
 
+// Live measured display refresh rate from vs_period (DisplayTiming); falls back to vk_display_hz().
+static uint64_t vs_anchor, vs_period, vs_delay;
+double vk_measured_vsync_hz(void) {
+    uint64_t p = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+    if (p >= 4000000ull && p <= 25000000ull) return 1e9 / (double)p;
+    return vk_display_hz();
+}
+
+static uint64_t g_wfg_extra_ns;
+uint64_t vk_winfg_take_extra_ns(void) {
+    return __atomic_exchange_n(&g_wfg_extra_ns, 0ull, __ATOMIC_RELAXED);
+}
+
 // ... and while it's set the window says so (40 or 45 fps content): a system that can switch to a rate where it's even
 // may (a 120 Hz screen that offers 90 for 45); otherwise the system's own choice again. Asked again for a new window
 // (from the background).
-static void android_frame_rate(struct ANativeWindow *aw) {
+static void android_frame_rate(struct ANativeWindow *aw, bool force_reassert) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
-    float want = fps_mode_now() == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
-    // On ColorOS/Android 16 (OnePlus Pad 2), asking for 40.0f FIXED_SOURCE can stay stuck at 60 Hz.
-    // Request 120.0f DEFAULT when the panel offers >= 110 Hz so 40/45 promotes out of 30 fps cleanly!
-    bool fg = false;
-    if (fps_mode_now() == 4 && vk_between_target() == 40) {
-        extern float plat_max_refresh_hz(void);
-        if (plat_max_refresh_hz() >= 110.0f) {
-            want = 120.0f;
-            fg = true;
-        }
+    static int8_t asked_compat = -1;
+    static uint64_t stuck60_since_ns, last_reassert_ns;
+    extern bool winfg_is_enabled(void);
+    extern float plat_max_refresh_hz(void);
+    float max_hz = plat_max_refresh_hz();
+    float want = 0.0f;
+    bool fixed120 = false;
+    if (winfg_is_enabled() || fps_mode_now() >= 5 || (fps_mode_now() == 4 && max_hz >= 110.0f)) {
+        // Force true 120 Hz FIXED_SOURCE + ALWAYS so ColorOS/Android 16 never drops to 60 Hz!
+        want = 120.0f;
+        fixed120 = true;
+    } else if (fps_mode_now() == 4 && vk_between_target() != 30) {
+        want = (float)vk_between_target();
+        fixed120 = true;
     }
-    // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
-    // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
-    if (fps_mode_now() == 5) want = 120.0f;
-    {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
-        // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
-        // between its frames, nothing was generated (ROG Phone 8, 165 Hz screen; lsfg_present.c's refresh cap). The
-        // system picks the nearest mode the screen has.
+    {   // Frame generation on (LSFG): room on the screen for the frames it makes
         extern int vk_fg_status(const char **why);
-        extern bool winfg_is_enabled(void);
         int st = vk_fg_status(NULL);  // (1 generating, 2 waiting, 3 no room; 0 off, -1 unavailable)
         if (st > 0) {
-            int base = fps_mode_fps();  // (120 x 2 fits no phone screen: none generated, the menu says so)
+            int base = fps_mode_fps();
             int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
-            want = (float)(base * mult), fg = true;
-        } else if (winfg_is_enabled()) {
-            want = 120.0f, fg = true;
+            want = (float)(base * mult);
+            fixed120 = true;
         }
     }
-    if (aw == asked_aw && want == asked) return;
-    // (libnativewindow's, looked up, not linked. Android 12+: with the change strategy ALWAYS - the plain call changes
-    // the refresh only when it's seamless, and 120 -> 90 Hz isn't on the POCO F7 Ultra: it stayed at 120)
+    int8_t compat = (want > 0 && (fixed120 || !winfg_is_enabled()))
+                        ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                        : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
+    uint64_t now_ns = SDL_GetTicksNS();
+    uint64_t vp = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+    bool reassert_stuck60 = false;
+    if (fixed120 && max_hz >= 110.0f && vp > 12000000ull) {
+        if (!stuck60_since_ns) stuck60_since_ns = now_ns;
+        else if (now_ns - stuck60_since_ns >= 2000000000ull &&
+                 (!last_reassert_ns || now_ns - last_reassert_ns >= 4000000000ull)) {
+            reassert_stuck60 = true;
+            last_reassert_ns = now_ns;
+            stuck60_since_ns = now_ns;
+        }
+    } else {
+        stuck60_since_ns = 0;
+    }
+    if (!force_reassert && !reassert_stuck60 && aw == asked_aw && want == asked && compat == asked_compat) return;
     static int (*set_rate)(struct ANativeWindow *, float, int8_t);
     static int (*set_rate2)(struct ANativeWindow *, float, int8_t, int8_t);
     static bool looked;
@@ -1632,18 +1656,21 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         set_rate = lib ? (int (*)(struct ANativeWindow *, float, int8_t))dlsym(lib, "ANativeWindow_setFrameRate") : NULL;
         set_rate2 = lib ? (int (*)(struct ANativeWindow *, float, int8_t, int8_t))dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy") : NULL;
     }
-    int8_t compat = want > 0 && !fg ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE  // (generated: at least that rate)
-                                    : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
     int r = set_rate2 ? set_rate2(aw, want, compat, 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */)
           : set_rate ? set_rate(aw, want, compat) : -1;
-    if (want != asked) LOG("[vk] the window asks for %.0f fps content (%d)\n", want, r);
-    asked_aw = aw, asked = want;
+    if (reassert_stuck60) {
+        LOG("[vk] re-requesting 120 Hz FIXED_SOURCE (vsync %.2f ms, r=%d)\n", vp / 1e6, r);
+    } else if (want != asked || compat != asked_compat || force_reassert) {
+        LOG("[vk] the window asks for %.0f fps content compat=%d (%d)\n", want, (int)compat, r);
+    }
+    asked_aw = aw, asked = want, asked_compat = compat;
 }
 
 static bool android_surface_ready(void) {  // false: no window to draw into now
     struct ANativeWindow *aw = android_window();
     if (!aw) { surface_lost = true; return false; }
-    android_frame_rate(aw);
+    bool surface_recreate = (aw != surface_aw || surface_lost);
+    android_frame_rate(aw, surface_recreate);
     if (aw == surface_aw && !surface_lost && g_vk.swapchain && want_fifo120() != g_sc_fifo120) {
         LOG("[vk] Frame rate 120 %s: the swapchain made again (%s)\n", want_fifo120() ? "on" : "off",
             want_fifo120() ? "FIFO" : "the usual present mode");
@@ -1662,6 +1689,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
     surface_lost = false;
     LOG("[vk] window surface made again (the app came back from the background)\n");
     create_swapchain();
+    android_frame_rate(aw, true);
     vk_wd_leave(wd_mark);
     return g_vk.swapchain != VK_NULL_HANDLE;
 }
@@ -1851,7 +1879,11 @@ static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
 // (when the latest timed frame reached the screen), the vsync period, and the time from the game's hand-over of a
 // frame to its queueBuffer (the median of the last 9: after a load the render thread's backlog runs to tens of ms,
 // and an average of it kept moving for seconds after), ns. vs_fit: the latest frame reached the screen on the grid.
-static uint64_t vs_anchor, vs_period, vs_delay;
+void vk_overlay_output_info(uint32_t *out_sc_w, uint32_t *out_sc_h, double *out_hz) {
+    if (out_sc_w) *out_sc_w = g_vk.sc_extent.width;
+    if (out_sc_h) *out_sc_h = g_vk.sc_extent.height;
+    if (out_hz) *out_hz = vk_measured_vsync_hz();
+}
 static bool vs_fit;
 static uint32_t present_id;
 static uint64_t present_asked;  // when the game's thread handed over the frame being presented (vk_present_now)
@@ -2115,6 +2147,23 @@ void backend_represent(void) {
 }
 
 #ifdef __ANDROID__
+static void vk_log_periodic_fps(void) {
+    double now = SDL_GetTicks() / 1000.0;
+    static double fps_iv = -1, prev_present, max_gap;
+    if (fps_iv < 0) fps_iv = getenv("LARECOMP_FPS_INTERVAL") ? atof(getenv("LARECOMP_FPS_INTERVAL")) : 2.0;
+    if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
+    prev_present = now;
+    if (now - last_fps_time >= fps_iv) {
+        extern const char *game_level_name(void);
+        if (last_fps_time > 0)
+            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)total_frames,
+                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats());
+        max_gap = 0;
+        frames = 0;
+        last_fps_time = now;
+    }
+}
+
 void vk_present_now(NvnTexture *t, uint64_t asked) {  // (the window's half of backend_present; asked: when the game's
     present_asked = asked;                              // thread handed it over)
     // Intermediate generated frames do not have a one-to-one mapping to game handoffs.
@@ -2144,27 +2193,42 @@ void backend_present(NvnTexture *t) {
     uint64_t wfg_t0 = SDL_GetTicksNS();
     {
         extern bool winfg_is_enabled(void);
-        extern bool vk_winfg_prepare(TexBackend *composite, TexBackend **out_gen, TexBackend **out_hudless, bool *out_hud_sep);
+        extern int winfg_mult_now(void);
+        extern bool vk_winfg_prepare(TexBackend *composite, int eff_mult, bool copy_only,
+                                     TexBackend **out_gen, TexBackend **out_hudless, bool *out_hud_sep);
         extern void vk_present_draw_winfg_gen(VkCommandBuffer cb, TexBackend *gen, TexBackend *hudless, TexBackend *final_hud,
                                               float vx, float vy, float vw, float vh, const float pv[8]);
         extern void winfg_compute_midpoint_schedule_c(uint64_t now_ns, uint64_t last_real_ns, uint64_t frame_dt_ns, uint64_t vsync_ns, uint64_t anchor_ns, uint64_t *out_gen_ns, uint64_t *out_real_ns);
-        extern void winfg_note_present_fps(double real_fps, double pres_fps);
-        static uint64_t wfg_last_real_ns, wfg_last_frame_ns, wfg_win_ns;
+        extern void winfg_note_present_fps(double real_fps, double pres_fps, int eff_mult, float display_hz);
+        static uint64_t wfg_last_real_ns, wfg_last_frame_ns, wfg_win_ns, wfg_real_seq;
         static uint32_t wfg_real_cnt, wfg_pres_cnt;
+        static double wfg_real_fps_est;
+        uint64_t vper = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+        uint64_t vanc = __atomic_load_n(&vs_anchor, __ATOMIC_RELAXED);
+        int req_mult = winfg_mult_now();
+        // 60 Hz safety guard: step 2.0x -> 1.5x when screen is stuck <= 60 Hz & real_fps > 28 (skip if > 48).
+        int eff_mult = req_mult;
+        bool guard_skip = false;
+        if (vper > 12000000ull) {
+            if (wfg_real_fps_est > 48.0) guard_skip = true;
+            else if (req_mult == 0 && wfg_real_fps_est > 28.0) eff_mult = 1; // WINFG_MULT_15X
+        }
+        bool copy_only = guard_skip || (eff_mult == 1 && ((wfg_real_seq & 1ull) == 0ull));
         TexBackend *w_gen = NULL, *w_hudless = NULL;
         bool w_hud = false;
-        if (fg_place.ok && vk_winfg_prepare(b, &w_gen, &w_hudless, &w_hud)) {
+        if (fg_place.ok && vk_winfg_prepare(b, eff_mult, copy_only, &w_gen, &w_hudless, &w_hud)) {
+            wfg_real_seq++;
             uint64_t now_ns = plat_now_ns();
             uint64_t fdt = (wfg_last_frame_ns && now_ns > wfg_last_frame_ns && (now_ns - wfg_last_frame_ns) < 100000000ull)
                          ? (now_ns - wfg_last_frame_ns) : 22222222ull;
             wfg_last_frame_ns = now_ns;
             uint64_t gen_at = 0, real_at = 0;
-            uint64_t vper = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
-            uint64_t vanc = __atomic_load_n(&vs_anchor, __ATOMIC_RELAXED);
-            if (w_gen) {
+            if (w_gen && !copy_only) {
                 if (display_timing) {
                     winfg_compute_midpoint_schedule_c(now_ns, wfg_last_real_ns, fdt, vper, vanc, &gen_at, &real_at);
                 }
+                // Measure Win-FG's extra generated-frame acquire/present so async.c NEVER bills it to vk_pace_frame()!
+                uint64_t ext0 = plat_now_ns();
                 if (vk_frame_begin(black)) {
                     VkCommandBuffer cb = vk_cmd();
                     vk_present_draw_winfg_gen(cb, w_gen, w_hud ? w_hudless : NULL, b,
@@ -2176,15 +2240,18 @@ void backend_present(NvnTexture *t) {
                     vk_frame_end(NULL);
                     wfg_pres_cnt++;
                 }
+                uint64_t ext_dt = plat_now_ns() - ext0;
+                __atomic_fetch_add(&g_wfg_extra_ns, ext_dt, __ATOMIC_RELAXED);
                 g_present_at = display_timing ? real_at : 0;
                 if (display_timing) wfg_last_real_ns = real_at;
             }
             wfg_real_cnt++;
             wfg_pres_cnt++;
             if (!wfg_win_ns) wfg_win_ns = now_ns;
-            if (now_ns - wfg_win_ns >= 2000000000ull) {
+            if (now_ns - wfg_win_ns >= 1000000000ull) {
                 double dt = (double)(now_ns - wfg_win_ns) * 1e-9;
-                winfg_note_present_fps((double)wfg_real_cnt / dt, (double)wfg_pres_cnt / dt);
+                wfg_real_fps_est = (double)wfg_real_cnt / dt;
+                winfg_note_present_fps(wfg_real_fps_est, (double)wfg_pres_cnt / dt, eff_mult, (float)vk_measured_vsync_hz());
                 wfg_real_cnt = wfg_pres_cnt = 0;
                 wfg_win_ns = now_ns;
             }
@@ -2210,6 +2277,7 @@ void backend_present(NvnTexture *t) {
         g_frame_counter++;
         vk_timing_trace_frame(total_frames);
         if (!vk_async_on()) present_game_half();
+        vk_log_periodic_fps();
         return;
     }
     // Frame generation (lsfg/lsfg_present.c, Video > Frame generation): the frames between the previous game frame and
@@ -2619,20 +2687,7 @@ void backend_present(NvnTexture *t) {
         // a series (SCREENSHOT_FROM) runs on until LARECOMP_WINDOW_SHOT exits
         if (getenv("LARECOMP_EXIT_AFTER_SHOT") && !shot_from) { fflush(stderr); _exit(0); }
     }
-    double now = SDL_GetTicks() / 1000.0;
-    static double fps_iv = -1, prev_present, max_gap;
-    if (fps_iv < 0) fps_iv = getenv("LARECOMP_FPS_INTERVAL") ? atof(getenv("LARECOMP_FPS_INTERVAL")) : 2.0;
-    if (prev_present > 0 && now - prev_present > max_gap) max_gap = now - prev_present;
-    prev_present = now;
-    if (now - last_fps_time >= fps_iv) {
-        extern const char *game_level_name(void);
-        if (last_fps_time > 0)
-            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)total_frames,
-                frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats());
-        max_gap = 0;
-        frames = 0;
-        last_fps_time = now;
-    }
+    vk_log_periodic_fps();
 }
 
 // ================================================================== UI thread

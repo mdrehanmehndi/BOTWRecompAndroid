@@ -1066,6 +1066,12 @@ struct BridgeState {
     bool        out_is_readonly = false;
     bool        last_used_npu = false;
     bool        last_npu_fallback = false;
+    uint32_t    last_upscaled_w = 0, last_upscaled_h = 0;
+    uint32_t    last_output_w = 0, last_output_h = 0;
+    float       last_htp_ms = 0.0f;
+    uint32_t    frames_since_hard_cut = 16u;
+    uint64_t    last_jit_match_frame = ~0ull;
+    uint64_t    cur_jit_eval_frame = ~0ull;
 
     // 4-entry jitter fast-path table (prevents thrashing when slot=0 binds both 0x100 and 0x200)
     struct JitterHint {
@@ -1179,6 +1185,30 @@ bool fsr4_bridge_output_is_readonly(void) {
 
 bool fsr4_bridge_last_used_npu(void) {
     return g_br.last_used_npu;
+}
+
+void fsr4_bridge_get_hud_info(Fsr4HudInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    const CustomSettings *cs = custom_settings_get();
+    out->enabled = cs->fsr4_bridge_enable;
+    out->upscaler_mode = cs->fsr4_upscaler_mode;
+    out->used_npu = g_br.last_used_npu;
+    out->npu_fallback = g_br.last_npu_fallback;
+    out->jitter_enabled = cs->fsr4_bridge_enable && cs->fsr4_jitter_enable;
+    if (out->jitter_enabled && g_br.last_jit_match_frame != ~0ull &&
+        g_br.cur_jit_eval_frame != ~0ull &&
+        g_br.cur_jit_eval_frame >= g_br.last_jit_match_frame &&
+        (g_br.cur_jit_eval_frame - g_br.last_jit_match_frame) <= 8u) {
+        out->jitter_matching = true;
+    }
+    out->render_w = g_br.render_w;
+    out->render_h = g_br.render_h;
+    out->upscaled_w = g_br.last_upscaled_w;
+    out->upscaled_h = g_br.last_upscaled_h;
+    out->output_w = g_br.last_output_w;
+    out->output_h = g_br.last_output_h;
+    out->htp_ms = g_br.last_htp_ms;
 }
 
 // ============================================================================
@@ -1347,6 +1377,7 @@ static void prof_record_and_maybe_log(int mode, uint32_t htp_us, uint32_t wait_u
     double post = g_prof.gpu_n_post ? (g_prof.post_ms / g_prof.gpu_n_post) : 0.0;
     double s2   = g_prof.gpu_n_s2   ? (g_prof.s2_ms   / g_prof.gpu_n_s2)   : 0.0;
     double htp_a  = (double)g_prof.htp_us  / ((double)g_prof.n * 1000.0);
+    if (mode == PM_FSR4_NPU && htp_a > 0.0) g_br.last_htp_ms = (float)htp_a;
     double wait_a = (double)g_prof.wait_us / ((double)g_prof.n * 1000.0);
     double disp_a = (double)g_prof.disp_us / ((double)g_prof.n * 1000.0);
     double brc_a  = (double)g_prof.br_cpu_us / ((double)g_prof.n * 1000.0);
@@ -1957,11 +1988,15 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
                                       uint64_t render_frame, bool allow_jitter,
                                       float *out_patched_16, uint32_t *out_byte_off) {
     if (!fsr4_bridge_is_enabled() || !ubo_f || size_bytes < 64 || slot_idx < 0 || slot_idx >= 5) return false;
+    g_br.cur_jit_eval_frame = render_frame;
     lock_frame_cam_from_ring(render_frame);
     if (!g_br.has_curr_cam || !g_br.has_canonical_pass) return false;
 
-    bool do_jitter = allow_jitter && fsr4_bridge_jitter_active() &&
-                     settled_gameplay_now() && !widescreen_in_cutscene() &&
+    // Smooth gameplay FOV/zoom shifts (stables, bow aim, sprinting) MUST keep jitter active across frames!
+    // Only true hard camera cuts (frames_since_hard_cut == 0) pause jitter for 1 single frame.
+    bool do_jitter = allow_jitter &&
+                     fsr4_bridge_should_jitter(fsr4_bridge_jitter_active(), settled_gameplay_now(),
+                                               false, g_br.frames_since_hard_cut) &&
                      out_patched_16 && out_byte_off;
     bool need_gpu_z = (g_br.gpu_proj_frame != render_frame);
     if (!do_jitter && !need_gpu_z) return false;
@@ -2015,6 +2050,7 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
                                                    jx_ndc, jy_ndc, true, dst_patched, &kind, &col_major))) {
                 h.last_hit = ++g_br.jitter_hint_clock;
                 g_br.last_hint_match_frame = render_frame;
+                g_br.last_jit_match_frame = render_frame;
                 note_matched_gpu_matrix(slot_idx, h.off, size_bytes, m, kind, col_major, render_frame);
                 if (!do_jitter) return false;
                 *out_byte_off = h.off;
@@ -2041,6 +2077,7 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
             uint32_t byte_off = (uint32_t)(k * 4);
             record_jitter_hint(slot_idx, byte_off, size_bytes);
             g_br.last_hint_match_frame = render_frame;
+            g_br.last_jit_match_frame = render_frame;
             note_matched_gpu_matrix(slot_idx, byte_off, size_bytes, m, kind, col_major, render_frame);
             if (!g_br.jitter_diag_done && settled_gameplay_now() && g_br.jitter_diag_lines < 6) {
                 LOG("[fsr4-jitter-diag] MATCH slot=%d size=0x%llx off=+0x%x kind=%s layout=%s\n",
@@ -2148,6 +2185,8 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                                                    g_br.prev_rw, g_br.prev_rh, rw, rh,
                                                    g_br.has_prev_cam, menu_resumed);
         do_reset = (strcmp(cut_reason, "none") != 0);
+        if (do_reset) g_br.frames_since_hard_cut = 0u;
+        else if (g_br.frames_since_hard_cut < 1000u) g_br.frames_since_hard_cut++;
         if (!do_reset) {
             if (fsr4_bridge_compose_curr_to_prev(g_br.view_prev, g_br.proj_prev,
                                                  g_br.view_curr, g_br.proj_curr, curr_to_prev)) {
@@ -2376,6 +2415,11 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                 g_br.out_is_readonly = true;
                 g_br.last_used_npu = used_npu;
                 g_br.last_npu_fallback = false;
+                g_br.last_upscaled_w = nw;
+                g_br.last_upscaled_h = nh;
+                g_br.last_output_w = g_vk.sc_extent.width ? g_vk.sc_extent.width : out_w;
+                g_br.last_output_h = g_vk.sc_extent.height ? g_vk.sc_extent.height : out_h;
+                if (htp_us > 0u) g_br.last_htp_ms = g_br.last_htp_ms > 0.0f ? (g_br.last_htp_ms * 0.85f + (htp_us * 1e-3f) * 0.15f) : (htp_us * 1e-3f);
                 if (out_override_img) *out_override_img = n_tex;
                 if (out_override_view) *out_override_view = n_view;
                 fsr4_bridge_compute_override_scale(nw, nh, color_tex->width, color_tex->height, out_sx, out_sy);
@@ -2465,6 +2509,10 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
             uint32_t s2_cpu_us = (uint32_t)(bridge_now_us() - t_s2_0);
             if (s2_ok) {
                 g_br.out_is_readonly = true;
+                g_br.last_upscaled_w = tw;
+                g_br.last_upscaled_h = th;
+                g_br.last_output_w = g_vk.sc_extent.width ? g_vk.sc_extent.width : out_w;
+                g_br.last_output_h = g_vk.sc_extent.height ? g_vk.sc_extent.height : out_h;
                 if (out_override_img) *out_override_img = s2_tex;
                 if (out_override_view) *out_override_view = s2_view;
                 fsr4_bridge_compute_override_scale(tw, th, color_tex->width, color_tex->height, out_sx, out_sy);

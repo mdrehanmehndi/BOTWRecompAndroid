@@ -199,12 +199,31 @@ void custom_menu_draw_fsr4_section(void) {
 
     opt_section("Clean-Room Frame Gen (Win-FG)");
     static const char *const wfg_opts[WINFG_MODE_COUNT] = {
-        "Off", "Fast 2x (Standard)", "BOTW Hybrid Link-Shield 2x (Exp)"
+        "Off", "Fast (Standard)", "BOTW Hybrid Link-Shield (Exp)"
     };
     if (opt_choice("Clean-Room Frame Gen (Win-FG)", &cs->winfg_mode, wfg_opts, WINFG_MODE_COUNT, WINFG_MODE_OFF,
-                   "Lossless.dll-independent 2x optical-flow frame generation (MIT Win-FG Native Model 3). "
-                   "Standard works standalone on native 1x/2x or upscaled output. BOTW Hybrid Link-Shield 2x "
+                   "Lossless.dll-independent optical-flow frame generation (MIT Win-FG Native Model 3). "
+                   "Standard works standalone on native 1x/2x or upscaled output. BOTW Hybrid Link-Shield "
                    "adds analytical camera MVs, depth-cliff isolation, and 2-layer anti-halo synthesis when FSR 4 Bridge is active.")) {
+        custom_settings_save();
+    }
+    static const char *const wfg_mult_opts[WINFG_MULT_COUNT] = {
+        "2.0x (Max Smooth, 45->90)", "1.5x (Cooler / 40->60, 45->68)"
+    };
+    if (cs->winfg_mode == WINFG_MODE_OFF) opt_disable_next();
+    if (opt_choice("Win-FG Multiplier", &cs->winfg_mult, wfg_mult_opts, WINFG_MULT_COUNT, WINFG_MULT_20X,
+                   "2.0x generates one intermediate frame per real frame (smooth on 120 Hz panels). "
+                   "1.5x uses a 3:2 cadence (1 generated frame per 2 real frames), halving Win-FG GPU cost and heat; "
+                   "40 base x 1.5 = 60 FPS locks cleanly on both 120 Hz and 60 Hz screens.")) {
+        custom_settings_save();
+    }
+    static const char *const wfg_flow_opts[WINFG_FLOW_COUNT] = {
+        "50% (Fastest)", "75% (Balanced)", "100% (Sharpest)"
+    };
+    if (cs->winfg_mode == WINFG_MODE_OFF) opt_disable_next();
+    if (opt_choice("Win-FG Motion Estimation", &cs->winfg_flow_scale, wfg_flow_opts, WINFG_FLOW_COUNT, WINFG_FLOW_75,
+                   "Resolution scale for Win-FG history buffers, optical flow, and synthesis. "
+                   "75% cuts bandwidth ~2x vs 100%; 50% gives maximum GPU savings and lowest heat.")) {
         custom_settings_save();
     }
     if (opt_toggle("Win-FG HUD Separation", &cs->winfg_hud_sep, true,

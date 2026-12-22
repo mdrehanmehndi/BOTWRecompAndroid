@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Clean-room Win-FG Native Model 3 + experimental BOTW Hybrid Link-Shield 2x frame generation.
+// Clean-room Win-FG Native Model 3 + experimental BOTW Hybrid Link-Shield (2.0x / 1.5x) frame generation.
 // Optical-flow chain adapted from The412Banner/win-fg (MIT, Copyright (c) 2026 The412Banner)
 // and AMD FidelityFX SDK FSR3 Optical Flow algorithm (MIT, Copyright (C) AMD, Inc.).
 // ZERO Lossless.dll, ZERO proprietary binaries, ZERO global Vulkan loader / dlopen.
@@ -16,9 +16,37 @@ extern "C" {
 enum {
     WINFG_MODE_OFF         = 0,
     WINFG_MODE_FAST_2X     = 1, // Win-FG Native Model 3 (symmetric OF + C1 GM + C2 TV-L1)
-    WINFG_MODE_HYBRID_LINK = 2, // Experimental BOTW Hybrid Link-Shield 2x (depth-cliff + 2-layer anti-halo)
+    WINFG_MODE_HYBRID_LINK = 2, // Experimental BOTW Hybrid Link-Shield (depth-cliff + 2-layer anti-halo)
     WINFG_MODE_COUNT       = 3
 };
+
+enum {
+    WINFG_MULT_20X   = 0, // 2.0x (1 gen per real frame)
+    WINFG_MULT_15X   = 1, // 1.5x (3:2 cadence: 1 gen per 2 real frames)
+    WINFG_MULT_COUNT = 2
+};
+
+enum {
+    WINFG_FLOW_50    = 0, // 50% (Fastest)
+    WINFG_FLOW_75    = 1, // 75% (Balanced, default)
+    WINFG_FLOW_100   = 2, // 100% (Sharpest, capped <= 1920x1080)
+    WINFG_FLOW_COUNT = 3
+};
+
+typedef struct WinFgHudInfo {
+    bool     enabled;
+    bool     active;        // generating frames (not paused)
+    bool     paused;
+    int      mode;          // WINFG_MODE_*
+    int      req_mult;      // WINFG_MULT_*
+    int      eff_mult;      // WINFG_MULT_* (may step down to 1.5x on 60 Hz!)
+    int      flow_scale;    // WINFG_FLOW_*
+    float    real_fps;
+    float    pres_fps;
+    float    gpu_ms;
+    float    display_hz;
+    char     pause_reason[20];
+} WinFgHudInfo;
 
 // Pure math / policy helpers (host unit-testable without Vulkan headers)
 
@@ -34,18 +62,49 @@ static inline float winfg_linearize_depth(float raw_z, float near_z, float far_z
     return (n * f) / (den > 1e-6f ? den : 1e-6f);
 }
 
+// Compute flow / history working resolution from scene size and Flow Scale mode (capped <= 1920x1080).
+static inline void winfg_compute_flow_dims(uint32_t sw, uint32_t sh, int flow_scale_mode,
+                                           uint32_t *out_fw, uint32_t *out_fh) {
+    float frac = (flow_scale_mode == WINFG_FLOW_50) ? 0.50f
+               : (flow_scale_mode == WINFG_FLOW_100) ? 1.00f : 0.75f;
+    float base_w = (float)(sw ? sw : 1920u);
+    float base_h = (float)(sh ? sh : 1080u);
+    if (base_w > 1920.0f || base_h > 1080.0f) {
+        float fit = fminf(1920.0f / base_w, 1080.0f / base_h);
+        base_w *= fit;
+        base_h *= fit;
+    }
+    uint32_t fw = (uint32_t)lroundf(base_w * frac);
+    uint32_t fh = (uint32_t)lroundf(base_h * frac);
+    fw = (fw + 1u) & ~1u;
+    fh = (fh + 1u) & ~1u;
+    if (fw < 16u) fw = 16u;
+    if (fh < 16u) fh = 16u;
+    if (out_fw) *out_fw = fw;
+    if (out_fh) *out_fh = fh;
+}
+
 // Step A: Sharp foreground Link silhouette cliff detection (rejects smooth grassy hillside slopes!).
-// Returns true only on a real depth discontinuity where center is on the NEAR foreground side (< 8m).
+// Returns true only on a real depth discontinuity where center is on the NEAR foreground side (< 6.5m).
 static inline bool winfg_is_fg_cliff(float d_center, float d_min3x3, float d_max3x3) {
     float ref = d_min3x3 > 0.5f ? d_min3x3 : 0.5f;
     float rel_span = (d_max3x3 - d_min3x3) / ref;
-    return rel_span > 0.35f && d_center < 8.0f && d_center <= d_min3x3 * 1.10f;
+    return d_center < 6.5f && rel_span > 0.40f && d_center <= d_min3x3 * 1.15f;
+}
+
+// Player-capsule center screen band (keeps swaying grass outside Link's silhouette from leaking into fg_mask).
+static inline bool winfg_in_link_capsule(float uv_x, float uv_y) {
+    return fabsf(uv_x - 0.5f) < 0.16f && uv_y > 0.25f && uv_y < 0.92f;
 }
 
 // Step B: Decide whether pixel uses depth-masked local optical flow (rejecting background camera MVs).
-// Smooth slopes return false (keep exact analytical camera MVs!); only Link silhouette / reactive pixels return true.
-static inline bool winfg_use_fg_flow(float reactive, bool on_fg_cliff, float d_center, float d_min3x3) {
-    return reactive >= 0.45f || (on_fg_cliff && d_center < 8.0f && d_center <= d_min3x3 * 1.10f);
+// Never feeds global grass-noisy reactive >= 0.45 into fg_mask! Only:
+//   - sharp near-camera silhouette cliff (d < 6.5m, rel_span > 0.40), OR
+//   - player-capsule center band with strong reactive (>= 0.65).
+static inline bool winfg_use_fg_flow(float reactive, bool on_fg_cliff, float d_center, float d_min3x3,
+                                     float uv_x, float uv_y) {
+    if (on_fg_cliff && d_center < 6.5f && d_center <= d_min3x3 * 1.15f) return true;
+    return d_center < 6.5f && winfg_in_link_capsule(uv_x, uv_y) && reactive >= 0.65f;
 }
 
 // Step C (background layer): Reject foreground sample landing on a much closer object to eliminate halos.
@@ -60,9 +119,9 @@ static inline int winfg_bg_anti_halo_select(float d_center, float d_prev_sample,
     return 0;
 }
 
-// Step C (foreground Link layer): Tightened anti-ghost snap to crisp curr_color on fast swing/spin.
+// Step C (foreground Link layer): Balanced anti-ghost snap to crisp curr_color on fast swing/spin.
 static inline bool winfg_fg_should_snap(float photo_err, float content_diff) {
-    return photo_err > 0.06f || content_diff > 0.14f;
+    return photo_err > 0.09f || content_diff > 0.20f;
 }
 
 // Motion-vector warp algebra check (shared by FAST_2X and HYBRID_LINK):
@@ -76,15 +135,62 @@ static inline void winfg_warp_sample_positions(float p, float f01, float f10, fl
     if (out_curr_pos) *out_curr_pos = p - (1.0f - alpha) * f10;
 }
 
-// Diff-mask HUD stamp (wfg_hud_stamp.frag): unchanged bg keeps gen_col; HUD pixels stamp crisp final_col.
+// Diff-mask HUD stamp (wfg_hud_stamp.frag): tightened smoothstep(0.004, 0.022, diff) so semi-transparent
+// minimap borders/pins stamp verbatim (m = 1.0) without shimmering.
 static inline float winfg_hud_stamp_mix(float gen_val, float hudless_val, float final_val, float max_neighbor_diff) {
     float d0 = fabsf(final_val - hudless_val);
     float diff = d0 > max_neighbor_diff ? d0 : max_neighbor_diff;
-    float t = (diff - 0.015f) / (0.055f - 0.015f);
+    float t = (diff - 0.004f) / (0.022f - 0.004f);
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
-    float m = t * t * (3.0f - 2.0f * t); // smoothstep(0.015, 0.055, diff)
+    float m = t * t * (3.0f - 2.0f * t); // smoothstep(0.004, 0.022, diff)
+    if (m >= 0.99f) return final_val;
     return gen_val * (1.0f - m) + final_val * m;
+}
+
+// True if cadence requests generating an intermediate frame on this real-frame sequence index.
+// 2.0x generates on every real frame; 1.5x (3:2 cadence) generates on odd real frames only.
+static inline bool winfg_should_generate_cadence(int eff_mult, uint64_t real_seq) {
+    if (eff_mult == WINFG_MULT_15X) return (real_seq & 1ull) == 1ull;
+    return true;
+}
+
+// 60 Hz safety guard: if display is genuinely stuck at <= 60 Hz (vsync > 12 ms) and 2.0x is requested
+// while real_fps > 28, step down to 1.5x so Win-FG never collapses 45 FPS down into BOTW's 20 FPS lock!
+// Also returns -1 when no refresh slot remains (e.g. > 48 real FPS on a 60 Hz screen).
+static inline int winfg_effective_mult(int req_mult, uint64_t vsync_ns, double real_fps) {
+    if (vsync_ns > 12000000ull) {
+        if (real_fps > 48.0) return -1;
+        if (req_mult == WINFG_MULT_20X && real_fps > 28.0) return WINFG_MULT_15X;
+    }
+    return (req_mult == WINFG_MULT_15X) ? WINFG_MULT_15X : WINFG_MULT_20X;
+}
+
+// Dark-fade / sudden-cut / warmup skip gate (prevents warping across fades, loads, or cuts).
+// Returns true if generation should be skipped (and updates *io_warmup_rem / *io_valid_hist).
+static inline bool winfg_update_fade_cut_gate(float mean_luma, float prev_mean_luma, bool have_prev_luma,
+                                              bool ext_reset, uint32_t *io_warmup_rem, uint32_t *io_valid_hist) {
+    bool is_dark = isfinite(mean_luma) && mean_luma >= 0.0f && mean_luma < 0.04f;
+    bool is_cut  = have_prev_luma && isfinite(mean_luma) && isfinite(prev_mean_luma) &&
+                   fabsf(mean_luma - prev_mean_luma) > 0.20f;
+    if (ext_reset || is_dark || is_cut) {
+        if (io_valid_hist) *io_valid_hist = 0u;
+        if (io_warmup_rem) *io_warmup_rem = 3u;
+        return true;
+    }
+    if (io_warmup_rem && *io_warmup_rem > 0u) {
+        (*io_warmup_rem)--;
+        if (io_valid_hist) (*io_valid_hist)++;
+        return true;
+    }
+    if (io_valid_hist) (*io_valid_hist)++;
+    return false;
+}
+
+// True if source VkFormat is an _SRGB color format requiring UNORM-view compute copy (never hardware sRGB decode).
+static inline bool winfg_is_srgb_vk_format(uint32_t vk_fmt) {
+    // VK_FORMAT_R8G8B8A8_SRGB=43, B8G8R8A8_SRGB=50, A8B8G8R8_SRGB_PACK32=57
+    return vk_fmt == 43u || vk_fmt == 50u || vk_fmt == 57u;
 }
 
 // Non-drifting SurfaceFlinger FIFO midpoint pacing schedule (never back-to-back 0, never runaway past now + 2*vs).
@@ -143,6 +249,9 @@ typedef struct WinFgFrameParams {
     uint32_t disp_h;
     float alpha;                       // Temporal midpoint position (0.40..0.50)
     int mode;                          // WINFG_MODE_*
+    int mult;                          // WINFG_MULT_* (effective multiplier after 60 Hz guard)
+    int flow_scale;                    // WINFG_FLOW_*
+    bool copy_only;                    // true on even real frames of 1.5x cadence (updates history, skips OF & synth)
     bool hud_sep_active;
     bool paced;
     uint64_t frame_seq;
@@ -151,11 +260,15 @@ typedef struct WinFgFrameParams {
 
 bool winfg_is_enabled(void);
 int  winfg_mode_now(void);
+int  winfg_mult_now(void);
+int  winfg_flow_scale_now(void);
 bool winfg_hud_sep_enabled(void);
 bool winfg_dispatch(const WinFgFrameParams *p, struct TexBackend **out_gen, struct TexBackend **out_prev_real);
 void winfg_on_reset(void);
 void winfg_on_resize(void);
-void winfg_note_present_fps(double real_fps, double pres_fps);
+void winfg_on_pause(const char *reason);
+void winfg_note_present_fps(double real_fps, double pres_fps, int eff_mult, float display_hz);
+void winfg_get_hud_info(WinFgHudInfo *out);
 
 #endif // WINFG_VULKAN
 

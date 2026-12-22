@@ -78,6 +78,28 @@ const char *fsr4_bridge_detect_cut_reason(const double view_prev[16], const doub
 bool  fsr4_bridge_detect_cut(const double view_prev[16], const double view_curr[16],
                              uint32_t prev_rw, uint32_t prev_rh, uint32_t rw, uint32_t rh,
                              bool had_prev, bool menu_resumed);
+// Pure helper: smooth FOV shifts (e.g. stables, bow aim, sprinting) MUST keep jitter active across frames.
+// Only true hard camera cuts reset history & suppress jitter for 1 frame (frames_since_hard_cut == 0).
+static inline bool fsr4_bridge_should_jitter(bool jitter_enabled, bool settled_gameplay,
+                                             bool hard_camera_cut, uint32_t frames_since_hard_cut) {
+    if (!jitter_enabled || !settled_gameplay) return false;
+    if (hard_camera_cut || frames_since_hard_cut == 0u) return false;
+    return true;
+}
+
+typedef struct Fsr4HudInfo {
+    bool     enabled;
+    int      upscaler_mode;   // FSR4_UPSCALER_*
+    bool     used_npu;
+    bool     npu_fallback;
+    bool     jitter_enabled;
+    bool     jitter_matching;
+    uint32_t render_w, render_h;
+    uint32_t upscaled_w, upscaled_h;
+    uint32_t output_w, output_h;
+    float    htp_ms;
+} Fsr4HudInfo;
+void  fsr4_bridge_get_hud_info(Fsr4HudInfo *out);
 void  fsr4_bridge_reproject_uv_y(const double curr_to_prev[16], float curr_uv_x, float curr_uv_y,
                                  float depth_z, uint32_t render_w, uint32_t render_h,
                                  bool ndc_y_up, float *out_mv_px_x, float *out_mv_px_y);

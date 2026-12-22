@@ -1506,7 +1506,25 @@ int main(void) {
         assert(fsr4_bridge_color_box_reactive(cheek_3x3, prev_eye) >= 0.85f);
     }
 
-    printf("PASS: fsr4_bridge Phase 2.3 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 3x3 color-box reactive, 1.00x scale, cuts, mipLodBias)\n");
+    /* 12. Smooth FOV shift (tanY 0.52 -> 0.59 with small pos delta) MUST NOT trigger cut or suppress jitter */
+    {
+        double vp0[16], vp1[16];
+        make_yaw_view(0.0, 0.0, 0.0, -5.0, vp0);
+        make_yaw_view(0.02, 0.05, 0.0, -5.05, vp1);
+        /* Not a cut even when FOV shifts smoothly; jitter stays ON */
+        assert(strcmp(fsr4_bridge_detect_cut_reason(vp0, vp1, 1274, 900, 1274, 900, true, false), "none") == 0);
+        assert(fsr4_bridge_should_jitter(true, true, false, 1) == true);
+        assert(fsr4_bridge_should_jitter(true, true, false, 10) == true);
+        /* True hard cut resets for 1 single frame, then jitter resumes on frame +1 */
+        assert(fsr4_bridge_should_jitter(true, true, true, 0) == false);
+        assert(fsr4_bridge_should_jitter(true, true, false, 0) == false);
+        assert(fsr4_bridge_should_jitter(true, true, false, 1) == true);
+        /* Menus/title disable jitter */
+        assert(fsr4_bridge_should_jitter(true, false, false, 10) == false);
+        assert(fsr4_bridge_should_jitter(false, true, false, 10) == false);
+    }
+
+    printf("PASS: fsr4_bridge Phase 3.3 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 3x3 color-box reactive, 1.00x scale, cuts, smooth FOV jitter keep-alive, mipLodBias)\n");
     return 0;
 }
 '''
@@ -1543,22 +1561,28 @@ int main(void) {
         assert(fabsf(d_far_rev - 1000.0f) < 1.0f);
     }
 
-    /* 2. Step A & B: Smooth-hill vs sharp Link cliff isolation & foreground flow selection */
+    /* 2. Step A & B: Smooth-hill vs sharp Link cliff isolation & grass-leak-free foreground flow selection */
     {
         /* Smooth grassy hillside slope (3.0m .. 9.0m across 3x3, center 6.0m) -> MUST return fg_mask = 0! */
         assert(winfg_is_fg_cliff(6.0f, 5.2f, 6.8f) == false);
-        assert(winfg_use_fg_flow(0.0f, winfg_is_fg_cliff(6.0f, 5.2f, 6.8f), 6.0f, 5.2f) == false);
-        /* Gentle hill even with larger span: background side of cliff (center 8.5m > min 3.0m * 1.10) -> 0 */
+        assert(winfg_use_fg_flow(0.0f, winfg_is_fg_cliff(6.0f, 5.2f, 6.8f), 6.0f, 5.2f, 0.50f, 0.60f) == false);
+        /* Gentle hill even with larger span: background side of cliff (center 8.5m > min 3.0m * 1.15) -> 0 */
         assert(winfg_is_fg_cliff(8.5f, 3.0f, 9.0f) == false);
-        /* Sharp Link silhouette cliff (4.0m vs 40.0m grass behind him) -> MUST return fg_mask = 1! */
-        assert(winfg_is_fg_cliff(4.0f, 4.0f, 40.0f) == true);
-        assert(winfg_use_fg_flow(0.0f, true, 4.0f, 4.0f) == true);
-        /* Distant cliff (> 8m mountain ridge vs sky) stays on exact analytical camera MV */
-        assert(winfg_is_fg_cliff(12.0f, 12.0f, 120.0f) == false);
-        assert(winfg_use_fg_flow(0.0f, false, 12.0f, 12.0f) == false);
-        /* High reactive pixel (>= 0.45, Link swinging sword/cape) always uses foreground local flow */
-        assert(winfg_use_fg_flow(0.55f, false, 20.0f, 20.0f) == true);
-        assert(winfg_use_fg_flow(0.35f, false, 20.0f, 20.0f) == false);
+        /* Sharp Link silhouette cliff (3.5m vs 40.0m grass behind him) -> MUST return fg_mask = 1! */
+        assert(winfg_is_fg_cliff(3.5f, 3.5f, 40.0f) == true);
+        assert(winfg_use_fg_flow(0.0f, true, 3.5f, 3.5f, 0.50f, 0.60f) == true);
+        /* Distant cliff (> 6.5m mountain ridge vs sky) stays on exact analytical camera MV */
+        assert(winfg_is_fg_cliff(7.5f, 7.5f, 120.0f) == false);
+        assert(winfg_use_fg_flow(0.0f, false, 7.5f, 7.5f, 0.50f, 0.60f) == false);
+        /* Grass pixel OUTSIDE Link's center capsule (even with reactive = 0.70!) -> MUST return fg_mask = 0! */
+        assert(winfg_use_fg_flow(0.70f, false, 4.0f, 4.0f, 0.15f, 0.70f) == false);
+        assert(winfg_use_fg_flow(0.70f, false, 4.0f, 4.0f, 0.85f, 0.70f) == false);
+        /* Near reactive pixel INSIDE Link's center capsule (d < 6.5m, reactive >= 0.65) -> fg_mask = 1! */
+        assert(winfg_use_fg_flow(0.70f, false, 4.0f, 4.0f, 0.50f, 0.60f) == true);
+        /* Moderate grass/shadow reactive inside capsule (0.55 < 0.65) -> stays 0 */
+        assert(winfg_use_fg_flow(0.55f, false, 4.0f, 4.0f, 0.50f, 0.60f) == false);
+        /* Distant high-reactive (> 6.5m) inside capsule -> stays 0 */
+        assert(winfg_use_fg_flow(0.90f, false, 15.0f, 15.0f, 0.50f, 0.60f) == false);
     }
 
     /* 3. Moving-dot warp interpolation algebra (both FAST_2X and HYBRID_LINK) */
@@ -1588,10 +1612,10 @@ int main(void) {
         /* Mild grass depth variation (18m vs 20m) is NOT rejected */
         assert(winfg_bg_anti_halo_select(20.0f, 18.0f, 19.0f) == 0);
 
-        /* Tightened foreground Link snap gate: photoErr > 0.06 or contentDiff > 0.14 snaps to crisp curr_color */
-        assert(winfg_fg_should_snap(0.08f, 0.05f) == true);
-        assert(winfg_fg_should_snap(0.02f, 0.18f) == true);
-        assert(winfg_fg_should_snap(0.04f, 0.10f) == false);
+        /* Balanced foreground Link snap gate: photoErr > 0.09 or contentDiff > 0.20 snaps to crisp curr_color */
+        assert(winfg_fg_should_snap(0.11f, 0.05f) == true);
+        assert(winfg_fg_should_snap(0.02f, 0.22f) == true);
+        assert(winfg_fg_should_snap(0.07f, 0.16f) == false);
     }
 
     /* 5. Diff-mask HUD stamp (wfg_hud_stamp.frag) */
@@ -1599,11 +1623,14 @@ int main(void) {
         /* Unchanged background (diff = 0) keeps gen_col identically */
         float bg = winfg_hud_stamp_mix(0.75f, 0.40f, 0.40f, 0.0f);
         assert(fabsf(bg - 0.75f) < 1e-5f);
-        /* Crisp HUD pixel (diff = 0.50 > 0.055) stamps final_col identically */
+        /* Crisp HUD pixel (diff = 0.50 > 0.022) stamps final_col verbatim */
         float hud = winfg_hud_stamp_mix(0.10f, 0.40f, 0.90f, 0.0f);
         assert(fabsf(hud - 0.90f) < 1e-5f);
-        /* 1-texel dilated HUD edge (neighbor diff = 0.10) also stamps final_col */
-        float edge = winfg_hud_stamp_mix(0.10f, 0.40f, 0.40f, 0.10f);
+        /* Semi-transparent minimap border/pin (diff = 0.025 > 0.022) stamps final_col verbatim (m = 1.0)! */
+        float pin = winfg_hud_stamp_mix(0.10f, 0.400f, 0.425f, 0.0f);
+        assert(fabsf(pin - 0.425f) < 1e-5f);
+        /* 2-texel dilated HUD edge (neighbor diff = 0.025) also stamps final_col verbatim */
+        float edge = winfg_hud_stamp_mix(0.10f, 0.40f, 0.40f, 0.025f);
         assert(fabsf(edge - 0.40f) < 1e-5f);
     }
 
@@ -1636,7 +1663,57 @@ int main(void) {
         assert(g2 > 0 && (r2 - g2) >= vs120);
     }
 
-    printf("PASS: winfg Phase 3.2 host unit tests (moving-dot midpoint=110, smooth-hill vs Link-cliff, 2-layer anti-halo, tightened snap, HUD diff-mask stamp, non-drifting 120Hz FIFO midpoint pacing)\n");
+    /* 7. 1.5x (3:2) cadence, 60 Hz safety guard, dark-fade/warmup skip gate, sRGB format check & flow scale */
+    {
+        /* 2.0x generates on every real frame: 2 real -> 4 presented */
+        int pres_2x = 0;
+        for (uint64_t i = 0; i < 2; i++) pres_2x += 1 + (winfg_should_generate_cadence(WINFG_MULT_20X, i) ? 1 : 0);
+        assert(pres_2x == 4);
+        /* 1.5x generates on odd frames only: 2 real -> 3 presented */
+        int pres_15x = 0;
+        for (uint64_t i = 0; i < 2; i++) pres_15x += 1 + (winfg_should_generate_cadence(WINFG_MULT_15X, i) ? 1 : 0);
+        assert(pres_15x == 3);
+        assert(winfg_should_generate_cadence(WINFG_MULT_15X, 0) == false);
+        assert(winfg_should_generate_cadence(WINFG_MULT_15X, 1) == true);
+        assert(winfg_should_generate_cadence(WINFG_MULT_15X, 2) == false);
+        assert(winfg_should_generate_cadence(WINFG_MULT_15X, 3) == true);
+
+        /* 60 Hz guard: 2.0x on stuck 60 Hz (16.67 ms) at 40 FPS steps down to 1.5x; at 52 FPS skips (-1) */
+        assert(winfg_effective_mult(WINFG_MULT_20X, 16666667ull, 40.0) == WINFG_MULT_15X);
+        assert(winfg_effective_mult(WINFG_MULT_20X, 16666667ull, 52.0) == -1);
+        assert(winfg_effective_mult(WINFG_MULT_20X, 8333333ull, 45.0) == WINFG_MULT_20X);
+        assert(winfg_effective_mult(WINFG_MULT_15X, 8333333ull, 45.0) == WINFG_MULT_15X);
+
+        /* Dark fade (mean_luma < 0.04) resets & skips 3 warmup frames */
+        uint32_t warm = 0, vhist = 10;
+        assert(winfg_update_fade_cut_gate(0.02f, 0.35f, true, false, &warm, &vhist) == true);
+        assert(warm == 3u && vhist == 0u);
+        assert(winfg_update_fade_cut_gate(0.35f, 0.35f, true, false, &warm, &vhist) == true && warm == 2u);
+        assert(winfg_update_fade_cut_gate(0.35f, 0.35f, true, false, &warm, &vhist) == true && warm == 1u);
+        assert(winfg_update_fade_cut_gate(0.35f, 0.35f, true, false, &warm, &vhist) == true && warm == 0u);
+        assert(winfg_update_fade_cut_gate(0.35f, 0.35f, true, false, &warm, &vhist) == false);
+
+        /* Sudden luma cut (> 0.20 delta) resets & skips 3 warmup frames */
+        assert(winfg_update_fade_cut_gate(0.75f, 0.40f, true, false, &warm, &vhist) == true);
+        assert(warm == 3u && vhist == 0u);
+
+        /* VkFormat 64 (A2B10G10R10_UNORM_PACK32) is NOT sRGB -> uses hardware vkCmdBlitImage conversion! */
+        assert(winfg_is_srgb_vk_format(64u) == false);
+        assert(winfg_is_srgb_vk_format(37u) == false);
+        assert(winfg_is_srgb_vk_format(43u) == true);
+        assert(winfg_is_srgb_vk_format(50u) == true);
+
+        /* Flow scale dimensions on 3000x2120 (7:5) stay even & <= 1920x1080 */
+        uint32_t fw = 0, fh = 0;
+        winfg_compute_flow_dims(3000u, 2120u, WINFG_FLOW_100, &fw, &fh);
+        assert(fw == 1528u && fh == 1080u);
+        winfg_compute_flow_dims(3000u, 2120u, WINFG_FLOW_75, &fw, &fh);
+        assert(fw == 1146u && fh == 810u);
+        winfg_compute_flow_dims(3000u, 2120u, WINFG_FLOW_50, &fw, &fh);
+        assert(fw == 764u && fh == 540u);
+    }
+
+    printf("PASS: winfg Phase 3.3 host unit tests (moving-dot midpoint=110, grass-leak-free Link-cliff, 2-layer anti-halo, snap, minimap HUD stamp, 120Hz FIFO, 1.5x cadence, 60Hz guard, dark-fade/warmup, VkFormat 64 blit, flow scale)\n");
     return 0;
 }
 '''

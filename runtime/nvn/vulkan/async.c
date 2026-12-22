@@ -114,6 +114,12 @@ static void *render_main(void *arg) {
         if (r.type == REQ_EXEC || r.type == REQ_PRESENT) vk_tl(r.type == REQ_EXEC ? "render: list end" : "render: present end", r.id, 0);
         else if (r.type == REQ_FENCE) nvn_sync_set_seq(r.a, renderer_fence_seq());
         uint64_t elapsed = plat_now_ns() - t0;
+        if (r.type == REQ_PRESENT) {
+            extern uint64_t vk_winfg_take_extra_ns(void);
+            uint64_t wfg_extra = vk_winfg_take_extra_ns();
+            if (wfg_extra < elapsed) elapsed -= wfg_extra;
+            else elapsed = 0;
+        }
         frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : elapsed;
         frame_work += elapsed;
         if (r.type == REQ_PRESENT) {

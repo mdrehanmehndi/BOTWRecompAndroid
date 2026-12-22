@@ -74,6 +74,8 @@ typedef struct {
 
     // Clean-Room Frame Gen (Win-FG Native Model 3 + BOTW Hybrid Link-Shield 2x) — default OFF
     int  winfg_mode;           // 0=Off, 1=Fast 2x (Standard), 2=BOTW Hybrid Link-Shield 2x (Exp)
+    int  winfg_mult;           // 0=2.0x (Max Smooth), 1=1.5x (Cooler / 3:2 cadence)
+    int  winfg_flow_scale;     // 0=50% (Fastest), 1=75% (Balanced), 2=100% (Sharpest)
     bool winfg_hud_sep;        // default true (On)
 } CustomSettings;
 
