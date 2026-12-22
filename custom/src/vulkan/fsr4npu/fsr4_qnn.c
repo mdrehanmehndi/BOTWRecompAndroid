@@ -222,6 +222,7 @@ static void append_path(char *buf, size_t sz, const char *p) {
 
 static struct android_namespace_t *get_qnn_ns(const char *fsr4_dir) {
     if (g_qnn_ns_probed) return g_qnn_ns;
+    if (!fsr4_dir || !*fsr4_dir) return NULL;
     g_qnn_ns_probed = 1;
 
     bool lns_ok = linkernsbypass_load_status();
@@ -541,7 +542,7 @@ static int qnn_ahb_alloc(qnn_ahb *b, size_t bytes, size_t dline) {
     }
 
     // Tier 3: FastRPC rpcmem ION buffer (works on all Qualcomm SoCs including non-AHB drivers)
-    b->lib_rpc = dlopen_cdsprpc();
+    b->lib_rpc = dlopen_cdsprpc(NULL);
     if (b->lib_rpc) {
         pfn_rpcmem_alloc p_alloc = (pfn_rpcmem_alloc)dlsym(b->lib_rpc, "rpcmem_alloc");
         pfn_rpcmem_free  p_free  = (pfn_rpcmem_free)dlsym(b->lib_rpc, "rpcmem_free");
