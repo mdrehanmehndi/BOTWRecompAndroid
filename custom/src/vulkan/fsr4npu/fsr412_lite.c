@@ -635,8 +635,6 @@ static void *l4_npu_exec_worker(void *arg) {
                         clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
                     }
                 }
-            } else {
-                c->npu_exec_errs++;
             }
         } else if (c->npu_retire_buf.mapped) {
             // Async mode: 1 ms initial sleep + 250 us adaptive poll (~99% fewer CPU timer wakeups!)
