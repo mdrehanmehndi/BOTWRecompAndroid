@@ -35,6 +35,8 @@ const char   *wl_fsr412_lite_npu_state(const WlFsr412Lite *ctx);
 const char   *wl_fsr412_lite_fail_reason(const WlFsr412Lite *ctx);
 const char   *wl_fsr412_lite_power_mode(const WlFsr412Lite *ctx);
 uint32_t      wl_fsr412_lite_last_wait_us(const WlFsr412Lite *ctx);
+int           wl_fsr412_lite_last_reused(const WlFsr412Lite *ctx);
+int           wl_fsr412_lite_has_ready_slot(const WlFsr412Lite *ctx);
 uint64_t      wl_fsr412_lite_exec_errs(const WlFsr412Lite *ctx);
 int           wl_fsr412_lite_htp_gear(const WlFsr412Lite *ctx);
 void          wl_fsr412_lite_set_prof_query(WlFsr412Lite *ctx, VkQueryPool qp,

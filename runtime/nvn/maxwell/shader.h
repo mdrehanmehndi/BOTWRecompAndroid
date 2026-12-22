@@ -89,6 +89,8 @@ typedef struct {
                             // GMAP_BUFFER_INDEX) and read GFast (storage, GFAST_BUFFER_INDEX) - a device-local copy of the
                             // dispatch's storage buffers - when found, stores too (copied back after the dispatch).
                             // runtime/nvn/vulkan/exec.c
+    bool uses_gmem_bda;     // (GLSL compute, VK_KHR_buffer_device_address) LDG/STG access placed guest heap directly
+                            // via PhysicalStorageBuffer (gmap[0].xy = heap_bda_base), zero gfast_buf copies/barriers.
     bool uses_gmem_store;   // writes global memory (STG)
     bool uses_tint;        // fragment: reads the per-draw tint (buffer 19, float4[2]) applied to color target 0
     bool uses_rscale;       // reads the resolution-scale table (fragment/compute buffer 18): float4 [0] = render
@@ -110,6 +112,8 @@ extern uint64_t maxwell_gmem_base, maxwell_gmem_size;
 // (GLSL) every stage's global memory through the GMap table, not only compute: set by a backend that can't wrap the
 // guest heap in a buffer (Android: no VK_EXT_external_memory_host; vulkan/exec.c copies the bound ranges instead)
 extern bool maxwell_gmem_map_all;
+// (GLSL compute, Vulkan 1.2+ with bufferDeviceAddress) LDG/STG directly via GL_EXT_buffer_reference (gmap[0].xy = base)
+extern bool maxwell_cs_bda;
 // Vulkan drivers without shaderInt64: preserve address/carry semantics using 32-bit words.
 extern bool maxwell_no_int64;
 // (diagnostics, Android copy mode) a mapped access outside the table records its heap offset at the end of the gfast_

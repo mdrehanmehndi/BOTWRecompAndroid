@@ -285,19 +285,34 @@ bool framepace_thermal_capped(void) {
 }
 
 int framepace_target(void) {
-    static int forced = -2, movie = -2, menu = -2, event = -2;
+    static int forced = -2, movie = -2, menu = -2, event = -2, loading = -2, last_loading = -1;
     if (forced == -2) forced = env_int("LARECOMP_FPS", -1);
     if (movie == -2) movie = env_int("LARECOMP_MOVIE_FPS", 30);
     if (menu == -2) menu = env_int("LARECOMP_MENU_FPS", 30);
     if (event == -2) event = env_int("LARECOMP_EVENT_FPS", -1);  // (-1: the setting - Cutscenes at 60 fps, else 30)
+    if (loading == -2) loading = env_int("LARECOMP_LOADING_FPS", 30);
     // (Video > Frame rate: 20, 30, 40 / 45, 60, 120; Auto is 60 here - the clock follows whatever the frames really take.
     // 40 / 45: whichever the screen shows evenly, vulkan/device.c vk_between_fps - the game in its 60 fps way)
     // (120: framepace_120_ok)
     int fps = forced >= 0 ? forced : fps_mode_fps();
     if (movie > 0 && __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0 && (fps == 0 || fps > movie)) fps = movie;
-    if (menu > 0 && (fps == 0 || fps > menu) && in_menu()) fps = menu;
+    bool menu_on = in_menu();
+    if (menu > 0 && (fps == 0 || fps > menu) && menu_on) fps = menu;
     int ev = event >= 0 ? event : g_settings.event_fps_unlock ? 0 : 30;
-    if (ev > 0 && (fps == 0 || fps > ev) && in_event()) fps = ev;
+    bool ev_on = in_event();
+    if (ev > 0 && (fps == 0 || fps > ev) && ev_on) fps = ev;
+    if (loading > 0 && KNOWN_GLOBALS && (fps == 0 || fps > loading)) {
+        extern uint64_t vk_scene_frame(void), renderer_present_count(void);
+        extern bool widescreen_is_loading_tip_active(void);
+        bool is_load = framepace_is_loading_screen(renderer_present_count(), vk_scene_frame(),
+                                                   framepace_on_title(), menu_on,
+                                                   widescreen_is_loading_tip_active(), ev_on);
+        if ((int)is_load != last_loading) {
+            last_loading = (int)is_load;
+            if (is_load) LOG("[framepace] loading screen: capping to %d fps (thermal save)\n", loading);
+        }
+        fps = framepace_apply_loading_cap(fps, loading, is_load);
+    }
     return fps;
 }
 

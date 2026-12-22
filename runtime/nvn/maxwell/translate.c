@@ -27,6 +27,7 @@
 
 uint64_t maxwell_gmem_base, maxwell_gmem_size;
 bool maxwell_gmem_map_all;
+bool maxwell_cs_bda;
 bool maxwell_no_int64;
 bool maxwell_gmem_miss_log;
 unsigned maxwell_gmem_miss_stages = ~0u;
@@ -1909,7 +1910,55 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         static const char *const ld_small[] = {"uint(gmem[ga])", "uint(int(char(gmem[ga])))",
                                                "uint(*(device ushort *)(gmem + ga))", "uint(int(*(device short *)(gmem + ga)))"};
         int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
-        if (c->glsl && (c->stage == STAGE_COMPUTE || maxwell_gmem_map_all)) {
+        if (c->glsl && c->stage == STAGE_COMPUTE && maxwell_cs_bda) {
+            // Direct VK_KHR_buffer_device_address (PhysicalStorageBuffer) compute heap access:
+            // gmap[0].xy carries the 64-bit guest-heap VkDeviceAddress so SPIR-V stays 100% cacheable
+            // and ALL 3.12 GB heap reads/writes (incl. cb0-indirect UBO pointers) bypass gfast_buf copies!
+            c->info->uses_gmem_map = true;
+            c->info->uses_gmem_bda = true;
+            static const char *const gl_small[] = {
+                "(%s >> (uint(ga & 3ul) * 8u)) & 0xFFu", "uint(sx8(%s >> (uint(ga & 3ul) * 8u)))",
+                "(%s >> (uint(ga & 2ul) * 8u)) & 0xFFFFu", "uint(sx16(%s >> (uint(ga & 2ul) * 8u)))"};
+            if (!store) {
+                if (size < 4) {
+                    if (d != RZ) {
+                        char expr[160];
+                        snprintf(expr, sizeof expr, gl_small[size], "gptr_(uint(ga)).w");
+                        c->reg_used[d] = 1;
+                        sp(&c->body, "      r%d = ok ? %s : 0u;\n", d, expr);
+                    }
+                } else {
+                    uint64_t lim = maxwell_gmem_size > (uint64_t)(nw - 1) * 4ull ? maxwell_gmem_size - (uint64_t)(nw - 1) * 4ull : 0;
+                    for (int k = 0; k < nw; k++)
+                        if (d != RZ && d + k < RZ) {
+                            c->reg_used[d + k] = 1;
+                            if (maxwell_gmem_size < 0x100000000ull && k > 0)
+                                sp(&c->body, "      r%d = (ok && uint(ga) < 0x%08xu) ? gptr_(uint(ga) + %du).w : 0u;\n",
+                                   d + k, (uint32_t)(lim + (uint64_t)(nw - 1 - k) * 4ull), k * 4);
+                            else
+                                sp(&c->body, "      r%d = ok ? gptr_(uint(ga) + %du).w : 0u;\n", d + k, k * 4);
+                        }
+                }
+            } else {
+                c->uses_gmem_store = true;
+                c->info->uses_gmem_store = true;
+                if (size < 4) {
+                    uint32_t m = size < 2 ? 0xFFu : 0xFFFFu;
+                    const char *bm = size < 2 ? "3ul" : "2ul";
+                    sp(&c->body, "      if (ok) { uint sh = uint(ga & %s) * 8u; uint v = (%s & 0x%xu) << sh;\n", bm, R(d), m);
+                    sp(&c->body, "        atomicAnd(gptr_(uint(ga)).w, ~(0x%xu << sh)); atomicOr(gptr_(uint(ga)).w, v); }\n", m);
+                } else {
+                    uint64_t lim = maxwell_gmem_size > (uint64_t)(nw - 1) * 4ull ? maxwell_gmem_size - (uint64_t)(nw - 1) * 4ull : 0;
+                    for (int k = 0; k < nw; k++) {
+                        if (maxwell_gmem_size < 0x100000000ull && k > 0)
+                            sp(&c->body, "      if (ok && uint(ga) < 0x%08xu) gptr_(uint(ga) + %du).w = %s;\n",
+                               (uint32_t)(lim + (uint64_t)(nw - 1 - k) * 4ull), k * 4, R(d == RZ ? RZ : d + k));
+                        else
+                            sp(&c->body, "      if (ok) gptr_(uint(ga) + %du).w = %s;\n", k * 4, R(d == RZ ? RZ : d + k));
+                    }
+                }
+            }
+        } else if (c->glsl && (c->stage == STAGE_COMPUTE || maxwell_gmem_map_all)) {
             // Compute (Vulkan): the guest heap is host memory across PCIe on a discrete GPU, and a shader storing to
             // it in a loop crawls (the little chain chomps in Madam MeowMeow's house: ~4 ms a dispatch, ~0.07 ms without
             // the heap stores). The dispatch's storage buffers are copied to a device-local buffer (gfast_, address
@@ -2875,7 +2924,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (maxwell_cb_window && (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT))
         info->cbwin_mask = info->cbuf_dynamic & info->cbuf_mask & 0x1FFF8u;  // (the game's: 3..16)
     glsl_rewrite(c, &body, c->body.buf ? c->body.buf : "");
-    if (info->uses_gmem && (info->cbuf_mask & (1u << GMEM_BUFFER_INDEX))) fail(c, "cbuf %d clashes with gmem", GMEM_BUFFER_INDEX);
+    if (info->uses_gmem && !info->uses_gmem_bda && (info->cbuf_mask & (1u << GMEM_BUFFER_INDEX))) fail(c, "cbuf %d clashes with gmem", GMEM_BUFFER_INDEX);
     if (info->cbuf_mask >> 18) fail(c, "cbuf index out of range");
     for (int i = 0; i < info->ntex; i++)
         if (info->tex[i].shadow && info->tex[i].type == TEXTYPE_3D) fail(c, "3d shadow texture");
@@ -2884,6 +2933,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     Str s = {0};
     sp(&s, "#version 460\n");
     if (!maxwell_no_int64) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
+    if (info->uses_gmem_bda)
+        sp(&s, "#extension GL_EXT_buffer_reference : require\n"
+               "#extension GL_EXT_buffer_reference_uvec2 : require\n");
     if (c->key && (c->key->perf & MW_PERF_NMINMAX)) sp(&s, "#extension GL_EXT_spirv_intrinsics : require\n");
     sp(&s, "%s", glsl_prelude);
     if (maxwell_no_int64) sp(&s, "%s", glsl_int32_helpers);
@@ -2929,39 +2981,47 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             sp(&s, "#define cbrw%d(off) cbw%d(min((off) >> 4, %uu))[((off) >> 2) & 3u]\n", i, i, n - 1);
         }
     }
-    if (info->uses_gmem)
-        sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
+    if (info->uses_gmem_bda) {
+        sp(&s, "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GMemBda { uint w; };\n",
            c->uses_gmem_store ? "" : "readonly ");
-    if (info->uses_gmem_map) {  // (compute) the dispatch's storage buffers, device-local: gmap[i] = heap offset, size, word
         sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX + 1);
-        sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
-           c->uses_gmem_store ? "" : "readonly ");
-        if (maxwell_gmem_map_all) {  // (Android's copy mode: the tables are sorted by address and grew with the ranges
-                                   // learned from misses - a binary search: the lighting reads the light list in its
-                                   // inner loop, every read through here)
-            sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"  // (the entry last found: the next read nearly always hits it - the
-                                                        // lighting's loop over the light list; the copy mode's lit pass ran
-                                                        // ~9x slower per pixel than Turnip's, every read searching the table)
-                   "uint gfind(uint g) { uint o = g - gc_.x; if (o < gc_.y) return gc_.z + (o >> 2); ");
-            // Qualcomm's compiler rejects BOTW's large compute shader with the binary-search loop (-13).
-            // Both searches resolve the same disjoint GMap ranges; retain the last-hit cache for repeated loads.
-            if (key && key->gmem_linear_lookup)
-                sp(&s, "for (uint i = 0u; i < gmap[%d].x; i++) { uvec4 e = gmap[i]; o = g - e.x; "
-                       "if (g >= e.x && o < e.y) { gc_ = e.xyz; return e.z + (o >> 2); } } return 0xFFFFFFFFu; }\n", GMAP_MAX);
-            else sp(&s,
-                   "uint lo = 0u, hi = gmap[%d].x; while (lo < hi) { uint m = (lo + hi) >> 1; "
-                   "if (gmap[m].x <= g) lo = m + 1u; else hi = m; } if (lo == 0u) return 0xFFFFFFFFu; uvec4 e = gmap[lo - 1u]; "
-                   "o = g - e.x; if (o >= e.y) return 0xFFFFFFFFu; gc_ = e.xyz; return e.z + (o >> 2); }\n", GMAP_MAX);
-        } else  // (the entry last found first, as above: a single-invocation loop storing word by word searched the
-                // table for every word - TOTK's list clears, 1.5 ms of the GPU's frame)
-        sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"
-               "uint gfind(uint g) { uint o = g - gc_.x; if (o < gc_.y) return gc_.z + (o >> 2); "
-               "uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uvec4 e = gmap[i]; o = g - e.x; "
-               "if (g >= e.x && o < e.y) { gc_ = e.xyz; return e.z + (o >> 2); } } return 0xFFFFFFFFu; }\n", GMAP_MAX);
-        if (GMISS_ON(stage)) {
-            sp(&s, "layout(std430, set = %d, binding = %d) buffer GMiss { uint w[]; } gmiss_;\n", set, GMISS_BUFFER_INDEX);
-            sp(&s, "uint gmiss(%s ga) { uint k = atomicAdd(gmiss_.w[0], 1u); if (k < 64u) gmiss_.w[1u + k] = uint(ga); "
-                   "return 0u; }\n", maxwell_no_int64 ? "uint" : "uint64_t");
+        sp(&s, "GMemBda gptr_(uint ga) { uint c_; uint lo_ = uaddCarry(gmap[0].x, ga & ~3u, c_); "
+               "return GMemBda(uvec2(lo_, gmap[0].y + c_)); }\n");
+    } else {
+        if (info->uses_gmem)
+            sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
+               c->uses_gmem_store ? "" : "readonly ");
+        if (info->uses_gmem_map) {  // (compute) the dispatch's storage buffers, device-local: gmap[i] = heap offset, size, word
+            sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX + 1);
+            sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
+               c->uses_gmem_store ? "" : "readonly ");
+            if (maxwell_gmem_map_all) {  // (Android's copy mode: the tables are sorted by address and grew with the ranges
+                                       // learned from misses - a binary search: the lighting reads the light list in its
+                                       // inner loop, every read through here)
+                sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"  // (the entry last found: the next read nearly always hits it - the
+                                                            // lighting's loop over the light list; the copy mode's lit pass ran
+                                                            // ~9x slower per pixel than Turnip's, every read searching the table)
+                       "uint gfind(uint g) { uint o = g - gc_.x; if (o < gc_.y) return gc_.z + (o >> 2); ");
+                // Qualcomm's compiler rejects BOTW's large compute shader with the binary-search loop (-13).
+                // Both searches resolve the same disjoint GMap ranges; retain the last-hit cache for repeated loads.
+                if (key && key->gmem_linear_lookup)
+                    sp(&s, "for (uint i = 0u; i < gmap[%d].x; i++) { uvec4 e = gmap[i]; o = g - e.x; "
+                           "if (g >= e.x && o < e.y) { gc_ = e.xyz; return e.z + (o >> 2); } } return 0xFFFFFFFFu; }\n", GMAP_MAX);
+                else sp(&s,
+                       "uint lo = 0u, hi = gmap[%d].x; while (lo < hi) { uint m = (lo + hi) >> 1; "
+                       "if (gmap[m].x <= g) lo = m + 1u; else hi = m; } if (lo == 0u) return 0xFFFFFFFFu; uvec4 e = gmap[lo - 1u]; "
+                       "o = g - e.x; if (o >= e.y) return 0xFFFFFFFFu; gc_ = e.xyz; return e.z + (o >> 2); }\n", GMAP_MAX);
+            } else  // (the entry last found first, as above: a single-invocation loop storing word by word searched the
+                    // table for every word - TOTK's list clears, 1.5 ms of the GPU's frame)
+            sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"
+                   "uint gfind(uint g) { uint o = g - gc_.x; if (o < gc_.y) return gc_.z + (o >> 2); "
+                   "uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uvec4 e = gmap[i]; o = g - e.x; "
+                   "if (g >= e.x && o < e.y) { gc_ = e.xyz; return e.z + (o >> 2); } } return 0xFFFFFFFFu; }\n", GMAP_MAX);
+            if (GMISS_ON(stage)) {
+                sp(&s, "layout(std430, set = %d, binding = %d) buffer GMiss { uint w[]; } gmiss_;\n", set, GMISS_BUFFER_INDEX);
+                sp(&s, "uint gmiss(%s ga) { uint k = atomicAdd(gmiss_.w[0], 1u); if (k < 64u) gmiss_.w[1u + k] = uint(ga); "
+                       "return 0u; }\n", maxwell_no_int64 ? "uint" : "uint64_t");
+            }
         }
     }
     if (c->uses_rscale) {  // (vertex shaders too: texel fetches from scaled targets)

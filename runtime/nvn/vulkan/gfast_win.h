@@ -153,3 +153,23 @@ static inline int gfast_copy_build(const GfastCopyRange *ranges, int m, uint64_t
     if (out_bytes) *out_bytes = off;
     return m;
 }
+
+// Decide whether direct VK_KHR_buffer_device_address compute heap access should be enabled.
+// Active by default on placed-heap GPUs with bda=1 whose maxStorageBufferRange < guest_heap_size
+// (e.g. Adreno 750's 128 MB limit), unless explicitly disabled via LARECOMP_VK_CS_BDA=0.
+static inline bool gmem_cs_bda_want(bool bda_cap, uint64_t heap_size, uint64_t max_sbuf_range, const char *env) {
+    if (!bda_cap || !heap_size || heap_size <= max_sbuf_range) return false;
+    if (env && *env && env[0] == '0' && env[1] == '\0') return false;
+    return true;
+}
+
+// Compute 4-byte-aligned BDA word address for guest offset `ga` with strict heap bounds clamping.
+// Returns false if out of bounds (caller must emit 0 on read and skip on write).
+static inline bool gmem_cs_bda_addr(uint64_t bda_base, uint64_t heap_size, uint64_t ga,
+                                    uint32_t nbytes, uint64_t *out_addr) {
+    if (!bda_base || !heap_size || nbytes == 0u) return false;
+    uint64_t aligned_ga = ga & ~3ull;
+    if (ga >= heap_size || nbytes > heap_size - ga || aligned_ga + 4ull > heap_size) return false;
+    if (out_addr) *out_addr = bda_base + aligned_ga;
+    return true;
+}

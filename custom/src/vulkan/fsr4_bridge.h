@@ -193,6 +193,58 @@ void        fsr4_npu_ahb_layout(uint32_t out_w, uint32_t out_h,
                                 uint32_t *out_slot_stride, uint32_t *out_ahb_bytes);
 int         fsr4_read_soc_temp_c(void);
 
+// Non-blocking 2-slot ping-pong async NPU ring selector (pure C, host unit-testable).
+// Eliminates the 6-7 ms render-thread stall waiting on slot_prev when HTP/GPU is still in flight:
+//   - disp_slot: newest completed unconsumed slot (seq > last_disp_seq), or -1 if none ready yet
+//   - write_slot: free slot for prepass(N) (never busy), or -1 only when BOTH slots are in flight
+//   - wait_slot: when write_slot < 0, oldest in-flight slot to wait on so latency stays bounded
+typedef struct Fsr4AsyncSlotState {
+    bool     submitted[2];
+    bool     done[2];
+    bool     meta_valid[2];
+    uint32_t seq[2];
+    uint32_t last_disp_seq;
+} Fsr4AsyncSlotState;
+
+typedef struct Fsr4AsyncSlotPick {
+    int disp_slot;
+    int write_slot;
+    int wait_slot;
+} Fsr4AsyncSlotPick;
+
+static inline Fsr4AsyncSlotPick fsr4_npu_pick_slots(const Fsr4AsyncSlotState *st) {
+    Fsr4AsyncSlotPick p = { -1, -1, -1 };
+    if (!st) return p;
+
+    // 1. Pick the newest completed, valid, unconsumed slot (strictly monotonic frame order).
+    for (int s = 0; s < 2; s++) {
+        if (!st->submitted[s] || !st->done[s] || !st->meta_valid[s]) continue;
+        if ((int32_t)(st->seq[s] - st->last_disp_seq) <= 0) continue;
+        if (p.disp_slot < 0 || (int32_t)(st->seq[s] - st->seq[p.disp_slot]) > 0) {
+            p.disp_slot = s;
+        }
+    }
+
+    // 2. Pick a free slot for prepass(N) without blocking. Prefer a slot distinct from disp_slot
+    //    so K1/K2 and prepass(N) don't even contend on the same AHB buffer when both are idle.
+    for (int pass = 0; pass < 2 && p.write_slot < 0; pass++) {
+        for (int s = 0; s < 2; s++) {
+            bool is_free = !st->submitted[s] || st->done[s];
+            if (!is_free) continue;
+            if (pass == 0 && s == p.disp_slot) continue;
+            p.write_slot = s;
+            break;
+        }
+    }
+
+    // 3. Only if BOTH slots are simultaneously in flight, wait on the oldest one.
+    if (p.write_slot < 0) {
+        if ((int32_t)(st->seq[0] - st->seq[1]) <= 0) p.wait_slot = 0;
+        else p.wait_slot = 1;
+    }
+    return p;
+}
+
 // Vulkan render-thread hooks (guarded so pure-C callers without vk.h stay clean)
 #ifdef FSR4_BRIDGE_VULKAN
 struct NvnTexture;

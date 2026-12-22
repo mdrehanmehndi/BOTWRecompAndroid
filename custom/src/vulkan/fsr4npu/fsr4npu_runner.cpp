@@ -140,6 +140,8 @@ struct RunnerState {
     bool is_idle_released = false;
     VkImageLayout out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageLayout cas_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    TexBackend *last_final_tex = nullptr;
+    VkImageView last_final_view = VK_NULL_HANDLE;
     bool cas_failed = false;
 
     bool logged_init = false;
@@ -505,6 +507,8 @@ static void destroy_all(void) {
     g_r.out_w = g_r.out_h = 0;
     g_r.out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     g_r.cas_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_r.last_final_tex = nullptr;
+    g_r.last_final_view = VK_NULL_HANDLE;
     if (g_vk.dev) {
         if (g_r.cas_pipe) vkDestroyPipeline(g_vk.dev, g_r.cas_pipe, nullptr);
         if (g_r.cas_pl) vkDestroyPipelineLayout(g_vk.dev, g_r.cas_pl, nullptr);
@@ -627,7 +631,10 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
         }
         g_r.out_layout = VK_IMAGE_LAYOUT_GENERAL;
     }
-    if (g_r.out_layout != VK_IMAGE_LAYOUT_GENERAL) {
+    const bool will_reuse_out = g_r.last_final_tex && g_r.last_final_view &&
+                                wl_fsr412_lite_is_npu_ready(g_r.lite) &&
+                                !wl_fsr412_lite_has_ready_slot(g_r.lite);
+    if (!will_reuse_out && g_r.out_layout != VK_IMAGE_LAYOUT_GENERAL) {
         img_barrier(cb, g_r.out_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
                     g_r.out_layout, VK_IMAGE_LAYOUT_GENERAL,
                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -714,7 +721,7 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     fd.motion = {(uint64_t)(uintptr_t)p->mv_img->image, (uint64_t)(uintptr_t)v_mv,
                  (uint32_t)p->mv_img->format, VK_IMAGE_LAYOUT_GENERAL, p->mv_img->width, p->mv_img->height, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
     fd.output = {(uint64_t)(uintptr_t)g_r.out_img.image, (uint64_t)(uintptr_t)v_out,
-                 VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_LAYOUT_GENERAL, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+                 VK_FORMAT_R16G16B16A16_SFLOAT, (uint32_t)g_r.out_layout, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
 
     if (p->prof_qp) {
         wl_fsr412_lite_set_prof_query(g_r.lite, p->prof_qp,
@@ -756,7 +763,19 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
                         ? (p->sharpness > 1.0f ? 1.0f : p->sharpness)
                         : 0.0f;
     bool cas_ran = false;
-    if (sharp > 0.0f && build_cas_pipe()) {
+    const bool reused_out = (wl_fsr412_lite_last_reused(g_r.lite) != 0) &&
+                            g_r.last_final_tex && g_r.last_final_view;
+    if (reused_out) {
+        final_tex = g_r.last_final_tex;
+        final_view = g_r.last_final_view;
+        if (final_tex == &g_r.out_img && g_r.out_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            img_barrier(cb, g_r.out_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        g_r.out_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            g_r.out_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+    } else if (sharp > 0.0f && build_cas_pipe()) {
         if (!g_r.cas_img.image || g_r.cas_img.width != ow || g_r.cas_img.height != oh) {
             free_tex(&g_r.cas_img);
             if (make_tex(&g_r.cas_img, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -769,9 +788,10 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
             if (p->prof_qp) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p->prof_qp, p->prof_q_cas_s);
             VkImageMemoryBarrier bs[2] = {};
             bs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            bs[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            bs[0].srcAccessMask = (g_r.out_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                                      ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_SHADER_WRITE_BIT;
             bs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            bs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            bs[0].oldLayout = g_r.out_layout;
             bs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
             bs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -787,7 +807,9 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
             bs[1].image = g_r.cas_img.image;
             bs[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VkPipelineStageFlags cas_src_s = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                ((g_r.cas_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u);
+                ((g_r.cas_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                  g_r.out_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                     ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u);
             vkCmdPipelineBarrier(cb, cas_src_s, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  0, 0, nullptr, 0, nullptr, 2, bs);
 
@@ -817,13 +839,15 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
             cas_ran = true;
         }
     }
-    if (!cas_ran) {
+    if (!cas_ran && !reused_out && g_r.out_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         img_barrier(cb, g_r.out_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    g_r.out_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         g_r.out_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+    g_r.last_final_tex = final_tex;
+    g_r.last_final_view = final_view;
 
     if (used_npu ? !g_r.logged_active_npu : !g_r.logged_active_gpu) {
         if (used_npu) g_r.logged_active_npu = true;

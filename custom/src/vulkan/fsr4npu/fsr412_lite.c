@@ -255,6 +255,10 @@ struct WlFsr412Lite {
     uint32_t npu_q_tail;
     int npu_slot_submitted[2];
     int npu_slot_done[2];
+    uint32_t npu_slot_seq[2];
+    uint32_t npu_last_disp_seq;
+    int npu_last_reused;
+    int npu_has_valid_out;
     uint32_t npu_frame_idx;
     uint32_t last_htp_us;
     uint32_t last_cpu_wait_us;
@@ -1198,6 +1202,9 @@ void wl_fsr412_lite_reset(WlFsr412Lite *c) {
     c->have_prev_j = 0;
     c->npu_slot_meta_valid[0] = 0;
     c->npu_slot_meta_valid[1] = 0;
+    c->npu_last_disp_seq = 0;
+    c->npu_last_reused = 0;
+    c->npu_has_valid_out = 0;
 }
 
 void wl_fsr412_lite_release_sync_events(WlFsr412Lite *c) {
@@ -1719,23 +1726,25 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         wrote_out = 1;
         if (out_used_npu) *out_used_npu = 1;
     } else if (active_npu) {
-        // ---- FSR 4.1.2 Lite INT8 NPU (ASYNC / ZERO-COPY AHB) ----
+        // ---- FSR 4.1.2 Lite INT8 NPU (ASYNC / ZERO-COPY AHB, NON-BLOCKING 2-SLOT RING) ----
         // Note: Turnip over KGSL emulates VK_KHR_timeline_semaphore via a single global mutex
         // (see exec.c:209), causing vkQueueSubmit2 to stall until GPU completion; and host-set
         // vkCmdWaitEvents stalls Turnip queues (DM_VK_FSR4_EVENTS). Instead, the caller flushes
-        // s->main immediately after prepass(N) + retire_buf(N) so HTP overlaps with 2D HUD work.
+        // s->main immediately after prepass(N) + retire_buf(N) so HTP overlaps with 2D HUD work,
+        // and fsr4_npu_pick_slots() NEVER blocks waiting on slot_prev if the other slot is free!
         int cur = (int)(c->npu_frame_idx & 1u);
         int prev = cur ^ 1;
         uint32_t seq = ++c->npu_frame_idx;
+        c->npu_last_reused = 0;
 
         int use_gpu_event_async = (vk->CmdWaitEvents && vk->CmdResetEvent && vk->SetEvent &&
-                                   c->ev_async_done[0] && c->ev_async_done[1] && getenv("DM_VK_FSR4_EVENTS"));   // (off unless DM_VK_FSR4_EVENTS: the GPU waiting in the queue on an event the NPU worker sets hangs the Turnip/Adreno 830 queue; the recording thread waits for the NPU's result instead)
+                                   c->ev_async_done[0] && c->ev_async_done[1] && getenv("DM_VK_FSR4_EVENTS"));
+        int disp_slot = -1;
+        int write_slot = cur;
         int prev_ready = 0;
         struct timespec cw0, cw1;
         clock_gettime(CLOCK_MONOTONIC, &cw0);
         if (use_gpu_event_async) {
-            // Only wait on `cur` (Frame N-2, 2 frames ago!) if still in flight so we never overwrite AHB[cur]
-            // while HTP is reading it. In steady state Frame N-2 finished >20ms ago -> 0.00 ms CPU stall!
             if (c->npu_slot_submitted[cur]) {
                 pthread_mutex_lock(&c->npu_mu);
                 if (!c->npu_slot_done[cur] && !c->npu_stop) {
@@ -1749,18 +1758,38 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
                 }
                 pthread_mutex_unlock(&c->npu_mu);
             }
-            prev_ready = (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]);
-        } else if (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]) {
-            pthread_mutex_lock(&c->npu_mu);
-            struct timespec dl;
-            clock_gettime(CLOCK_REALTIME, &dl);
-            dl.tv_nsec += 200000000L;
-            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-            while (!c->npu_slot_done[prev] && !c->npu_stop) {
-                if (pthread_cond_timedwait(&c->npu_done_cv, &c->npu_mu, &dl) == ETIMEDOUT) break;
+            if (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]) {
+                disp_slot = prev;
+                prev_ready = 1;
             }
-            prev_ready = c->npu_slot_done[prev];
+        } else {
+            pthread_mutex_lock(&c->npu_mu);
+            Fsr4AsyncSlotState ss = {
+                .submitted = { c->npu_slot_submitted[0] != 0, c->npu_slot_submitted[1] != 0 },
+                .done = { c->npu_slot_done[0] != 0, c->npu_slot_done[1] != 0 },
+                .meta_valid = { c->npu_slot_meta_valid[0] != 0, c->npu_slot_meta_valid[1] != 0 },
+                .seq = { c->npu_slot_seq[0], c->npu_slot_seq[1] },
+                .last_disp_seq = c->npu_last_disp_seq,
+            };
+            Fsr4AsyncSlotPick pk = fsr4_npu_pick_slots(&ss);
+            if (pk.write_slot < 0 && pk.wait_slot >= 0) {
+                // Both AHB slots are simultaneously in flight: wait ONLY on the oldest slot.
+                int ws = pk.wait_slot;
+                struct timespec dl;
+                clock_gettime(CLOCK_REALTIME, &dl);
+                dl.tv_nsec += 200000000L;
+                if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+                while (!c->npu_slot_done[ws] && !c->npu_stop) {
+                    if (pthread_cond_timedwait(&c->npu_done_cv, &c->npu_mu, &dl) == ETIMEDOUT) break;
+                }
+                ss.done[0] = c->npu_slot_done[0] != 0;
+                ss.done[1] = c->npu_slot_done[1] != 0;
+                pk = fsr4_npu_pick_slots(&ss);
+            }
             pthread_mutex_unlock(&c->npu_mu);
+            disp_slot = pk.disp_slot;
+            write_slot = (pk.write_slot >= 0) ? pk.write_slot : cur;
+            prev_ready = (disp_slot >= 0);
         }
         clock_gettime(CLOCK_MONOTONIC, &cw1);
         uint64_t cw_us = (uint64_t)(((int64_t)cw1.tv_sec - (int64_t)cw0.tv_sec) * 1000000LL +
@@ -1768,14 +1797,14 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         c->last_cpu_wait_us = (uint32_t)cw_us;
         c->diag_cpu_wait_us += cw_us;
 
-        // 1. Run K1/K2 on prev slot's HTP output (GPU waits on ev_async_done[prev] — ZERO CPU freeze!)
-        if (prev_ready && c->npu_color_copy[prev].view) {
+        // 1. Run K1/K2 on the newest completed unconsumed slot (zero CPU wait, strictly monotonic!).
+        if (prev_ready && c->npu_color_copy[disp_slot].view) {
             uint32_t pslot = c->slot_idx;
             c->slot_idx = (c->slot_idx + 1u) % L4_SLOTS;
             uint8_t *pub = c->ubo.mapped + (VkDeviceSize)(pslot * L4_PASSES) * c->ubo_stride;
-            memcpy(pub + 10u * c->ubo_stride, &c->npu_prev_c[prev], sizeof(L4OptConsts));
-            l4_write_sets(c, pslot, c->npu_scratch_buf[prev], vcol, vdep, vmv, c_lay, d_lay, m_lay, vout_target,
-                          c->npu_color_copy[prev].view, VK_IMAGE_LAYOUT_GENERAL, (1u << 10));
+            memcpy(pub + 10u * c->ubo_stride, &c->npu_prev_c[disp_slot], sizeof(L4OptConsts));
+            l4_write_sets(c, pslot, c->npu_scratch_buf[disp_slot], vcol, vdep, vmv, c_lay, d_lay, m_lay, vout_target,
+                          c->npu_color_copy[disp_slot].view, VK_IMAGE_LAYOUT_GENERAL, (1u << 10));
 
             if (use_gpu_event_async) {
                 wl_gpu_timer_pause(&c->timer, vk, cb, tslot);
@@ -1784,37 +1813,39 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
                     VK_ACCESS_HOST_WRITE_BIT,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
                 };
-                vk->CmdWaitEvents(cb, 1u, &c->ev_async_done[prev],
+                vk->CmdWaitEvents(cb, 1u, &c->ev_async_done[disp_slot],
                                   VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                   1u, &mb_async, 0u, NULL, 0u, NULL);
                 wl_gpu_timer_resume(&c->timer, vk, cb, tslot);
             } else {
-                // HTP already wrote padded S8 into npu_scratch_buf[prev]+16687104 — run K1 + K2 directly!
+                // HTP already wrote padded S8 into npu_scratch_buf[disp_slot]+out_offset — run K1 + K2 directly!
                 l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
             }
             l4_prof_ts(c, cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->prof_q_post_s);
-            l4_run_pass(c, cb, c->pipe[10], 10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 0);
-            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 1);
+            l4_run_pass(c, cb, c->pipe[10], 10u, pslot, c->npu_slot_rw[disp_slot], c->npu_slot_rh[disp_slot], 0);
+            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot, c->npu_slot_rw[disp_slot], c->npu_slot_rh[disp_slot], 1);
             l4_prof_ts(c, cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->prof_q_post_e);
+            c->npu_last_disp_seq = c->npu_slot_seq[disp_slot];
+            c->npu_has_valid_out = 1;
             wrote_out = 1;
         }
 
-        // Reset ev_async_done[cur] on the GPU strictly BEFORE prepass + retire_buf write so the worker
-        // cannot possibly signal ev_async_done[cur] before the GPU has reset it!
+        // Reset ev_async_done[write_slot] on the GPU strictly BEFORE prepass + retire_buf write.
         if (use_gpu_event_async) {
-            vk->CmdResetEvent(cb, c->ev_async_done[cur], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk->CmdResetEvent(cb, c->ev_async_done[write_slot], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
 
-        // 2. Run prepass(N) directly into npu_scratch_buf[cur]+0 (NO 0001.spv, NO pack!) + save color_copy[cur]
+        // 2. Run prepass(N) directly into npu_scratch_buf[write_slot]+0 (NO 0001.spv, NO pack!) + save color_copy[write_slot]
         uint32_t pre_mask = (run_spd ? (1u << 0) : 0u) | (1u << 1);
-        l4_write_sets(c, slot, c->npu_scratch_buf[cur], vcol, vdep, vmv, c_lay, d_lay, m_lay, vout_target,
+        l4_write_sets(c, slot, c->npu_scratch_buf[write_slot], vcol, vdep, vmv, c_lay, d_lay, m_lay, vout_target,
                       vcol, c_lay, pre_mask);
         if (wrote_out) {
+            // Cover TRANSFER_WRITE too in case write_slot == disp_slot and CmdCopyImage overwrites color_copy[disp_slot].
             l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         }
         l4_prof_ts(c, cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->prof_q_pre_s);
         if (run_spd) l4_run_pass(c, cb, c->pipe[0], 0u, slot, rw, rh, 0);
@@ -1822,13 +1853,13 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
 
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        vk->CmdFillBuffer(cb, c->npu_retire_buf.buf, (VkDeviceSize)cur * 4u, 4u, seq);
+        vk->CmdFillBuffer(cb, c->npu_retire_buf.buf, (VkDeviceSize)write_slot * 4u, 4u, seq);
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
 
         // Save frame N's native color for next frame's K1/K2 (stay in GENERAL if caller is GENERAL!)
-        l4_ensure_color_copy(c, cb, cur, color_fmt, rw, rh);
-        if (c->npu_color_copy[cur].img) {
+        l4_ensure_color_copy(c, cb, write_slot, color_fmt, rw, rh);
+        if (c->npu_color_copy[write_slot].img) {
             VkImageCopy ic = {
                 .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                 .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -1836,14 +1867,14 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
             };
             if (c_lay == VK_IMAGE_LAYOUT_GENERAL) {
                 vk->CmdCopyImage(cb, color_img, VK_IMAGE_LAYOUT_GENERAL,
-                                 c->npu_color_copy[cur].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+                                 c->npu_color_copy[write_slot].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
             } else {
                 l4_img_bar_asp(vk, cb, color_img, VK_IMAGE_ASPECT_COLOR_BIT,
                                c_lay, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
                 vk->CmdCopyImage(cb, color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                 c->npu_color_copy[cur].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+                                 c->npu_color_copy[write_slot].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
                 l4_img_bar_asp(vk, cb, color_img, VK_IMAGE_ASPECT_COLOR_BIT,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c_lay,
                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1851,17 +1882,18 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
             }
         }
         l4_prof_ts(c, cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->prof_q_pre_e);
-        c->npu_prev_c[cur] = k;
-        c->npu_slot_rw[cur] = rw;
-        c->npu_slot_rh[cur] = rh;
-        c->npu_slot_meta_valid[cur] = 1;
+        c->npu_prev_c[write_slot] = k;
+        c->npu_slot_rw[write_slot] = rw;
+        c->npu_slot_rh[write_slot] = rh;
+        c->npu_slot_meta_valid[write_slot] = 1;
 
         pthread_mutex_lock(&c->npu_mu);
-        c->npu_slot_submitted[cur] = 1;
-        c->npu_slot_done[cur] = 0;
+        c->npu_slot_submitted[write_slot] = 1;
+        c->npu_slot_done[write_slot] = 0;
+        c->npu_slot_seq[write_slot] = seq;
         {
             uint32_t qi = c->npu_q_tail & 3u;
-            c->npu_q_slot[qi] = cur;
+            c->npu_q_slot[qi] = write_slot;
             c->npu_q_sync[qi] = 0;
             c->npu_q_seq[qi] = seq;
             c->npu_q_tail++;
@@ -1870,18 +1902,25 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         pthread_mutex_unlock(&c->npu_mu);
 
         if (!wrote_out) {
-            // Warmup frame 0: finish pass0_post + passes 3..9 + K1 + K2 on GPU into a separate scratch
-            // (use c->scratch.buf so we never race with HTP reading npu_scratch_buf[cur]!)
-            uint32_t wslot = c->slot_idx;
-            c->slot_idx = (c->slot_idx + 1u) % L4_SLOTS;
-            uint8_t *wub = c->ubo.mapped + (VkDeviceSize)(wslot * L4_PASSES) * c->ubo_stride;
-            memcpy(wub + 1u * c->ubo_stride, &k, sizeof k);
-            memcpy(wub + 10u * c->ubo_stride, &k, sizeof k);
-            l4_write_sets(c, wslot, c->scratch.buf, vcol, vdep, vmv, c_lay, d_lay, m_lay, vout_target,
-                          vcol, c_lay, ~0u & ~1u);
-            for (uint32_t p = 1u; p <= 10u; p++) l4_run_pass(c, cb, c->pipe[p], p, wslot, rw, rh, 1);
-            l4_run_pass(c, cb, c->pipe_k2, 10u, wslot, rw, rh, 1);
-            wrote_out = 1;
+            if (c->npu_has_valid_out && !use_gpu_event_async) {
+                // Fast frame while previous HTP slot is still in flight: reuse latest completed output
+                // with zero blocking stall, zero tearing, and bounded 1-frame latency!
+                c->npu_last_reused = 1;
+            } else {
+                // Warmup frame 0: finish pass0_post + passes 3..9 + K1 + K2 on GPU into a separate scratch
+                // (use c->scratch.buf so we never race with HTP reading npu_scratch_buf[write_slot]!)
+                uint32_t wslot = c->slot_idx;
+                c->slot_idx = (c->slot_idx + 1u) % L4_SLOTS;
+                uint8_t *wub = c->ubo.mapped + (VkDeviceSize)(wslot * L4_PASSES) * c->ubo_stride;
+                memcpy(wub + 1u * c->ubo_stride, &k, sizeof k);
+                memcpy(wub + 10u * c->ubo_stride, &k, sizeof k);
+                l4_write_sets(c, wslot, c->scratch.buf, vcol, vdep, vmv, c_lay, d_lay, m_lay, vout_target,
+                              vcol, c_lay, ~0u & ~1u);
+                for (uint32_t p = 1u; p <= 10u; p++) l4_run_pass(c, cb, c->pipe[p], p, wslot, rw, rh, 1);
+                l4_run_pass(c, cb, c->pipe_k2, 10u, wslot, rw, rh, 1);
+                c->npu_has_valid_out = 1;
+                wrote_out = 1;
+            }
         }
         if (out_used_npu) *out_used_npu = 1;
     } else {
@@ -2114,6 +2153,28 @@ const char *wl_fsr412_lite_power_mode(const WlFsr412Lite *c) {
 
 uint32_t wl_fsr412_lite_last_wait_us(const WlFsr412Lite *c) {
     return c ? c->last_cpu_wait_us : 0u;
+}
+
+int wl_fsr412_lite_last_reused(const WlFsr412Lite *c) {
+    return c ? c->npu_last_reused : 0;
+}
+
+int wl_fsr412_lite_has_ready_slot(const WlFsr412Lite *c) {
+    if (!c || !c->npu_has_valid_out) return 1;
+    if (!c->npu_vk_bound) return 1;
+    int ready = 0;
+    pthread_mutex_lock((pthread_mutex_t *)&c->npu_mu);
+    Fsr4AsyncSlotState ss = {
+        .submitted = { c->npu_slot_submitted[0] != 0, c->npu_slot_submitted[1] != 0 },
+        .done = { c->npu_slot_done[0] != 0, c->npu_slot_done[1] != 0 },
+        .meta_valid = { c->npu_slot_meta_valid[0] != 0, c->npu_slot_meta_valid[1] != 0 },
+        .seq = { c->npu_slot_seq[0], c->npu_slot_seq[1] },
+        .last_disp_seq = c->npu_last_disp_seq,
+    };
+    Fsr4AsyncSlotPick pk = fsr4_npu_pick_slots(&ss);
+    ready = (pk.disp_slot >= 0) ? 1 : 0;
+    pthread_mutex_unlock((pthread_mutex_t *)&c->npu_mu);
+    return ready;
 }
 
 uint64_t wl_fsr412_lite_exec_errs(const WlFsr412Lite *c) {

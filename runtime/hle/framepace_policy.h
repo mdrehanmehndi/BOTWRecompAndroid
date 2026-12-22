@@ -34,3 +34,19 @@ static inline float framepace_effective_step(bool is_120_mode, bool on_grid,
     float step = (is_120_mode && on_grid && grid_step < real_step * 0.65f) ? real_step : grid_step;
     return step < 0.1f ? 0.1f : step > 1.5f ? 1.5f : step;
 }
+
+// Detect non-gameplay loading/transition screens so high refresh modes (e.g. 120 Hz) do not
+// spin at 116-118 FPS and pre-heat the SoC before gameplay begins.
+static inline bool framepace_is_loading_screen(uint64_t now_frame, uint64_t scene_frame,
+                                               bool on_title, bool in_menu_flag,
+                                               bool loading_tip_active, bool in_event_flag) {
+    if (on_title || in_menu_flag || in_event_flag) return false;
+    if (loading_tip_active) return true;
+    if (scene_frame == 0u) return now_frame > 30u;
+    return (now_frame > scene_frame) && (now_frame - scene_frame >= 10u);
+}
+
+static inline int framepace_apply_loading_cap(int fps, int cap_fps, bool is_loading) {
+    if (!is_loading || cap_fps <= 0) return fps;
+    return (fps == 0 || fps > cap_fps) ? cap_fps : fps;
+}

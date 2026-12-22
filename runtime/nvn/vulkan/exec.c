@@ -4557,6 +4557,7 @@ static void translate_program(void *arg) {
 #ifdef __ANDROID__
     maxwell_no_int64 = (vs_tf & MW_TF_NO_INT64) != 0;
     maxwell_gmem_map_all = gcopy_mode || gwin_mode;
+    maxwell_cs_bda = false;
     maxwell_gmem_miss_log = gmem_miss_log_on();
     if (getenv("LARECOMP_GMISS_STAGES"))  // (a test: which stages log misses - 1 vertex, 2 fragment, 32 compute)
         maxwell_gmem_miss_stages = (unsigned)strtoul(getenv("LARECOMP_GMISS_STAGES"), NULL, 0);
@@ -7410,7 +7411,12 @@ static VkBuffer gmem_buf;
 static VkDeviceMemory gmem_mem;
 static uint64_t gmem_size;
 #ifdef __ANDROID__
+static uint64_t gmem_bda_base;
 static _Atomic bool gmem_placed;  // (gmem_buf is the guest heap itself, usable as a uniform buffer: vk_heap_place)
+
+static inline bool gmem_cs_bda_active(void) {
+    return atomic_load_explicit(&gmem_placed, memory_order_acquire) && gmem_bda_base != 0;
+}
 
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
     static int on = -1;
@@ -7670,10 +7676,13 @@ bool vk_heap_place(uint64_t size) {
     }
     VkExternalMemoryBufferCreateInfo ebi = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
                                             .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+    bool want_bda = gmem_cs_bda_want(g_vk.bda, size, g_vk.props.limits.maxStorageBufferRange, getenv("LARECOMP_VK_CS_BDA"));
+    VkBufferUsageFlags heap_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (want_bda) heap_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = memfd ? &ebi : NULL, .size = size,
-                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};  // (ubo_direct)
+                             .usage = heap_usage};  // (ubo_direct + optional compute BDA)
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
     // The exported file's kind: opaque first, a dma-buf where the opaque one takes no host-visible coherent memory (the
@@ -7688,6 +7697,12 @@ bool vk_heap_place(uint64_t size) {
         ebi.handleTypes = ht;
         VkResult cr = vkCreateBuffer(g_vk.dev, &bi, NULL, &buf);
         if (cr != VK_SUCCESS) {
+            if (want_bda) {
+                LOG("[cs-bda] buffer creation with SHADER_DEVICE_ADDRESS failed (%d), retrying without BDA\n", cr);
+                want_bda = false;
+                bi.usage &= ~VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                continue;
+            }
             // Said, not silent: on the Mali-G720 / G78 / G68 the setting was on and the heap went back to CPU copies
             // with no line (#264 #277 #256 #268) - the buffer refused, the only quiet way out. The driver's limits
             // with it; an opaque file refused tries a dma-buf.
@@ -7759,9 +7774,27 @@ bool vk_heap_place(uint64_t size) {
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+    gmem_bda_base = 0;
+    if (want_bda) {
+        PFN_vkGetBufferDeviceAddress pfn_bda =
+            (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(g_vk.dev, "vkGetBufferDeviceAddress");
+        if (!pfn_bda)
+            pfn_bda = (PFN_vkGetBufferDeviceAddress)vkGetDeviceProcAddr(g_vk.dev, "vkGetBufferDeviceAddressKHR");
+        if (pfn_bda) {
+            VkBufferDeviceAddressInfo bdi = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf};
+            gmem_bda_base = (uint64_t)pfn_bda(g_vk.dev, &bdi);
+        }
+    }
     gmem_placed = true;
     gcopy_mode = false;
     gwin_mode = size > g_vk.props.limits.maxStorageBufferRange && !getenv("LARECOMP_VK_NO_GWIN");
+    LOG("[cs-bda] %s (bda_cap=%d heap=%lluMB max_sbuf=%lluMB base=%#llx env=%s)\n",
+        gmem_bda_base ? "ACTIVE: direct PhysicalStorageBuffer LDG/STG (zero gfast_buf copies)"
+                      : "OFF: gfast_win/gfast_buf fallback",
+        g_vk.bda ? 1 : 0, (unsigned long long)(size >> 20),
+        (unsigned long long)(g_vk.props.limits.maxStorageBufferRange >> 20),
+        (unsigned long long)gmem_bda_base,
+        getenv("LARECOMP_VK_CS_BDA") ? getenv("LARECOMP_VK_CS_BDA") : "auto");
     LOG("[vk] guest heap %llu MB is GPU memory (%s at %llx, memory type %d, flags 0x%x, storage range %llu MB)%s\n",
         (unsigned long long)(size >> 20), !memfd ? "placed" : ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "a dma-buf mapped" : "an exported file mapped", (unsigned long long)HEAP_BASE, type,
         (unsigned)mp.memoryTypes[type].propertyFlags,
@@ -10494,6 +10527,7 @@ static CsProg *compute_program_ex(NvnProgram *np, const ShaderKey *slk, bool war
 #ifdef __ANDROID__
     maxwell_no_int64 = !g_vk.shader_int64 || g_settings.shader_int32 || getenv("LARECOMP_VK_INT32") != NULL;
     maxwell_gmem_map_all = gcopy_mode || gwin_mode;
+    maxwell_cs_bda = gmem_cs_bda_active();
     maxwell_gmem_miss_log = gmem_miss_log_on();
     if (getenv("LARECOMP_GMISS_STAGES"))  // (a test: which stages log misses - 1 vertex, 2 fragment, 32 compute)
         maxwell_gmem_miss_stages = (unsigned)strtoul(getenv("LARECOMP_GMISS_STAGES"), NULL, 0);
@@ -10814,9 +10848,19 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         }
         LOG("\n");
     }
-    bool cs_snapped = false, gcopied = false;
+    bool cs_snapped = false, gcopied = false, cs_bda_used = false;
 #ifdef __ANDROID__
-    if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map)
+    if (cp->si->uses_gmem_bda && gmem_bda_base != 0) {
+        // Direct VK_KHR_buffer_device_address compute heap access: pass 64-bit guest-heap base in gmap[0].xy,
+        // skip gfast_buf copies, UBO rescue copies, and cs_snap entirely!
+        memset(gmap_tab, 0, sizeof gmap_tab);
+        gmap_tab[0] = (uint32_t)gmem_bda_base;
+        gmap_tab[1] = (uint32_t)(gmem_bda_base >> 32);
+        gfast_n = 0;
+        gfast_win = (VkDescriptorBufferInfo){0};
+        gc_size = 0;
+        cs_bda_used = true;
+    } else if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map)
         gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
     else if (cp->si->uses_gmem_map && cs_snap_wanted()) {
         if (dchain_after) { vk_barrier_compute_to_read(cb); dchain_after = false; }  // (the snapshot's copy-back follows earlier stores)
@@ -10826,8 +10870,13 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     int vfx_slot = -1;
 #ifdef __ANDROID__
     if (cp->si->uses_gmem_map) vfx_slot = vfx_proof_slot_for_frame(renderer_present_count());
+    if (cs_bda_used && vfx_slot >= 0) {
+        g_vfx_last_win_n = 1;
+        g_vfx_last_reason = 0;
+        if (g_vfx_proof[vfx_slot].active) g_vfx_proof[vfx_slot].gfast_win_ok++;
+    }
 #endif
-    if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb, vfx_slot);
+    if (cp->si->uses_gmem_map && !cs_bda_used && !cs_snapped && !gcopied) gfast_prepare(cb, vfx_slot);
 #ifdef __ANDROID__
     if (vfx_slot >= 0) {
         float cb10_2c = 0.0f;
@@ -10853,11 +10902,11 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
 #endif
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) {
 #ifdef __ANDROID__
-        bool gfast_handled = gfast_n > 0 || gfast_win.buffer != VK_NULL_HANDLE;
+        bool gfast_handled = cs_bda_used || gfast_n > 0 || gfast_win.buffer != VK_NULL_HANDLE;
 #endif
-        gfast_finish(cb);
+        if (!cs_bda_used) gfast_finish(cb);
 #ifdef __ANDROID__
-        if (!gfast_handled && (cp->si->uses_gmem_store || cs_writes_image(cp->si))) {
+        if (cs_bda_used || (!gfast_handled && (cp->si->uses_gmem_store || cs_writes_image(cp->si)))) {
             if (dchain_ok()) dchain_after = true;
             else vk_barrier_compute_to_read(cb);
         }
@@ -10874,6 +10923,8 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     stat_dispatches++;
 #ifdef __ANDROID__
     dchain = !gfast_n && vk_cmd() == cb && dchain_ok();
+#else
+    (void)cs_bda_used;
 #endif
     dchain_cb = cb;
 }

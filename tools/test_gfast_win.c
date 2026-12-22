@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include "nvn/vulkan/gfast_win.h"
+#include "hle/framepace_policy.h"
+#include "../custom/src/vulkan/fsr4_bridge.h"
 
 int main(void) {
     enum { GMAP_MAX = 32 };
@@ -125,6 +127,92 @@ int main(void) {
     assert(tab[GMAP_MAX * 4] == 2);
     assert(tab[4] == (uint32_t)(2600ull * MB) && tab[6] == (uint32_t)(65536ull >> 2));
     assert(bytes == 65536ull + 4096ull);
+
+    // 10. Fix 1 — non-blocking 2-slot async NPU ring selector (no stall when other slot is free, monotonic order).
+    {
+        // First frame (warmup): nothing submitted yet -> disp=-1, write=0, wait=-1.
+        Fsr4AsyncSlotState s0 = { .submitted = {false, false}, .done = {false, false}, .meta_valid = {false, false}, .seq = {0, 0}, .last_disp_seq = 0 };
+        Fsr4AsyncSlotPick p0 = fsr4_npu_pick_slots(&s0);
+        assert(p0.disp_slot == -1 && p0.write_slot == 0 && p0.wait_slot == -1);
+
+        // Slot 0 in flight, slot 1 free -> NEVER block on slot 0! Write frame N into slot 1 immediately.
+        Fsr4AsyncSlotState s1 = { .submitted = {true, false}, .done = {false, false}, .meta_valid = {true, false}, .seq = {1, 0}, .last_disp_seq = 0 };
+        Fsr4AsyncSlotPick p1 = fsr4_npu_pick_slots(&s1);
+        assert(p1.disp_slot == -1 && p1.write_slot == 1 && p1.wait_slot == -1);
+
+        // Slot 0 completed, slot 1 still in flight -> display slot 0, write slot 0 (distinct wait=-1).
+        Fsr4AsyncSlotState s2 = { .submitted = {true, true}, .done = {true, false}, .meta_valid = {true, true}, .seq = {1, 2}, .last_disp_seq = 0 };
+        Fsr4AsyncSlotPick p2 = fsr4_npu_pick_slots(&s2);
+        assert(p2.disp_slot == 0 && p2.write_slot == 0 && p2.wait_slot == -1);
+
+        // Both slots completed out-of-order: pick NEWEST unconsumed (seq 5 in slot 0 over seq 4 in slot 1)
+        // and prefer the OTHER idle slot (slot 1) for prepass(N) to avoid AHB contention!
+        Fsr4AsyncSlotState s3 = { .submitted = {true, true}, .done = {true, true}, .meta_valid = {true, true}, .seq = {5, 4}, .last_disp_seq = 3 };
+        Fsr4AsyncSlotPick p3 = fsr4_npu_pick_slots(&s3);
+        assert(p3.disp_slot == 0 && p3.write_slot == 1 && p3.wait_slot == -1);
+
+        // Already consumed seq 5 -> never replay stale seq 4 or seq 5!
+        s3.last_disp_seq = 5;
+        Fsr4AsyncSlotPick p4 = fsr4_npu_pick_slots(&s3);
+        assert(p4.disp_slot == -1 && p4.write_slot == 0 && p4.wait_slot == -1);
+
+        // Both slots genuinely in flight -> wait ONLY on the oldest (seq 6 in slot 1 < seq 7 in slot 0).
+        Fsr4AsyncSlotState s5 = { .submitted = {true, true}, .done = {false, false}, .meta_valid = {true, true}, .seq = {7, 6}, .last_disp_seq = 5 };
+        Fsr4AsyncSlotPick p5 = fsr4_npu_pick_slots(&s5);
+        assert(p5.disp_slot == -1 && p5.write_slot == -1 && p5.wait_slot == 1);
+
+        // uint32_t seq wraparound safety: seq 1 is newer than 0xffffffff.
+        Fsr4AsyncSlotState s6 = { .submitted = {true, true}, .done = {true, true}, .meta_valid = {true, true}, .seq = {0xffffffffu, 1u}, .last_disp_seq = 0xfffffffeu };
+        Fsr4AsyncSlotPick p6 = fsr4_npu_pick_slots(&s6);
+        assert(p6.disp_slot == 1 && p6.write_slot == 0 && p6.wait_slot == -1);
+    }
+
+    // 11. Fix 2 — direct VK_KHR_buffer_device_address (BDA) gating and bounds math.
+    {
+        const uint64_t A750_MAX = 128ull * MB;
+        const uint64_t BDA_BASE = 0x7000000000ull;
+        uint64_t out_a = 0;
+
+        assert(gmem_cs_bda_want(true, GMEM, A750_MAX, NULL) == true);
+        assert(gmem_cs_bda_want(true, GMEM, A750_MAX, "1") == true);
+        assert(gmem_cs_bda_want(true, GMEM, A750_MAX, "0") == false);   // LARECOMP_VK_CS_BDA=0 opt-out
+        assert(gmem_cs_bda_want(false, GMEM, A750_MAX, NULL) == false); // no BDA hardware feature
+        assert(gmem_cs_bda_want(true, A750_MAX, A750_MAX, NULL) == false); // fits in descriptor range
+
+        // Alignment & strict bounds checking (incl. high ubuf #272 rain / #687 bomb offsets > 2 GB).
+        assert(gmem_cs_bda_addr(BDA_BASE, GMEM, 2533ull * MB + 2ull, 2u, &out_a) == true);
+        assert(out_a == BDA_BASE + 2533ull * MB);
+        assert(gmem_cs_bda_addr(BDA_BASE, GMEM, GMEM - 4ull, 4u, &out_a) == true);
+        assert(out_a == BDA_BASE + GMEM - 4ull);
+        assert(gmem_cs_bda_addr(BDA_BASE, GMEM, GMEM - 4ull, 16u, &out_a) == false); // LDG.128 tail OOB
+        assert(gmem_cs_bda_addr(BDA_BASE, GMEM, GMEM, 4u, &out_a) == false);
+        assert(gmem_cs_bda_addr(0, GMEM, 0, 4u, &out_a) == false);
+    }
+
+    // 12. Fix 3 — loading-screen 30 FPS thermal-saving cap (gameplay target unaffected).
+    {
+        // Gameplay (world drawn recently): NOT loading -> 120/60/40/30 unchanged.
+        assert(framepace_is_loading_screen(100, 99, false, false, false, false) == false);
+        assert(framepace_apply_loading_cap(120, 30, false) == 120);
+        assert(framepace_apply_loading_cap(60, 30, false) == 60);
+
+        // Loading screen (away >= 10 frames or loading tip active): capped to 30 FPS.
+        assert(framepace_is_loading_screen(120, 100, false, false, false, false) == true);
+        assert(framepace_is_loading_screen(102, 101, false, false, true, false) == true);
+        assert(framepace_apply_loading_cap(120, 30, true) == 30);
+        assert(framepace_apply_loading_cap(0, 30, true) == 30);
+        assert(framepace_apply_loading_cap(20, 30, true) == 20); // never raises a lower user cap
+        assert(framepace_apply_loading_cap(120, 0, true) == 120); // LARECOMP_LOADING_FPS=0 disables cap
+
+        // Initial boot/splash before first 3D scene frame.
+        assert(framepace_is_loading_screen(10, 0, false, false, false, false) == false);
+        assert(framepace_is_loading_screen(60, 0, false, false, false, false) == true);
+
+        // Title / pause menu / cutscene stay governed by their own policies.
+        assert(framepace_is_loading_screen(200, 100, true, false, false, false) == false);
+        assert(framepace_is_loading_screen(200, 100, false, true, false, false) == false);
+        assert(framepace_is_loading_screen(200, 100, false, false, false, true) == false);
+    }
 
     printf("test_gfast_win: all tests passed!\n");
     return 0;
