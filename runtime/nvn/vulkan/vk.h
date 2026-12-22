@@ -71,6 +71,9 @@ typedef struct {
     bool exec_stats;              // (Android, LARECOMP_SHADER_STATS=1) the compiler's statistics of each pipeline, logged
     bool is_turnip;               // Mesa Turnip driver (VK_DRIVER_ID_MESA_TURNIP, device.c)
     uint32_t api;                 // the device's Vulkan version as used: 1.3, or 1.1 / 1.2 with extensions (device.c)
+    bool push_desc;               // VK_KHR_push_descriptor enabled and ready (device.c)
+    uint32_t max_push_desc;       // VkPhysicalDevicePushDescriptorPropertiesKHR.maxPushDescriptors
+    PFN_vkCmdPushDescriptorSetKHR cmd_push_desc;  // cached proc pointer for graphics push descriptors
 #endif
     // window
     VkSurfaceKHR surface;

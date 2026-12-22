@@ -773,6 +773,28 @@ static void create_device(void) {
     // (frame generation, lsfg/: its shaders read unbound slots - null descriptors)
     bool robustness2 = has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && !env_on("LARECOMP_NO_ROBUSTNESS2");
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    bool have_push_desc = has_ext(ep, ne, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    const char *pd_env = getenv("LARECOMP_VK_PUSH_DESC");
+    bool want_push_desc = (!pd_env || !*pd_env || atoi(pd_env) != 0);
+    uint32_t max_push_desc = 0;
+    if (have_push_desc && want_push_desc) {
+        VkPhysicalDevicePushDescriptorPropertiesKHR pdp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 pd2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pdp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &pd2);
+        max_push_desc = pdp.maxPushDescriptors;
+        if (max_push_desc >= 16 && n_ext < 48) {
+            ext[n_ext++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+            g_vk.push_desc = true;
+            g_vk.max_push_desc = max_push_desc;
+        }
+    }
+    LOG("[vk-cap] push descriptors: %s (maxPushDescriptors=%u, %s)\n",
+        g_vk.push_desc ? "on" : "off", max_push_desc,
+        !want_push_desc ? "LARECOMP_VK_PUSH_DESC=0"
+        : !have_push_desc ? "missing extension"
+        : max_push_desc < 16 ? "limit < 16"
+        : "driver enabled");
 #endif
     free(ep);
 
@@ -1133,6 +1155,14 @@ static void create_device(void) {
     if (g_vk.dyn_vi && !vkCmdSetVertexInputEXT) {
         g_vk.dyn_vi = false;
         LOG("[vk-cap] dynamic vertex input disabled: vkCmdSetVertexInputEXT missing from driver\n");
+    }
+    if (g_vk.push_desc) {
+        g_vk.cmd_push_desc = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_vk.dev, "vkCmdPushDescriptorSetKHR");
+        if (!g_vk.cmd_push_desc) {
+            g_vk.push_desc = false;
+            g_vk.max_push_desc = 0;
+            LOG("[vk-cap] push descriptors disabled: vkCmdPushDescriptorSetKHR missing from driver\n");
+        }
     }
     LOG("[vk] Vulkan %u.%u device, %u extensions\n", VK_API_VERSION_MAJOR(g_vk.api), VK_API_VERSION_MINOR(g_vk.api), n_ext);
 #endif

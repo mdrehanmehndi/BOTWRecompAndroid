@@ -1140,6 +1140,7 @@ void fsr4_bridge_push_cpu_proj_ex(uint64_t scene_frame, uint64_t proj_ptr, float
             print('PASS: --wide-test -0.5, 0.5, 0.5625, 0.75, 0.996, 1.25, inf')
             run_fsr4_bridge_tests(compiler)
             run_winfg_tests(compiler)
+            run_phase41_perf_vfx_tests(compiler)
 
 def run_fsr4_bridge_tests(compiler):
     br_hdr = (ROOT / 'custom/src/vulkan/fsr4_bridge.h').read_text(encoding='utf-8')
@@ -1771,6 +1772,131 @@ int main(void) {
         binary = Path(directory) / 'test_winfg'
         subprocess.run(
             compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-lm', '-o', str(binary)],
+            input=test_src.encode('utf-8'),
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)
+
+def run_phase41_perf_vfx_tests(compiler):
+    test_src = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "runtime/nvn/vulkan/vfx_snap_guard.h"
+#include "runtime/nvn/vulkan/push_desc_cache.h"
+
+int main(void) {
+    /* 1. VFX compute snapshot policy & in-flight GPU-write coherency guard (Fix 1) */
+    {
+        assert(vfx_cs_snap_enabled(false, NULL) == false);
+        assert(vfx_cs_snap_enabled(false, "1") == false);
+        assert(vfx_cs_snap_enabled(true, NULL) == true);
+        assert(vfx_cs_snap_enabled(true, "") == true);
+        assert(vfx_cs_snap_enabled(true, "0") == false);
+        assert(vfx_cs_snap_enabled(true, "1") == true);
+
+        VfxGpuWriteGuard g;
+        vfx_guard_reset(&g);
+        assert(vfx_guard_can_snapshot(&g, 0x1000, 0x2000, 0) == true);
+
+        /* Mark [0x1000, 0x2000) written by GPU submission seq 5 */
+        vfx_guard_mark_write(&g, 0x1000, 0x2000, 5);
+        assert(vfx_guard_can_snapshot(&g, 0x1000, 0x2000, 4) == false);
+        assert(vfx_guard_can_snapshot(&g, 0x1800, 0x2800, 4) == false);
+        assert(vfx_guard_can_snapshot(&g, 0x2000, 0x3000, 4) == true);
+        assert(vfx_guard_can_snapshot(&g, 0x1000, 0x2000, 5) == true);
+
+        /* Coalesce overlapping range with newer seq 8 */
+        vfx_guard_mark_write(&g, 0x1800, 0x3000, 8);
+        assert(vfx_guard_can_snapshot(&g, 0x1000, 0x1200, 7) == false);
+        vfx_guard_retire(&g, 7);
+        assert(vfx_guard_can_snapshot(&g, 0x1000, 0x1200, 7) == false);
+        vfx_guard_retire(&g, 8);
+        assert(vfx_guard_can_snapshot(&g, 0x1000, 0x3000, 8) == true);
+
+        /* Ring wrap overflow_seq remains conservative until completed_seq catches up */
+        vfx_guard_reset(&g);
+        for (uint32_t i = 0; i < VFX_GUARD_SLOTS + 4u; i++) {
+            uint64_t lo = (uint64_t)i * 0x2000ull;
+            vfx_guard_mark_write(&g, lo, lo + 0x1000ull, (uint64_t)(i + 1u));
+        }
+        assert(vfx_guard_can_snapshot(&g, 0x900000ull, 0x901000ull, 0) == false);
+        vfx_guard_retire(&g, 100);
+        assert(vfx_guard_can_snapshot(&g, 0x900000ull, 0x901000ull, 100) == true);
+    }
+
+    /* 2. Push descriptor set selection & delta dirty-mask cache (Fix 3) */
+    {
+        assert(push_desc_select_set(4, 12, 32, true) == 1);
+        assert(push_desc_select_set(4, 40, 32, true) == 0);
+        assert(push_desc_select_set(40, 40, 32, true) == -1);
+        assert(push_desc_select_set(4, 12, 32, false) == -1);
+        assert(push_desc_select_set(4, 12, 0, true) == -1);
+
+        PushDescCache c;
+        push_desc_cache_invalidate(&c);
+        PushDescSlot s[4] = {
+            {0, 6, 0x100, 0x00, 256},
+            {1, 6, 0x100, 0x100, 256},
+            {32, 1, 0xaaa, 0xbbb, 1},
+            {33, 1, 0xccc, 0xddd, 1},
+        };
+        uint32_t dirty[PUSH_DESC_MAX_SLOTS];
+        uint32_t nd = 0;
+
+        /* Cold cache pushes all 4 slots */
+        uint32_t skip = push_desc_cache_diff_and_update(&c, 0x1111, 1, s, 4, dirty, &nd);
+        assert(skip == 0 && nd == 4);
+
+        /* Identical bindings skip all 4 slots */
+        skip = push_desc_cache_diff_and_update(&c, 0x1111, 1, s, 4, dirty, &nd);
+        assert(skip == 4 && nd == 0);
+
+        /* Single-slot change marks ONLY that slot dirty */
+        s[1].b = 0x200;
+        skip = push_desc_cache_diff_and_update(&c, 0x1111, 1, s, 4, dirty, &nd);
+        assert(skip == 3 && nd == 1 && dirty[0] == 1);
+
+        /* Pipeline-layout switch invalidates cache and pushes all 4 */
+        skip = push_desc_cache_diff_and_update(&c, 0x2222, 1, s, 4, dirty, &nd);
+        assert(skip == 0 && nd == 4);
+
+        /* Invalidate (command-buffer reset) pushes all 4 again */
+        push_desc_cache_invalidate(&c);
+        skip = push_desc_cache_diff_and_update(&c, 0x2222, 1, s, 4, dirty, &nd);
+        assert(skip == 0 && nd == 4);
+    }
+
+    /* 3. Vertex-buffer bind-skip cache (Fix 3) */
+    {
+        VtxBindCache vc;
+        vtx_bind_cache_reset(&vc);
+        assert(vtx_bind_cache_need_bind(&vc, 0, 0x5000, 0, 32) == true);
+        assert(vtx_bind_cache_need_bind(&vc, 0, 0x5000, 0, 32) == false);
+        assert(vtx_bind_cache_need_bind(&vc, 0, 0x5000, 64, 32) == true);
+        assert(vtx_bind_cache_need_bind(&vc, 0, 0x6000, 64, 32) == true);
+        assert(vtx_bind_cache_need_bind(&vc, 0, 0x6000, 64, 48) == true);
+        assert(vtx_bind_cache_need_bind(&vc, 0, 0x6000, 64, 48) == false);
+        vtx_bind_cache_reset(&vc);
+        assert(vtx_bind_cache_need_bind(&vc, 0, 0x6000, 64, 48) == true);
+    }
+
+    /* 4. ReShade depth snapshot skip guard (Fix 2) */
+    {
+        assert(reshade_depth_snap_needed(false, false, true) == false);
+        assert(reshade_depth_snap_needed(true, true, true) == false);
+        assert(reshade_depth_snap_needed(true, false, false) == false);
+        assert(reshade_depth_snap_needed(true, false, true) == true);
+    }
+
+    printf("PASS: phase4.1 perf & VFX host unit tests (cs_snap guard, ring overflow, push desc delta, vtx bind skip, ReShade depth guard)\n");
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='phase41-test-') as directory:
+        binary = Path(directory) / 'test_phase41'
+        subprocess.run(
+            compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE',
+                        '-Wall', '-Wextra', '-Werror', f'-I{ROOT}', '-x', 'c', '-', '-o', str(binary)],
             input=test_src.encode('utf-8'),
             check=True,
         )
