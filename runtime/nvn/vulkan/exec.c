@@ -99,7 +99,7 @@ static uint64_t stat_draw_sample_tick;             // (sample SDL_GetTicksNS eve
 enum { UP_OTHER = 0, UP_VTX, UP_IDX, UP_CBUF, UP_CBUF_K0, UP_CBUF_GAME, UP_GSNAP, UP_CS, UP_TEX, UP_N };
 static uint64_t stat_upload_bucket[UP_N];
 static int g_up_bucket = UP_OTHER;
-static uint64_t stat_cbuf_checks, stat_cbuf_hits;
+static uint64_t stat_cbuf_checks, stat_cbuf_hits, stat_cbuf_big_bytes, stat_cbwin_xray;
 static uint64_t stat_fb_color_dwrite, stat_fb_color_nodwrite, stat_fb_color_mrt_nodwrite;
 static uint64_t stat_fb_depth, stat_fb_inplace, stat_fb_reused;
 static VfxGpuWriteGuard g_vfx_guard;               // (render-thread only: in-flight GPU-written heap ranges)
@@ -1749,6 +1749,14 @@ static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory wr
 static CbufDrvRing g_cbuf_drv_ring;
 static uint64_t g_cbuf_drv_frame = ~0ull;
 static CbufDedupCache g_cbuf_dedup;
+static int cbuf_opt_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_VK_CBUF_OPT");
+        on = (e && *e) ? (atoi(e) != 0) : 1;
+    }
+    return on;
+}
 static int cbuf_dedup_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -1799,6 +1807,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     stat_cb_copied += size;
+    if (size > CBUF_HASH_MAX_SIZE) stat_cbuf_big_bytes += size;
     gcopy[slot].addr = addr; gcopy[slot].size = size; gcopy[slot].seq = seq; gcopy[slot].span = s;
     return s;
 }
@@ -1833,6 +1842,7 @@ static VkSpan guest_copy_cbuf(uint64_t addr, uint64_t size) {
     }
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     stat_cb_copied += size;
+    if (size > CBUF_HASH_MAX_SIZE) stat_cbuf_big_bytes += size;
     uint64_t bh = (uint64_t)(uintptr_t)s.buf;
     cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, bh, s.off);
     if (hashed) cbuf_hash_store(&g_cbuf_dedup, pending, size, h0, h1, bh, s.off);
@@ -2493,9 +2503,10 @@ const char *renderer_stats(void) {
     double cbuf_game_mb = stat_upload_bucket[UP_CBUF_GAME] / 1048576.0;
     double cbuf_total_mb = (stat_upload_bucket[UP_CBUF] + stat_upload_bucket[UP_CBUF_K0] + stat_upload_bucket[UP_CBUF_GAME]) / 1048576.0;
     double cbuf_hit_pct = stat_cbuf_checks ? (100.0 * (double)stat_cbuf_hits / (double)stat_cbuf_checks) : 0.0;
-    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f hit=%.0f%%) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu\n",
+    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f big=%.1f hit=%.0f%% cbwin=%llu) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu\n",
         stat_upload_bucket[UP_VTX] / 1048576.0, stat_upload_bucket[UP_IDX] / 1048576.0,
-        cbuf_total_mb, cbuf_k0_mb, cbuf_game_mb, cbuf_hit_pct,
+        cbuf_total_mb, cbuf_k0_mb, cbuf_game_mb, stat_cbuf_big_bytes / 1048576.0, cbuf_hit_pct,
+        (unsigned long long)stat_cbwin_xray,
         stat_upload_bucket[UP_GSNAP] / 1048576.0,
         stat_upload_bucket[UP_CS] / 1048576.0, stat_upload_bucket[UP_TEX] / 1048576.0,
         stat_upload_bucket[UP_OTHER] / 1048576.0,
@@ -2527,7 +2538,7 @@ const char *renderer_stats(void) {
     stat_push_calls = 0;
     stat_desc_checks = stat_desc_skips = stat_vtx_checks = stat_vtx_skips = stat_draw_ns = 0;
     memset(stat_upload_bucket, 0, sizeof stat_upload_bucket);
-    stat_cbuf_checks = stat_cbuf_hits = 0;
+    stat_cbuf_checks = stat_cbuf_hits = stat_cbuf_big_bytes = stat_cbwin_xray = 0;
     stat_fb_color_dwrite = stat_fb_color_nodwrite = stat_fb_color_mrt_nodwrite = 0;
     stat_fb_depth = stat_fb_inplace = stat_fb_reused = 0;
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
@@ -7142,7 +7153,7 @@ static bool cbwin_wanted(void) {
     }
     bool gp = atomic_load_explicit(&gmem_placed, memory_order_relaxed);
     bool gc = atomic_load_explicit(&gcopy_mode, memory_order_relaxed);
-    bool on = cur >= 0 ? (cur && (gp || gc)) : (!gp && gc && vk_driver_is_mali());
+    bool on = cur >= 0 ? (cur && (gp || gc)) : cbuf_cbwin_auto_on(cbuf_opt_on(), gp, gc, vk_driver_is_mali());
     if (on) atomic_store_explicit(&cbwin_retire_armed, true, memory_order_release);
     return on;
 }
@@ -7229,6 +7240,7 @@ static bool cbwin_bind(int stage, int k, uint64_t addr, uint64_t size, VkDescrip
     cbw_patch[stage].m[1] = (uint32_t)((first - addr) >> 4);
     cbw_patch[stage].m[2] = (uint32_t)n;
     stat_cbwin++;
+    stat_cbwin_xray++;
     if (use_snap) {
         *out = ubo_span(cbwin_base_copy(addr, size, first, first + n * 16), size);
         return true;
@@ -13249,7 +13261,7 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_BARRIER:
             snapshots_flush_fb_dirty("barrier");
-            cbuf_dedup_invalidate_all(&g_cbuf_dedup);
+            if (cbuf_should_wipe_on_barrier(cbuf_opt_on())) cbuf_dedup_invalidate_all(&g_cbuf_dedup);
             break;
         case CMD_FENCE_SYNC: {
             static int fence_flush = -1;

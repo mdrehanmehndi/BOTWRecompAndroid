@@ -2163,7 +2163,17 @@ int main(void) {
         assert(bench_sm_step(&sm, tw + 4000 * MS, &s_world, &b, &lx, &ly, &rx, &ry) == false);
     }
 
-    printf("PASS: phase4.2 host unit tests (fb mode 2, cbuf_dedup, Screen-ID bench_runner SM)\n");
+    /* 5. Iteration 2 cbuf optimization policy (CMD_BARRIER wipe & placed-heap cbwin auto) */
+    {
+        assert(cbuf_should_wipe_on_barrier(0) == true);
+        assert(cbuf_should_wipe_on_barrier(1) == false);
+        assert(cbuf_cbwin_auto_on(1, true, false, false) == true);
+        assert(cbuf_cbwin_auto_on(0, true, false, false) == false);
+        assert(cbuf_cbwin_auto_on(0, false, true, true) == true);
+        assert(cbuf_cbwin_auto_on(0, false, true, false) == false);
+    }
+
+    printf("PASS: phase4.2 host unit tests (fb mode 2, cbuf_dedup, Screen-ID bench_runner SM, iter2 cbuf policy)\n");
     return 0;
 }
 '''

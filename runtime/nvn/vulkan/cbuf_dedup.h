@@ -267,3 +267,15 @@ static inline void cbuf_hash_store(CbufDedupCache *c, uint64_t seq, uint64_t siz
     }
     c->hash_tab[s][w] = (CbufHashEntry){c->gen, seq, size, h0, h1, buf, off};
 }
+
+// Iteration 2 policy helpers:
+// 1. CPU-owned UBO caches do not need wiping on render-pass CMD_BARRIER when LARECOMP_VK_CBUF_OPT!=0.
+// 2. Enable zero-duplicate cbwin base-snapshot + row-patch path on placed-heap GPUs (Adreno 750) too.
+static inline bool cbuf_should_wipe_on_barrier(int cbuf_opt_on) {
+    return cbuf_opt_on == 0;
+}
+
+static inline bool cbuf_cbwin_auto_on(int cbuf_opt_on, bool gmem_placed, bool gcopy_mode, bool is_mali) {
+    if (cbuf_opt_on && gmem_placed) return true;
+    return !gmem_placed && gcopy_mode && is_mali;
+}
