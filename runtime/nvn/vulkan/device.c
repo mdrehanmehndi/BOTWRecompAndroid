@@ -1559,11 +1559,20 @@ int vk_between_fps(void) {
 // (vk_between_fps): 30 until the system switches, and on a system that won't.
 static int vk_between_target(void) {
     static int fps;
-    if (!fps) {
+    static uint64_t next_check;
+    uint64_t now = SDL_GetTicksNS();
+    // Re-evaluate once a second while capped at <= 30 fps: adaptive displays often boot briefly
+    // at 60 Hz before offering 120 Hz ~200 ms later, so never lock 40 / 45 -> 30 permanently!
+    if (!fps || (fps <= 30 && now >= next_check)) {
+        next_check = now + 1000000000ull;
         extern float plat_max_refresh_hz(void);
         float hz = plat_max_refresh_hz();
-        fps = hz > 0 ? between_for(hz) : -1;
-        LOG("[vk] Frame rate 40 / 45: the screen offers up to %.0f Hz\n", hz);
+        int cand = hz > 0 ? between_for(hz) : -1;
+        if (cand != fps) {
+            LOG("[vk] Frame rate 40 / 45: %s to %d fps (screen offers up to %.0f Hz)\n",
+                fps ? "promoted" : "init", cand > 0 ? cand : 30, hz);
+            fps = cand;
+        }
     }
     return fps > 0 ? fps : vk_between_fps();
 }
@@ -1590,11 +1599,14 @@ static void android_frame_rate(struct ANativeWindow *aw) {
         // between its frames, nothing was generated (ROG Phone 8, 165 Hz screen; lsfg_present.c's refresh cap). The
         // system picks the nearest mode the screen has.
         extern int vk_fg_status(const char **why);
+        extern bool winfg_is_enabled(void);
         int st = vk_fg_status(NULL);  // (1 generating, 2 waiting, 3 no room; 0 off, -1 unavailable)
         if (st > 0) {
             int base = fps_mode_fps();  // (120 x 2 fits no phone screen: none generated, the menu says so)
             int mult = g_settings.lsfg_mult < 2 ? 2 : g_settings.lsfg_mult > 4 ? 4 : g_settings.lsfg_mult;
             want = (float)(base * mult), fg = true;
+        } else if (winfg_is_enabled()) {
+            want = 120.0f, fg = true;
         }
     }
     if (aw == asked_aw && want == asked) return;
@@ -2113,10 +2125,79 @@ void backend_present(NvnTexture *t) {
 #endif
     static const float black[4] = {0, 0, 0, 1};
 #ifdef __ANDROID__
+    static struct { bool ok; float vx, vy, vw, vh, pv[8]; } fg_place;
+    // Clean-Room Win-FG Native Model 3 / Hybrid Link-Shield 2x with true SurfaceFlinger FIFO midpoint pacing
+    bool wfg_handled = false;
+    {
+        extern bool winfg_is_enabled(void);
+        extern bool vk_winfg_prepare(TexBackend *composite, TexBackend **out_gen, TexBackend **out_real, TexBackend **out_ui, bool *out_real_ro, bool *out_hud_sep);
+        extern void vk_present_draw_scene_ui(VkCommandBuffer cb, TexBackend *scene, bool scene_ro, TexBackend *ui, float vx, float vy, float vw, float vh, const float pv[8]);
+        extern void winfg_compute_midpoint_schedule_c(uint64_t now_ns, uint64_t last_real_ns, uint64_t frame_dt_ns, uint64_t vsync_ns, uint64_t anchor_ns, uint64_t *out_gen_ns, uint64_t *out_real_ns);
+        extern void winfg_note_present_fps(double real_fps, double pres_fps);
+        static uint64_t wfg_last_real_ns, wfg_last_frame_ns, wfg_win_ns;
+        static uint32_t wfg_real_cnt, wfg_pres_cnt;
+        TexBackend *w_gen = NULL, *w_real = NULL, *w_ui = NULL;
+        bool w_ro = false, w_hud = false;
+        if (fg_place.ok && vk_winfg_prepare(b, &w_gen, &w_real, &w_ui, &w_ro, &w_hud)) {
+            uint64_t now_ns = plat_now_ns();
+            uint64_t fdt = (wfg_last_frame_ns && now_ns > wfg_last_frame_ns && (now_ns - wfg_last_frame_ns) < 100000000ull)
+                         ? (now_ns - wfg_last_frame_ns) : 22000000ull;
+            wfg_last_frame_ns = now_ns;
+            uint64_t gen_at = 0, real_at = 0;
+            uint64_t vper = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+            uint64_t vanc = __atomic_load_n(&vs_anchor, __ATOMIC_RELAXED);
+            if (w_gen) {
+                winfg_compute_midpoint_schedule_c(now_ns, wfg_last_real_ns, fdt, vper, vanc, &gen_at, &real_at);
+                if (vk_frame_begin(black)) {
+                    VkCommandBuffer cb = vk_cmd();
+                    vk_present_draw_scene_ui(cb, w_gen, false, w_ui, fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+                    g_drawing_generated = true;
+                    menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+                    g_drawing_generated = false;
+                    g_present_at = gen_at; // NEVER 0 on FIFO — true 120 Hz vblank timestamp!
+                    vk_frame_end(NULL);
+                    wfg_pres_cnt++;
+                }
+                g_present_at = real_at; // Midpoint +frame_dt/2 (>= 8.333 ms after generated frame!)
+                wfg_last_real_ns = real_at;
+            }
+            wfg_real_cnt++;
+            wfg_pres_cnt++;
+            if (!wfg_win_ns) wfg_win_ns = now_ns;
+            if (now_ns - wfg_win_ns >= 2000000000ull) {
+                double dt = (double)(now_ns - wfg_win_ns) * 1e-9;
+                winfg_note_present_fps((double)wfg_real_cnt / dt, (double)wfg_pres_cnt / dt);
+                wfg_real_cnt = wfg_pres_cnt = 0;
+                wfg_win_ns = now_ns;
+            }
+            (void)w_hud;
+            // Draw real full-res scene + UI directly to 3000x2120 (zero 1528x1080 crush!)
+            if (w_real && frame_begin_timed(black, render_start)) {
+                extern void widescreen_frame_end(uint64_t frame);
+                widescreen_frame_end(total_frames);
+                VkCommandBuffer cb = vk_cmd();
+                vk_present_draw_scene_ui(cb, w_real, w_ro, w_ui, fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+                menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+                vk_frame_end(NULL);
+                wfg_handled = true;
+            } else {
+                g_present_at = 0; // ensure stale midpoint timestamp never leaks to fallback present
+            }
+        }
+    }
+    if (wfg_handled) {
+        extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
+        vk_prof_frame(total_frames, SDL_GetTicksNS() - render_start);
+        frames++;
+        total_frames++;
+        g_frame_counter++;
+        vk_timing_trace_frame(total_frames);
+        if (!vk_async_on()) present_game_half();
+        return;
+    }
     // Frame generation (lsfg/lsfg_present.c, Video > Frame generation): the frames between the previous game frame and
     // this one, each presented as a frame of its own through the same upscaler and overlay - placed as the last game
     // frame was - and held for its share of the game's frame; the game's frame last, so the picture is a frame behind
-    static struct { bool ok; float vx, vy, vw, vh, pv[8]; } fg_place;
     {
         extern int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t *hold_ns, uint64_t vsync_ns);
         TexBackend *gen[3];

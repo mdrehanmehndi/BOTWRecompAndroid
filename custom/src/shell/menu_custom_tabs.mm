@@ -5,6 +5,7 @@
 
 #include "custom_settings.h"
 #include "fsr4_bridge.h"
+#include "winfg/winfg.h"
 extern "C" {
 #include "settings.h"
 }
@@ -193,6 +194,23 @@ void custom_menu_draw_fsr4_section(void) {
     if (opt_choice("Bridge Debug View", &cs->fsr4_debug_view, dbg_opts, FSR4_DBG_COUNT, FSR4_DBG_OFF,
                    "Visualizes Phase 1 inputs over the 3D scene BEFORE the 2D HUD (Hearts, Stamina, Minimap, and Touch "
                    "controls stay crisp on top). Motion Vectors: static = pure black, pan right = red, pan left = green.")) {
+        custom_settings_save();
+    }
+
+    opt_section("Clean-Room Frame Gen (Win-FG)");
+    static const char *const wfg_opts[WINFG_MODE_COUNT] = {
+        "Off", "Fast 2x (Standard)", "BOTW Hybrid Link-Shield 2x (Exp)"
+    };
+    if (opt_choice("Clean-Room Frame Gen (Win-FG)", &cs->winfg_mode, wfg_opts, WINFG_MODE_COUNT, WINFG_MODE_OFF,
+                   "Lossless.dll-independent 2x optical-flow frame generation (MIT Win-FG Native Model 3). "
+                   "Standard works standalone on native 1x/2x or upscaled output. BOTW Hybrid Link-Shield 2x "
+                   "adds analytical camera MVs, depth-cliff isolation, and 2-layer anti-halo synthesis when FSR 4 Bridge is active.")) {
+        custom_settings_save();
+    }
+    if (opt_toggle("Win-FG HUD Separation", &cs->winfg_hud_sep, true,
+                   "Separates BOTW's 2D UI (hearts, minimap, stamina wheel, prompts) onto a transparent overlay and scales "
+                   "the full-res 3D scene directly to display resolution — eliminating the 1528x1080 downscale crush and "
+                   "keeping HUD crisp on both real and generated frames.")) {
         custom_settings_save();
     }
 }

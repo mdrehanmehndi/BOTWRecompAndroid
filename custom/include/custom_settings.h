@@ -71,6 +71,10 @@ typedef struct {
     bool fsr4_jitter_enable;
     int  fsr4_mip_lod_bias;
     int  fsr4_debug_view;
+
+    // Clean-Room Frame Gen (Win-FG Native Model 3 + BOTW Hybrid Link-Shield 2x) — default OFF
+    int  winfg_mode;           // 0=Off, 1=Fast 2x (Standard), 2=BOTW Hybrid Link-Shield 2x (Exp)
+    bool winfg_hud_sep;        // default true (On)
 } CustomSettings;
 
 const CustomSettings *custom_settings_get(void);

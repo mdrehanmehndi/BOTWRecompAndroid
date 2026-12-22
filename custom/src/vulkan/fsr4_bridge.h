@@ -147,6 +147,13 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, struct NvnTexture *color
                                     VkImageView *out_override_view, float *out_sx, float *out_sy);
 void fsr4_bridge_note_ahb_ext(bool available);
 void fsr4_bridge_on_swapchain_resize(void);
+bool fsr4_bridge_get_winfg_inputs(struct TexBackend **out_mv,
+                                  struct TexBackend **out_curr_depth,
+                                  struct TexBackend **out_prev_depth,
+                                  struct TexBackend **out_reactive,
+                                  uint32_t *out_rw, uint32_t *out_rh,
+                                  float *out_near, float *out_far,
+                                  bool *out_rev_z);
 #endif
 
 #ifdef __cplusplus

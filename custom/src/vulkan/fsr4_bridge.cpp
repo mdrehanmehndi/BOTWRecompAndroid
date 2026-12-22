@@ -26,6 +26,7 @@ extern "C" {
 #include "fsr4_bridge.h"
 #include "sgsr2/sgsr2_pass.h"
 #include "fsr4npu/fsr4npu_runner.h"
+#include "winfg/winfg.h"
 
 extern uint64_t vk_scene_frame(void);
 extern uint64_t renderer_present_count(void);
@@ -1091,6 +1092,12 @@ struct BridgeState {
     TexBackend  reactive_img;
     TexBackend  debug_img;
     TexBackend  depth_snap_img;
+    TexBackend  depth_hist[2];
+    uint32_t    depth_hist_idx = 0;
+    bool        depth_hist_ready = false;
+    uint32_t    pdep_w = 0, pdep_h = 0;
+    VkFormat    pdep_fmt = VK_FORMAT_UNDEFINED;
+    bool        winfg_inputs_valid = false;
     TexBackend  prev_color_img;
     bool        prev_color_valid = false;
     uint32_t    pcol_w = 0, pcol_h = 0;
@@ -1126,7 +1133,14 @@ static void drop_images(void) {
     drop_tex(&g_br.reactive_img);
     drop_tex(&g_br.debug_img);
     drop_tex(&g_br.depth_snap_img);
+    drop_tex(&g_br.depth_hist[0]);
+    drop_tex(&g_br.depth_hist[1]);
     drop_tex(&g_br.prev_color_img);
+    g_br.depth_hist_ready = false;
+    g_br.depth_hist_idx = 0;
+    g_br.pdep_w = g_br.pdep_h = 0;
+    g_br.pdep_fmt = VK_FORMAT_UNDEFINED;
+    g_br.winfg_inputs_valid = false;
     g_br.prev_color_valid = false;
     g_br.pcol_w = g_br.pcol_h = 0;
     g_br.pcol_fmt = VK_FORMAT_UNDEFINED;
@@ -1155,6 +1169,7 @@ void fsr4_bridge_on_swapchain_resize(void) {
     g_resize_pending.store(true, std::memory_order_release);
     sgsr2_pass_on_resize();
     fsr4npu_runner_on_resize();
+    winfg_on_resize();
 }
 
 bool fsr4_bridge_output_is_readonly(void) {
@@ -1381,6 +1396,7 @@ RT_ON_RESET(fsr4_bridge_reset) {
     prof_destroy();
     sgsr2_pass_on_reset();
     fsr4npu_runner_on_reset();
+    winfg_on_reset();
     g_br.out_is_readonly = false;
     g_br.last_used_npu = false;
     g_br.last_npu_fallback = false;
@@ -1459,6 +1475,68 @@ static bool make_storage_tex(TexBackend *d, uint32_t w, uint32_t h, VkFormat fmt
     d->format = fmt; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
     d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
     vk_image_init_layout(cb, d->image, d->aspect);
+    return true;
+}
+
+static bool ensure_depth_hist(uint32_t w, uint32_t h, VkFormat fmt, VkImageAspectFlags aspect, VkCommandBuffer cb) {
+    if (g_br.depth_hist[0].image && g_br.depth_hist[1].image &&
+        g_br.pdep_w == w && g_br.pdep_h == h && g_br.pdep_fmt == fmt) {
+        return true;
+    }
+    drop_tex(&g_br.depth_hist[0]);
+    drop_tex(&g_br.depth_hist[1]);
+    g_br.depth_hist_ready = false;
+    g_br.depth_hist_idx = 0;
+    for (int i = 0; i < 2; i++) {
+        VkImageCreateInfo ci = {};
+        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = fmt;
+        ci.extent = {w, h, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo ai = {};
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(g_vk.vma, &ci, &ai, &g_br.depth_hist[i].image, &g_br.depth_hist[i].mem, nullptr) != VK_SUCCESS) {
+            drop_tex(&g_br.depth_hist[0]);
+            drop_tex(&g_br.depth_hist[1]);
+            return false;
+        }
+        g_br.depth_hist[i].format = fmt; g_br.depth_hist[i].width = w; g_br.depth_hist[i].height = h;
+        g_br.depth_hist[i].depth = 1; g_br.depth_hist[i].layers = 1; g_br.depth_hist[i].levels = 1;
+        g_br.depth_hist[i].samples = 1; g_br.depth_hist[i].aspect = aspect;
+        g_br.depth_hist[i].base_type = VK_IMAGE_VIEW_TYPE_2D;
+        vk_image_init_layout(cb, g_br.depth_hist[i].image, aspect);
+    }
+    g_br.pdep_w = w; g_br.pdep_h = h; g_br.pdep_fmt = fmt;
+    return true;
+}
+
+bool fsr4_bridge_get_winfg_inputs(TexBackend **out_mv,
+                                  TexBackend **out_curr_depth,
+                                  TexBackend **out_prev_depth,
+                                  TexBackend **out_reactive,
+                                  uint32_t *out_rw, uint32_t *out_rh,
+                                  float *out_near, float *out_far,
+                                  bool *out_rev_z) {
+    if (!g_br.winfg_inputs_valid || !g_br.depth_hist_ready || !g_br.mv_img.image ||
+        !g_br.depth_hist[0].image || !g_br.depth_hist[1].image || !g_br.reactive_img.image) {
+        return false;
+    }
+    uint32_t cur = g_br.depth_hist_idx & 1u;
+    uint32_t prv = cur ^ 1u;
+    if (out_mv) *out_mv = &g_br.mv_img;
+    if (out_curr_depth) *out_curr_depth = &g_br.depth_hist[cur];
+    if (out_prev_depth) *out_prev_depth = &g_br.depth_hist[prv];
+    if (out_reactive) *out_reactive = &g_br.reactive_img;
+    if (out_rw) *out_rw = g_br.render_w;
+    if (out_rh) *out_rh = g_br.render_h;
+    if (out_near) *out_near = g_br.near_z;
+    if (out_far) *out_far = g_br.far_z;
+    if (out_rev_z) *out_rev_z = g_br.depth_reversed;
     return true;
 }
 
@@ -2109,9 +2187,11 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
 
     const int dbg_mode = custom_settings_get()->fsr4_debug_view;
     const int req_umode = custom_settings_get()->fsr4_upscaler_mode;
-    // FSR 4.1.2 Lite (NPU) does NOT read reactive_img: skip the 1274x900 prev_color_img copy
-    // and the 14-tap 3x3 reactive color-box check whenever NPU is the active path!
-    const bool need_reactive_box = (dbg_mode > FSR4_DBG_OFF && dbg_mode < FSR4_DBG_COUNT) ||
+    // FSR 4.1.2 Lite (NPU) does NOT read reactive_img unless BOTW Hybrid Link-Shield 2x is active:
+    // skip the 1274x900 prev_color_img copy and 14-tap 3x3 reactive color-box check when unused!
+    const bool hybrid_wfg = (custom_settings_get()->winfg_mode == WINFG_MODE_HYBRID_LINK);
+    const bool need_reactive_box = hybrid_wfg ||
+                                   (dbg_mode > FSR4_DBG_OFF && dbg_mode < FSR4_DBG_COUNT) ||
                                    (req_umode == FSR4_UPSCALER_SGSR2) ||
                                    (req_umode == FSR4_UPSCALER_NPU && g_br.last_npu_fallback);
     bool pcol_ok = need_reactive_box ? ensure_prev_color(rw, rh, color_b->format, cb) : false;
@@ -2217,6 +2297,32 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     if (prof_on) {
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof.qp, qbase + PQ_BR_E);
         pmask |= (1u << 1);
+    }
+
+    // Ping-pong depth_hist[0..1] snapshot (~0.05 ms) so Win-FG Hybrid Link-Shield always sees exact curr & prev depth
+    if (hybrid_wfg) {
+        if (ensure_depth_hist(depth_b->width, depth_b->height, depth_b->format, depth_b->aspect, cb)) {
+            uint32_t next_idx = g_br.depth_hist_idx ^ 1u;
+            br_img_bar(cb, g_br.depth_hist[next_idx].image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkImageCopy dreg = {};
+            dreg.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+            dreg.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+            dreg.extent = {depth_b->width, depth_b->height, 1};
+            vkCmdCopyImage(cb, depth_b->image, VK_IMAGE_LAYOUT_GENERAL,
+                           g_br.depth_hist[next_idx].image, VK_IMAGE_LAYOUT_GENERAL, 1, &dreg);
+            br_img_bar(cb, g_br.depth_hist[next_idx].image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            if (g_br.depth_hist_ready) {
+                g_br.winfg_inputs_valid = true;
+            }
+            g_br.depth_hist_idx = next_idx;
+            g_br.depth_hist_ready = true;
+        }
+    } else {
+        g_br.winfg_inputs_valid = false;
     }
 
     g_br.out_is_readonly = false;

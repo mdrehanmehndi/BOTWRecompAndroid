@@ -19,6 +19,7 @@ add_library(botw_custom STATIC
     src/vulkan/fsr4npu/fsr412_lite.c
     src/vulkan/fsr4npu/fsr4_qnn.c
     src/vulkan/fsr4npu/fsr4npu_runner.cpp
+    src/vulkan/winfg/winfg_pass.cpp
 )
 
 set_source_files_properties(

@@ -46,6 +46,8 @@ static CustomSettings g_custom = {
     .fsr4_jitter_enable = false,
     .fsr4_mip_lod_bias = 0,
     .fsr4_debug_view = 0,
+    .winfg_mode = 0,
+    .winfg_hud_sep = true,
 };
 
 static const CustomSettings g_custom_defaults = {
@@ -77,6 +79,8 @@ static const CustomSettings g_custom_defaults = {
     .fsr4_jitter_enable = false,
     .fsr4_mip_lod_bias = 0,
     .fsr4_debug_view = 0,
+    .winfg_mode = 0,
+    .winfg_hud_sep = true,
 };
 
 typedef struct {
@@ -183,6 +187,7 @@ static void sanitize_locked(void) {
     if (g_custom.fsr4_target_scale < 0 || g_custom.fsr4_target_scale > 2) g_custom.fsr4_target_scale = 0;
     if (g_custom.fsr4_mip_lod_bias < 0 || g_custom.fsr4_mip_lod_bias > 6) g_custom.fsr4_mip_lod_bias = 0;
     if (g_custom.fsr4_debug_view < 0 || g_custom.fsr4_debug_view > 4) g_custom.fsr4_debug_view = 0;
+    if (g_custom.winfg_mode < 0 || g_custom.winfg_mode > 2) g_custom.winfg_mode = 0;
     sync_engine_aspect_locked();
 }
 
@@ -281,6 +286,12 @@ static bool parse_ini_file_locked(const char *path, bool legacy_import) {
         } else if (!strcmp(key, "fsr4_debug_view")) {
             g_custom.fsr4_debug_view = atoi(val);
             imported_any = true;
+        } else if (!strcmp(key, "winfg_mode")) {
+            g_custom.winfg_mode = atoi(val);
+            imported_any = true;
+        } else if (!strcmp(key, "winfg_hud_sep")) {
+            g_custom.winfg_hud_sep = atoi(val) != 0;
+            imported_any = true;
         }
     }
     fclose(f);
@@ -328,6 +339,8 @@ static void save_locked(void) {
     fprintf(f, "fsr4_jitter_enable = %d\n", g_custom.fsr4_jitter_enable ? 1 : 0);
     fprintf(f, "fsr4_mip_lod_bias = %d\n", g_custom.fsr4_mip_lod_bias);
     fprintf(f, "fsr4_debug_view = %d\n", g_custom.fsr4_debug_view);
+    fprintf(f, "winfg_mode = %d\n", g_custom.winfg_mode);
+    fprintf(f, "winfg_hud_sep = %d\n", g_custom.winfg_hud_sep ? 1 : 0);
     fclose(f);
 }
 

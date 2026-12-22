@@ -1139,6 +1139,7 @@ void fsr4_bridge_push_cpu_proj_ex(uint64_t scene_frame, uint64_t proj_ptr, float
                 subprocess.run(cmd + ['--wide-test', wt], check=True)
             print('PASS: --wide-test -0.5, 0.5, 0.5625, 0.75, 0.996, 1.25, inf')
             run_fsr4_bridge_tests(compiler)
+            run_winfg_tests(compiler)
 
 def run_fsr4_bridge_tests(compiler):
     br_hdr = (ROOT / 'custom/src/vulkan/fsr4_bridge.h').read_text(encoding='utf-8')
@@ -1511,6 +1512,104 @@ int main(void) {
 '''
     with tempfile.TemporaryDirectory(prefix='fsr4-bridge-test-') as directory:
         binary = Path(directory) / 'test'
+        subprocess.run(
+            compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-lm', '-o', str(binary)],
+            input=test_src.encode('utf-8'),
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)
+
+def run_winfg_tests(compiler):
+    wfg_hdr = (ROOT / 'custom/src/vulkan/winfg/winfg.h').read_text(encoding='utf-8')
+    wfg_hdr = re.sub(r'^#pragma once\s*$', '', wfg_hdr, flags=re.M)
+    wfg_hdr = re.sub(r'^#include\s+[<"].+[>"]\s*$', '', wfg_hdr, flags=re.M)
+    test_src = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+''' + wfg_hdr + r'''
+int main(void) {
+    /* 1. Depth linearization (both revZ=0 and revZ=1) */
+    {
+        float d_near_std = winfg_linearize_depth(0.0f, 0.1f, 1000.0f, false);
+        float d_far_std  = winfg_linearize_depth(1.0f, 0.1f, 1000.0f, false);
+        assert(fabsf(d_near_std - 0.1f) < 1e-3f);
+        assert(fabsf(d_far_std - 1000.0f) < 1.0f);
+        float d_near_rev = winfg_linearize_depth(1.0f, 0.1f, 1000.0f, true);
+        float d_far_rev  = winfg_linearize_depth(0.0f, 0.1f, 1000.0f, true);
+        assert(fabsf(d_near_rev - 0.1f) < 1e-3f);
+        assert(fabsf(d_far_rev - 1000.0f) < 1.0f);
+    }
+
+    /* 2. Step A & B: Depth-cliff isolation & foreground flow selection */
+    {
+        /* Background grass at 18m next to Link at 3m -> cliff=true, use_fg_flow=true */
+        assert(winfg_is_depth_cliff(18.0f, 3.0f) == true);
+        assert(winfg_use_fg_flow(0.0f, true, 3.0f) == true);
+        /* Flat ground -> cliff=false, static bg uses analytical camera MVs */
+        assert(winfg_is_depth_cliff(18.0f, 17.5f) == false);
+        assert(winfg_use_fg_flow(0.10f, false, 17.5f) == false);
+        /* Distant cliff (>12m mountain ridge vs sky) with low reactive stays on analytical MV */
+        assert(winfg_is_depth_cliff(120.0f, 40.0f) == true);
+        assert(winfg_use_fg_flow(0.0f, true, 40.0f) == false);
+        /* High reactive pixel (Link swinging sword / cape) always uses foreground local flow */
+        assert(winfg_use_fg_flow(0.60f, false, 20.0f) == true);
+    }
+
+    /* 3. Step C: Two-layer anti-halo background rejection & foreground snap gate */
+    {
+        /* Background grass (20m): clean bg at both endpoints -> 0 (normal blend) */
+        assert(winfg_bg_anti_halo_select(20.0f, 19.5f, 20.2f) == 0);
+        /* prev sample lands on Link (3m) -> 1 (reject prev, keep curr grass) */
+        assert(winfg_bg_anti_halo_select(20.0f, 3.0f, 20.1f) == 1);
+        /* curr sample lands on Link (3m) -> 2 (reject curr, keep prev grass) */
+        assert(winfg_bg_anti_halo_select(20.0f, 19.8f, 3.0f) == 2);
+        /* both endpoints occluded by foreground -> 3 (snap curr) */
+        assert(winfg_bg_anti_halo_select(20.0f, 3.0f, 3.5f) == 3);
+        /* Mild grass depth variation (18m vs 20m) is NOT rejected */
+        assert(winfg_bg_anti_halo_select(20.0f, 18.0f, 19.0f) == 0);
+
+        /* Foreground Link snap gate: high photometric error or content diff snaps cleanly to curr_color */
+        assert(winfg_fg_should_snap(0.25f, 0.05f) == true);
+        assert(winfg_fg_should_snap(0.04f, 0.40f) == true);
+        assert(winfg_fg_should_snap(0.05f, 0.10f) == false);
+    }
+
+    /* 4. SurfaceFlinger FIFO 120 Hz midpoint pacing schedule */
+    {
+        const uint64_t vs120 = 8333333ull;
+        uint64_t anchor = 1000000000ull;
+        uint64_t last_real = 0;
+        for (int i = 0; i < 6; i++) {
+            uint64_t now = anchor + (uint64_t)i * 22000000ull + 1500000ull;
+            uint64_t gen_ns = 0, real_ns = 0;
+            winfg_compute_midpoint_schedule(now, last_real, 22000000ull, vs120, anchor, &gen_ns, &real_ns);
+            /* Never back-to-back 0 */
+            assert(gen_ns > 0 && real_ns > gen_ns);
+            /* Strictly >= 4 ms and snapped to 120 Hz vblank (>= 8.333 ms) */
+            assert((real_ns - gen_ns) >= 4000000ull);
+            assert((real_ns - gen_ns) >= vs120);
+            /* Monotonically ordered after previous real frame */
+            if (last_real > 0) assert(gen_ns >= last_real + vs120);
+            /* Aligned to anchor + k * vs120 */
+            assert(((gen_ns - anchor) % vs120) == 0);
+            assert(((real_ns - anchor) % vs120) == 0);
+            last_real = real_ns;
+        }
+        /* Fast frame dt (e.g. 6 ms) still respects minimum 120 Hz vblank gap */
+        uint64_t g2 = 0, r2 = 0;
+        winfg_compute_midpoint_schedule(anchor + 500000000ull, 0, 6000000ull, vs120, anchor, &g2, &r2);
+        assert(g2 > 0 && (r2 - g2) >= vs120);
+    }
+
+    printf("PASS: winfg Phase 3.1 host unit tests (depth-cliff, foreground flow mask, 2-layer anti-halo reject, fg snap gate, 120Hz FIFO midpoint pacing)\n");
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='winfg-test-') as directory:
+        binary = Path(directory) / 'test_winfg'
         subprocess.run(
             compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-lm', '-o', str(binary)],
             input=test_src.encode('utf-8'),

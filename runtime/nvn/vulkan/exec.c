@@ -36,6 +36,8 @@
 #include "vk.h"
 #define FSR4_BRIDGE_VULKAN 1
 #include "fsr4_bridge.h"
+#define WINFG_VULKAN 1
+#include "winfg/winfg.h"
 #include "gp_attachments.h"
 #ifdef __ANDROID__
 #include "bc_astc_policy.h"
@@ -9727,6 +9729,131 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
     }
 }
 
+// Clean-Room Win-FG + HUD separation state (PR #648 BOTW 1.9.0 UI boundaries).
+// Eliminates BOTW's 1528x1080 scene crush for both Win-FG ON and OFF (FSR 4 1920x1080 / SGSR 2 2548x1800 -> 3000x2120).
+#define WFG_HUD_SCENE_SHADER 0x058188a1db3e22e9ull
+#define WFG_HUD_FINAL_SHADER 0x90b79e85a3d120e3ull
+static struct {
+    TexBackend ui_img;
+    TexBackend *full_scene;
+    bool full_scene_ro;
+    uint64_t full_scene_frame;
+    uint64_t scene_frame;
+    bool capturing_ui;
+    bool ui_cleared;
+    bool ui_valid;
+    uint32_t ui_draws;
+    VkPipeline ui_blend_pipe;
+    VkFormat ui_blend_fmt;
+} g_wfg_hud;
+
+static void wfg_hud_drop_ui(void) {
+    if (g_wfg_hud.ui_img.image) {
+        vk_views_forget(&g_wfg_hud.ui_img);
+        vk_defer_image(g_wfg_hud.ui_img.image, g_wfg_hud.ui_img.mem);
+        memset(&g_wfg_hud.ui_img, 0, sizeof g_wfg_hud.ui_img);
+    }
+    g_wfg_hud.full_scene = NULL;
+    g_wfg_hud.full_scene_ro = false;
+    g_wfg_hud.full_scene_frame = ~0ull;
+    g_wfg_hud.scene_frame = ~0ull;
+    g_wfg_hud.capturing_ui = false;
+    g_wfg_hud.ui_cleared = false;
+    g_wfg_hud.ui_valid = false;
+    g_wfg_hud.ui_draws = 0;
+}
+
+RT_ON_RESET(wfg_hud_reset) {
+    wfg_hud_drop_ui();
+}
+
+static bool wfg_hud_ensure_ui(uint32_t w, uint32_t h, VkFormat fmt, VkCommandBuffer cb) {
+    TexBackend *d = &g_wfg_hud.ui_img;
+    if (d->image && d->width == w && d->height == h && d->format == fmt) return true;
+    if (d->image) {
+        vk_views_forget(d);
+        vk_defer_image(d->image, d->mem);
+        memset(d, 0, sizeof *d);
+    }
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt,
+                            .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL) != VK_SUCCESS) {
+        memset(d, 0, sizeof *d);
+        return false;
+    }
+    d->format = fmt; d->width = w; d->height = h; d->depth = 1; d->layers = 1; d->levels = 1;
+    d->samples = 1; d->aspect = VK_IMAGE_ASPECT_COLOR_BIT; d->base_type = VK_IMAGE_VIEW_TYPE_2D;
+    vk_image_init_layout(cb, d->image, d->aspect);
+    return true;
+}
+
+static bool wfg_hud_sep_wanted(void) {
+    return winfg_hud_sep_enabled() && (winfg_is_enabled() || fsr4_bridge_temporal_upscaler_active());
+}
+
+static void wfg_hud_note_scene(TexBackend *scene, bool scene_ro) {
+    if (!scene || !scene->image) return;
+    uint64_t fno = renderer_present_count();
+    g_wfg_hud.full_scene = scene;
+    g_wfg_hud.full_scene_ro = scene_ro;
+    g_wfg_hud.full_scene_frame = fno;
+    if (wfg_hud_sep_wanted()) {
+        g_wfg_hud.scene_frame = fno;
+        g_wfg_hud.capturing_ui = true;
+        g_wfg_hud.ui_cleared = false;
+        g_wfg_hud.ui_valid = false;
+        g_wfg_hud.ui_draws = 0;
+    } else {
+        g_wfg_hud.capturing_ui = false;
+    }
+}
+
+static void wfg_hud_replay_if_active(VkCommandBuffer cb, bool use_index, uint32_t count, uint32_t icount,
+                                     uint32_t inst, uint32_t first, int32_t base_vertex, uint32_t base_inst) {
+    if (!g_wfg_hud.capturing_ui) return;
+    uint64_t fno = renderer_present_count();
+    if (fno != g_wfg_hud.scene_frame) {
+        g_wfg_hud.capturing_ui = false;
+        return;
+    }
+    if (g_cur_fs_hash == (uint64_t)WFG_HUD_SCENE_SHADER) return;
+    if (g_cur_fs_hash == (uint64_t)WFG_HUD_FINAL_SHADER) {
+        g_wfg_hud.capturing_ui = false;
+        g_wfg_hud.ui_valid = true;
+        return;
+    }
+    if (st.rt.ncolor != 1 || st.rt.depth || !st.rt.color[0]) return;
+    NvnTexture *rt = st.rt.color[0];
+    if (vk_texture_scale_group(rt) != RS_OUT) return;
+    TexBackend *rt_b = vk_tex(rt, false);
+    if (!rt_b || !rt_b->image || rt_b->samples != 1) return;
+    // Pause main RS_OUT pass (next draw auto-restarts it with LOAD_OP_LOAD) and replay UI draw into ui_img
+    vk_end_pass();
+    if (!wfg_hud_ensure_ui(rt_b->width, rt_b->height, rt_b->format, cb)) return;
+    static const VkComponentMapping id = {0};
+    VkImageView uv = vk_image_view(&g_wfg_hud.ui_img, VK_IMAGE_VIEW_TYPE_2D, g_wfg_hud.ui_img.format,
+                                   0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = uv,
+                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                    .loadOp = g_wfg_hud.ui_cleared ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                    .clearValue = {.color = {{0.0f, 0.0f, 0.0f, 0.0f}}}};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = {{0, 0}, {g_wfg_hud.ui_img.width, g_wfg_hud.ui_img.height}},
+                          .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    if (!vk_begin_rendering(cb, &ri, &g_wfg_hud.ui_img.format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
+    g_wfg_hud.ui_cleared = true;
+    if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
+    else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+    vk_end_rendering(cb);
+    g_wfg_hud.ui_draws++;
+}
+
 static void draw_(CmdRec *r, bool indexed);
 // (diagnosis: dark frames) the first skipped draws into a large target - which passes still skip while their shaders
 // build: their target's size and whether it has depth
@@ -10938,6 +11065,7 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
+    wfg_hud_replay_if_active(cb, use_index, count, icount, inst, first, base_vertex, base_inst);
     stat_draws++;
     cum_draws++;
 }
@@ -11761,7 +11889,8 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
     extern int vk_ab(const char *what);
     if (AB("sgsr") == 1) mode = UPSCALE_SGSR1;
     bool fsr4_on = fsr4_bridge_is_enabled();
-    if (!fsr4_on && (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1))) return;
+    bool wfg_on = winfg_is_enabled();
+    if (!fsr4_on && !wfg_on && (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1))) return;
     NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!rt || r->x[2] > 6 || !pr->fi->ntex || vk_texture_scale_group(rt) != RS_OUT) return;
     const float *vp = st.viewport[0];
@@ -11794,10 +11923,12 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                 scene_up.read_only = fsr4_bridge_output_is_readonly();
                 if (fsr4_bridge_last_used_npu()) {
                     g_fsr4_polish_pending = true;
+                    wfg_hud_note_scene(ov_img, scene_up.read_only);
                     renderer_submit();
                 } else {
                     g_fsr4_polish_pending = (ov_img->width <= 1920u && ov_img->height <= 1080u &&
                                              fsr4_bridge_temporal_upscaler_active());
+                    wfg_hud_note_scene(ov_img, scene_up.read_only);
                 }
                 return; // auto-bypasses stock SGSR 1 / FSR 1 at RS_SCENE; polishes 1920x1080 -> display in post_process()
             }
@@ -11806,7 +11937,14 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                 return;
             }
         }
-        if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
+        if (ow <= b->width + 1 && oh <= b->height + 1) {
+            if (wfg_on || wfg_hud_sep_wanted()) wfg_hud_note_scene(b, false);
+            return;  // (at its size in the final image already)
+        }
+        if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) {
+            if (wfg_on || wfg_hud_sep_wanted()) wfg_hud_note_scene(b, false);
+            return;
+        }
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) continue;
@@ -11835,6 +11973,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         scene_up.view = post_view(o);
         scene_up.sx = (float)ow / (float)t->width;
         scene_up.sy = (float)oh / (float)t->height;
+        if (wfg_on || wfg_hud_sep_wanted()) wfg_hud_note_scene(o, false);
         static uint32_t lw, lh, low, loh;
         static int lmode = -1;
         if (b->width != lw || b->height != lh || ow != low || oh != loh || mode != lmode)
@@ -11855,9 +11994,240 @@ static int g_present_scaled = -1;  // (-1: no game image presented yet - the sta
 // menu.mm: the last present scaled the final image up, or nothing presented yet (the row stays usable before playing)
 bool vk_present_scaled(void) { return g_present_scaled != 0; }
 
+// Premultiplied-alpha UI blend pipeline sharing present_layout / present_set_layout (zero extra shaders).
+static VkPipeline wfg_ui_blend_pipeline(VkFormat fmt) {
+    if (g_wfg_hud.ui_blend_pipe && g_wfg_hud.ui_blend_fmt == fmt) return g_wfg_hud.ui_blend_pipe;
+    if (!present_pipeline_fs(fmt, "present.frag")) return VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vk_builtin_shader("present.vert"), .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = vk_builtin_shader("present.frag"), .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                 .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                 .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState cba = {
+        .blendEnable = VK_TRUE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = 0xF,
+    };
+    VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                              .attachmentCount = 1, .pAttachments = &cba};
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                           .dynamicStateCount = 2, .pDynamicStates = dyn};
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                        .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt};
+    VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2,
+                                       .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+                                       .pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms,
+                                       .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+                                       .layout = present_layout};
+    if (!g_vk.dyn_render) {
+        VkRenderPass crp = vk_rp_compat(1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, ms.rasterizationSamples);
+        if (!crp) return VK_NULL_HANDLE;
+        pi.pNext = ri.pNext;
+        pi.renderPass = crp;
+    }
+    VkPipeline p = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS || !p) {
+        LOG("[winfg] ui blend pipeline failed\n");
+        return VK_NULL_HANDLE;
+    }
+    g_wfg_hud.ui_blend_pipe = p;
+    g_wfg_hud.ui_blend_fmt = fmt;
+    return p;
+}
+
+static void wfg_post_pass_lay(VkCommandBuffer cb, const char *fs, VkImageView src, VkImageLayout src_lay,
+                              TexBackend *dst, const float pc[8]) {
+    VkPipeline pipe = post_pipeline(fs, dst->format);
+    if (!pipe) return;
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
+                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {dst->width, dst->height}},
+                          .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    if (!vk_begin_rendering(cb, &ri, &dst->format, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) return;
+    VkDescriptorSet ds = vk_alloc_set(post_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(true), src, src_lay};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
+                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                              .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, post_layout, 0, 1, &ds, 0, NULL);
+    VkViewport vp = {0, 0, (float)dst->width, (float)dst->height, 0, 1};
+    VkRect2D sc = {{0, 0}, {dst->width, dst->height}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vk_end_rendering(cb);
+}
+
+// Present full-res pre-HUD scene directly to window (bypassing 1528x1080 crush!) + alpha-blend separated UI on top.
+void vk_present_draw_scene_ui(VkCommandBuffer cb, TexBackend *scene, bool scene_ro, TexBackend *ui,
+                              float vx, float vy, float vw, float vh, const float pv[8]) {
+    if (!scene || !scene->image || !vk_rendering_active()) return;
+    double ow_d = pv[6] > 0 ? vw / pv[6] : vw, oh_d = pv[7] > 0 ? vh / pv[7] : vh;
+    uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
+    if (ow > 16384) ow = 16384;
+    if (oh > 16384) oh = 16384;
+    VkImageView src = raw_view(scene);
+    VkImageLayout src_lay = scene_ro ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    uint32_t iw = scene->width, ih = scene->height;
+    bool upscale = ow > iw + 1 || oh > ih + 1;
+    bool fsr4_polish = g_fsr4_polish_pending || (iw <= 1920u && ih <= 1080u && fsr4_bridge_temporal_upscaler_active());
+    int up = scale_filter_now() == SCALE_FILTER_FSR1 ? UPSCALE_FSR1
+           : (fsr4_polish && (g_settings.upscaler == UPSCALE_SGSR1 || g_settings.upscaler == UPSCALE_FSR1))
+             ? g_settings.upscaler : UPSCALE_BILINEAR;
+    if (upscale && (up == UPSCALE_SGSR1 || up == UPSCALE_FSR1)) {
+        extern void vk_frame_suspend(void);
+        extern void vk_frame_resume(void);
+        vk_frame_suspend();
+        if (up == UPSCALE_SGSR1) {
+            float fw = (float)iw, fh = (float)ih;
+            TexBackend *o = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
+            float ps[8] = {1.0f / fw, 1.0f / fh, fw, fh, (float)ow, (float)oh};
+            wfg_post_pass_lay(cb, "sgsr1.frag", src, src_lay, o, ps);
+            src = post_view(o);
+        } else {
+            float fw = (float)iw, fh = (float)ih;
+            TexBackend *e = post_image(3, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
+            TexBackend *r = post_image(4, ow, oh, VK_FORMAT_R8G8B8A8_UNORM);
+            float pe[8] = {fw / ow, fh / oh, 0.5f * fw / ow - 0.5f, 0.5f * fh / oh - 0.5f, fw, fh};
+            wfg_post_pass_lay(cb, "easu.frag", src, src_lay, e, pe);
+            float pr[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};
+            wfg_post_pass_lay(cb, "rcas.frag", post_view(e), VK_IMAGE_LAYOUT_GENERAL, r, pr);
+            src = post_view(r);
+        }
+        src_lay = VK_IMAGE_LAYOUT_GENERAL;
+        iw = ow; ih = oh;
+        vk_full_barrier(cb);
+        vk_frame_resume();
+    }
+    int filter = ow > iw + 1 || oh > ih + 1 ? scale_filter_now() : SCALE_FILTER_BILINEAR;
+    if (filter == SCALE_FILTER_FSR1) filter = SCALE_FILTER_BILINEAR;
+    VkPipeline p = filter == SCALE_FILTER_BICUBIC ? present_pipeline_fs(g_vk.sc_format, "present_bicubic.frag") : VK_NULL_HANDLE;
+    if (!p) {
+        if (filter == SCALE_FILTER_BICUBIC) filter = SCALE_FILTER_BILINEAR;
+        p = present_pipeline_fs(g_vk.sc_format, "present.frag");
+    }
+    if (!p || !vk_rendering_active()) return;
+    VkDescriptorSet ds = vk_alloc_set(present_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(filter != SCALE_FILTER_NEAREST), src, src_lay};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
+                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                              .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
+    VkViewport vp = {vx, vy, vw, vh, 0, 1};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    // Composite crisp separated 2D UI (hearts, minimap, stamina wheel, prompts) on top
+    if (ui && ui->image) {
+        VkPipeline upipe = wfg_ui_blend_pipeline(g_vk.sc_format);
+        if (upipe) {
+            VkDescriptorSet uds = vk_alloc_set(present_set_layout);
+            VkDescriptorImageInfo uii = {vk_default_sampler(true), raw_view(ui), VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet uw = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = uds, .dstBinding = 0,
+                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                       .pImageInfo = &uii};
+            vkUpdateDescriptorSets(g_vk.dev, 1, &uw, 0, NULL);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, upipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &uds, 0, NULL);
+            vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+        }
+    }
+    VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
+    vkCmdSetViewport(cb, 0, 1, &full);
+}
+
+bool vk_winfg_prepare(TexBackend *composite, TexBackend **out_gen, TexBackend **out_real, TexBackend **out_ui,
+                      bool *out_real_ro, bool *out_hud_sep) {
+    if (!winfg_is_enabled()) return false;
+    uint64_t fno = renderer_present_count();
+    bool want_sep = winfg_hud_sep_enabled();
+    TexBackend *src_scene = composite;
+    bool src_ro = false;
+    bool hud_sep = false;
+    TexBackend *ui = NULL;
+    if (want_sep) {
+        if (!g_wfg_hud.full_scene || !g_wfg_hud.full_scene->image || g_wfg_hud.full_scene_frame != fno) {
+            return false; // menus / loading screens fall through cleanly to vk_present_draw
+        }
+        if (!g_wfg_hud.ui_valid && g_wfg_hud.ui_draws == 0) {
+            // Unexpected frame without hud_final_shader or UI draws: keep composite HUD intact.
+            src_scene = composite;
+            src_ro = false;
+        } else {
+            src_scene = g_wfg_hud.full_scene;
+            src_ro = g_wfg_hud.full_scene_ro;
+            hud_sep = true;
+            ui = (g_wfg_hud.ui_draws > 0 && g_wfg_hud.ui_img.image) ? &g_wfg_hud.ui_img : NULL;
+        }
+    }
+    if (!src_scene || !src_scene->image) return false;
+    TexBackend *gen = NULL, *prev_real = NULL;
+    WinFgBridgeInputs bi;
+    memset(&bi, 0, sizeof bi);
+    bool have_bi = fsr4_bridge_get_winfg_inputs(&bi.mv_img, &bi.curr_depth_img, &bi.prev_depth_img,
+                                                &bi.reactive_img, &bi.render_w, &bi.render_h,
+                                                &bi.near_z, &bi.far_z, &bi.depth_reversed);
+    bi.valid = have_bi;
+    vk_end_pass();
+    WinFgFrameParams wp = {
+        .cb = vk_cmd(),
+        .curr_scene = src_scene,
+        .curr_scene_readonly = src_ro,
+        .disp_w = g_vk.sc_extent.width,
+        .disp_h = g_vk.sc_extent.height,
+        .alpha = 0.48f,
+        .mode = winfg_mode_now(),
+        .hud_sep_active = hud_sep,
+        .paced = true,
+        .frame_seq = fno,
+        .bridge = have_bi ? &bi : NULL,
+    };
+    winfg_dispatch(&wp, &gen, &prev_real);
+    if (out_gen) *out_gen = gen;
+    if (out_real) *out_real = src_scene;
+    if (out_ui) *out_ui = ui;
+    if (out_real_ro) *out_real_ro = src_ro;
+    if (out_hud_sep) *out_hud_sep = hud_sep;
+    g_fsr4_polish_pending = false;
+    return true;
+}
+
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
+    // When Win-FG is OFF but HUD separation is ON, still bypass BOTW's 1528x1080 crush for FSR 4 / SGSR 2!
+    if (wfg_hud_sep_wanted() && g_wfg_hud.full_scene && g_wfg_hud.full_scene->image &&
+        g_wfg_hud.full_scene_frame == renderer_present_count() && (g_wfg_hud.ui_valid || g_wfg_hud.ui_draws > 0)) {
+        TexBackend *ui = (g_wfg_hud.ui_draws > 0 && g_wfg_hud.ui_img.image) ? &g_wfg_hud.ui_img : NULL;
+        vk_present_draw_scene_ui(cb, g_wfg_hud.full_scene, g_wfg_hud.full_scene_ro, ui, vx, vy, vw, vh, pv);
+        g_fsr4_polish_pending = false;
+        return;
+    }
     double ow = pv[6] > 0 ? vw / pv[6] : vw, oh = pv[7] > 0 ? vh / pv[7] : vh;  // (the whole image's size in the window)
     uint32_t iw, ih;
     VkImageView src = post_process(cb, b, ow, oh, &iw, &ih);
