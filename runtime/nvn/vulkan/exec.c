@@ -7823,10 +7823,131 @@ static void copy_buffer_(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_
 }
 
 static VkBufferCopy gfast_cp[GMAP_MAX];       // its copies heap -> gfast_buf (reversed after a storing dispatch)
+static bool gfast_cp_wr[GMAP_MAX];            // true: writable sbuf range (copy back); false: read-only ubuf range
 static int gfast_n;
 
 #ifdef __ANDROID__
 static VkDescriptorBufferInfo gfast_win;  // (gfast_prepare, heap placed: a window of the heap instead of a copy)
+
+// Compact 1-frame [vfx-proof] telemetry for rain_idle (slot 0) and bomb_1 (slot 1).
+typedef struct {
+    uint64_t hash;
+    uint32_t count, n_sbuf, n_ubuf, n_win;
+    uint32_t reason; // 0=win_ok, 1=empty, 2=gmap_max, 3=span>reach, 4=copy_ubuf_ok, 5=copy_sbuf_ok, 6=copy_fail
+    uint32_t span_mb;
+    bool store;
+    float cb10_0x2c;
+} VfxProofCs;
+
+typedef struct {
+    uint64_t frame;
+    bool active, done;
+    uint32_t cs_gmem_dispatches;
+    uint32_t gfast_win_ok, gfast_win_fallback, fb_empty, fb_gmap_max, fb_span;
+    uint32_t gfast_buf_ok, gfast_buf_fail, gfast_ubuf_used, gfast_copy_ubuf_rescued;
+    uint32_t gfast_win_clipped_ranges, dchain_count, gfast_win_count_max;
+    uint64_t min_off, max_off;
+    uint32_t ncs;
+    VfxProofCs cs[16];
+} VfxProofSnap;
+
+static VfxProofSnap g_vfx_proof[2];
+static int g_vfx_cur_slot = -1;
+static uint32_t g_vfx_last_win_n, g_vfx_last_reason, g_vfx_last_span_mb, g_vfx_last_nsbuf, g_vfx_last_nubuf;
+
+static int vfx_proof_slot_for_frame(uint64_t fno) {
+    extern int bench_runner_phase(void);
+    int p = bench_runner_phase();
+    int want = (p == 6 /* BENCH_PHASE_RAIN_IDLE */) ? 0 : (p == 7 /* BENCH_PHASE_BOMB_1 */) ? 1 : -1;
+    if (want < 0) {
+        if (g_vfx_cur_slot >= 0 && g_vfx_proof[g_vfx_cur_slot].active) {
+            g_vfx_proof[g_vfx_cur_slot].active = false;
+            g_vfx_proof[g_vfx_cur_slot].done = true;
+            g_vfx_cur_slot = -1;
+        }
+        return -1;
+    }
+    VfxProofSnap *s = &g_vfx_proof[want];
+    if (s->done) return -1;
+    if (!s->active) {
+        memset(s, 0, sizeof *s);
+        s->frame = fno;
+        s->active = true;
+        s->min_off = ~0ull;
+        g_vfx_cur_slot = want;
+    } else if (fno != s->frame) {
+        s->active = false;
+        s->done = true;
+        g_vfx_cur_slot = -1;
+        const char *tag = want == 0 ? "rain" : "bomb";
+        double min_mb = s->min_off != ~0ull ? (double)s->min_off / 1048576.0 : 0.0;
+        double max_mb = (double)s->max_off / 1048576.0;
+        double span_mb = (s->min_off != ~0ull && s->max_off > s->min_off) ? (double)(s->max_off - s->min_off) / 1048576.0 : 0.0;
+        LOG("[vfx-proof] %s f=%llu disp=%u win_ok=%u fb=%u(emp=%u gmap=%u span=%u) buf_ok=%u buf_fail=%u ubuf_win=%u ubuf_resc=%u clip=%u dchain=%u wmax=%u range=%.0f..%.0fMB(span=%.0f) max_sbuf=%lluMB bda=%d\n",
+            tag, (unsigned long long)s->frame, s->cs_gmem_dispatches, s->gfast_win_ok,
+            s->gfast_win_fallback, s->fb_empty, s->fb_gmap_max, s->fb_span,
+            s->gfast_buf_ok, s->gfast_buf_fail, s->gfast_ubuf_used, s->gfast_copy_ubuf_rescued,
+            s->gfast_win_clipped_ranges, s->dchain_count, s->gfast_win_count_max,
+            min_mb, max_mb, span_mb,
+            (unsigned long long)(g_vk.props.limits.maxStorageBufferRange >> 20), g_vk.bda ? 1 : 0);
+        for (uint32_t i = 0; i < s->ncs && i < 5u; i++) {
+            const VfxProofCs *c = &s->cs[i];
+            LOG("[vfx-proof] %s-cs%u hash=%llx n=%u st=%d sb=%u ub=%u win=%u rsn=%u span=%uMB cb10_2c=%.3f\n",
+                tag, i, (unsigned long long)c->hash, c->count, c->store ? 1 : 0,
+                c->n_sbuf, c->n_ubuf, c->n_win, c->reason, c->span_mb, c->cb10_0x2c);
+        }
+        return -1;
+    }
+    return want;
+}
+
+static void vfx_proof_note_cs(int slot, uint64_t hash, bool store, bool chained, float cb10_2c) {
+    if (slot < 0 || slot > 1) return;
+    VfxProofSnap *s = &g_vfx_proof[slot];
+    if (!s->active) return;
+    s->cs_gmem_dispatches++;
+    if (chained) s->dchain_count++;
+    uint32_t idx = s->ncs;
+    for (uint32_t i = 0; i < s->ncs; i++) {
+        if (s->cs[i].hash == hash) { idx = i; break; }
+    }
+    if (idx == s->ncs) {
+        if (s->ncs < 16u) s->ncs++;
+        else return;
+        s->cs[idx].hash = hash;
+    }
+    VfxProofCs *c = &s->cs[idx];
+    c->count++;
+    c->store = c->store || store;
+    if (g_vfx_last_nsbuf > c->n_sbuf) c->n_sbuf = g_vfx_last_nsbuf;
+    if (g_vfx_last_nubuf > c->n_ubuf) c->n_ubuf = g_vfx_last_nubuf;
+    if (g_vfx_last_win_n > c->n_win) c->n_win = g_vfx_last_win_n;
+    if (g_vfx_last_span_mb > c->span_mb) c->span_mb = g_vfx_last_span_mb;
+    if (c->reason == 0 || g_vfx_last_reason > c->reason) c->reason = g_vfx_last_reason;
+    if (cb10_2c > 0.0f) c->cb10_0x2c = cb10_2c;
+}
+
+void vk_vfx_proof_write_json(FILE *f) {
+    if (!f) return;
+    const char *names[2] = {"vfx_rain", "vfx_bomb"};
+    for (int i = 0; i < 2; i++) {
+        const VfxProofSnap *s = &g_vfx_proof[i];
+        double min_mb = (s->done && s->min_off != ~0ull) ? (double)s->min_off / 1048576.0 : 0.0;
+        double max_mb = s->done ? (double)s->max_off / 1048576.0 : 0.0;
+        double span_mb = (s->done && s->min_off != ~0ull && s->max_off > s->min_off)
+                             ? (double)(s->max_off - s->min_off) / 1048576.0 : 0.0;
+        fprintf(f,
+                ",\n  \"%s\": {\"done\": %d, \"disp\": %u, \"win_ok\": %u, \"fb\": %u, \"fb_emp\": %u, \"fb_gmap\": %u, \"fb_span\": %u, "
+                "\"buf_ok\": %u, \"buf_fail\": %u, \"ubuf_win\": %u, \"ubuf_resc\": %u, \"clip\": %u, \"dchain\": %u, \"wmax\": %u, "
+                "\"min_mb\": %.0f, \"max_mb\": %.0f, \"span_mb\": %.0f, \"max_sbuf_mb\": %llu, \"bda\": %d}",
+                names[i], s->done ? 1 : 0, s->cs_gmem_dispatches, s->gfast_win_ok,
+                s->gfast_win_fallback, s->fb_empty, s->fb_gmap_max, s->fb_span,
+                s->gfast_buf_ok, s->gfast_buf_fail, s->gfast_ubuf_used, s->gfast_copy_ubuf_rescued,
+                s->gfast_win_clipped_ranges, s->dchain_count, s->gfast_win_count_max,
+                min_mb, max_mb, span_mb,
+                (unsigned long long)(g_vk.props.limits.maxStorageBufferRange >> 20), g_vk.bda ? 1 : 0);
+    }
+}
 #endif
 
 static VkDescriptorBufferInfo gfast_info(void) {
@@ -7868,23 +7989,25 @@ static int gwin_merge_ranges(GfastWinRange *r, int n) {
 }
 #endif
 
-static void gfast_prepare(VkCommandBuffer cb) {
+static void gfast_prepare(VkCommandBuffer cb, int vfx_slot) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_VK_GMEM_FAST"); on = !e || atoi(e) != 0; }
     memset(gmap_tab, 0, sizeof gmap_tab);
     gfast_n = 0;
 #ifdef __ANDROID__
     gfast_win = (VkDescriptorBufferInfo){0};
+    g_vfx_last_win_n = g_vfx_last_reason = g_vfx_last_span_mb = g_vfx_last_nsbuf = g_vfx_last_nubuf = 0;
     if (!gcopy_mode) gc_size = 0;  // (a draw's gsnap_prepare copy: not this dispatch's)
 #endif
     gmem_info();  // (the heap import, made on first use)
     gfast_info();
     if (!on || !gmem_buf) return;
 #ifdef __ANDROID__
+    VfxProofSnap *vps = (vfx_slot >= 0 && vfx_slot <= 1 && g_vfx_proof[vfx_slot].active) ? &g_vfx_proof[vfx_slot] : NULL;
     // The heap placed in GPU memory (vk_heap_place) is already where the GPU works best (one memory, no bus): a
     // copy of the ranges and back, with full barriers around each dispatch, only cost time (~3 ms a frame of the
-    // overworld's light lists). Only its descriptor's reach is limited (maxStorageBufferRange, 2 GB on Adreno, the
-    // heap is larger): include BOTH bound storage buffers and uniform buffers (nn::vfx compute shaders load UBO
+    // overworld's light lists). Only its descriptor's reach is limited (maxStorageBufferRange, 2 GB on Adreno 830,
+    // 128 MB on Adreno 750): include BOTH bound storage buffers and uniform buffers (nn::vfx compute shaders load UBO
     // cb8..cb15 pointers via cb0 LDG) in the table, and anchor the window on high ranges when needed.
     if (!g_vk.host_import) {
         static int add_ubuf = -1;
@@ -7893,67 +8016,142 @@ static void gfast_prepare(VkCommandBuffer cb) {
             add_ubuf = !e || atoi(e) != 0;
         }
         GfastWinRange wr[16 + 18];
-        int wn = 0;
-        gwin_collect_bank(st.sbuf[5], 16, 0, wr, &wn);
+        int wn_sbuf = 0, wn = 0;
+        gwin_collect_bank(st.sbuf[5], 16, 0, wr, &wn_sbuf);
+        wn = wn_sbuf;
         if (add_ubuf) gwin_collect_bank(st.ubuf[5], 18, 0, wr, &wn);
+        int wn_ubuf = wn - wn_sbuf;
         int wm = gwin_merge_ranges(wr, wn);
+        g_vfx_last_nsbuf = (uint32_t)wn_sbuf;
+        g_vfx_last_nubuf = (uint32_t)wn_ubuf;
+        if (vps && wm > 0) {
+            if (wr[0].lo < vps->min_off) vps->min_off = wr[0].lo;
+            if (wr[wm - 1].hi > vps->max_off) vps->max_off = wr[wm - 1].hi;
+            g_vfx_last_span_mb = (uint32_t)((wr[wm - 1].hi - wr[0].lo) >> 20);
+        }
         if (!wm) {
             gmap_tab[GMAP_MAX * 4] = 0;
+            g_vfx_last_reason = 1;
+            if (vps) { vps->gfast_win_fallback++; vps->fb_empty++; }
             return;
         }
         uint64_t base = 0, reach = 0;
-        int k = gfast_win_build(wr, wm, gmem_size, g_vk.props.limits.maxStorageBufferRange,
-                                g_vk.props.limits.minStorageBufferOffsetAlignment, GMAP_MAX, gmap_tab, &base, &reach);
+        int reason = 0;
+        int k = gfast_win_build_ex(wr, wm, gmem_size, g_vk.props.limits.maxStorageBufferRange,
+                                   g_vk.props.limits.minStorageBufferOffsetAlignment, GMAP_MAX, gmap_tab,
+                                   &base, &reach, &reason);
         if (k > 0) {
             gfast_win = (VkDescriptorBufferInfo){gmem_buf, base, reach};
+            g_vfx_last_win_n = (uint32_t)k;
+            g_vfx_last_reason = 0;
+            if (vps) {
+                vps->gfast_win_ok++;
+                if (wn_ubuf > 0) vps->gfast_ubuf_used++;
+                if ((uint32_t)k > vps->gfast_win_count_max) vps->gfast_win_count_max = (uint32_t)k;
+                if (k < wm) vps->gfast_win_clipped_ranges += (uint32_t)(wm - k);
+            }
             return;
         }
-        // If no placed-heap window covers even one range (tiny maxStorageBufferRange), fall through
-        // to the st.sbuf[5] copy-back path below without copying read-only st.ubuf[5] ranges.
+        g_vfx_last_reason = (uint32_t)reason;
+        if (vps) {
+            vps->gfast_win_fallback++;
+            if (reason == 2) vps->fb_gmap_max++;
+            else if (reason == 3) vps->fb_span++;
+            else vps->fb_empty++;
+        }
     }
 #endif
-    struct { uint64_t lo, hi; } r[16];
-    int n = 0;
-    for (int i = 0; i < 16; i++) {  // heap offsets of the bound storage buffers, 256-aligned
-        uint64_t a = st.sbuf[5][i].addr, sz = st.sbuf[5][i].size;
-        if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE + sz > gmem_size) continue;
-        uint64_t lo = (a - HEAP_BASE) & ~255ull, hi = (a - HEAP_BASE + sz + 255) & ~255ull;
-        if (hi > gmem_size) hi = gmem_size;
-        int k = n++;
-        while (k > 0 && r[k - 1].lo > lo) { r[k] = r[k - 1]; k--; }  // (insertion sort by start)
-        r[k].lo = lo; r[k].hi = hi;
+    // Fallback gfast_buf copy path (triggered on Adreno 750 whenever sbuf+ubuf span > 128 MB or wm > GMAP_MAX):
+    // Copy writable st.sbuf[5] AND (when LARECOMP_VK_GFAST_COPY_UBUF!=0) read-only st.ubuf[5] (<= 1 MB per slot)
+    // into gfast_buf so nn::vfx shaders can resolve cb8..cb15 pointers via cb0 LDG. Read-only UBO ranges are
+    // NEVER copied back in gfast_finish(). If adding UBOs overflows GMAP_MAX/GFAST_SIZE, retry sbuf-only.
+    static int copy_ubuf = -1;
+    if (copy_ubuf < 0) {
+        const char *e = getenv("LARECOMP_VK_GFAST_COPY_UBUF");
+        copy_ubuf = !e || atoi(e) != 0;
     }
-    int m = 0;
-    for (int i = 0; i < n; i++) {  // merge overlapping / nearby ranges (a small gap costs less than another table entry)
-        if (m && r[i].lo <= r[m - 1].hi + 4096) { if (r[i].hi > r[m - 1].hi) r[m - 1].hi = r[i].hi; }
-        else r[m++] = r[i];
+    int n_out = 0;
+    bool used_ubuf_copy = false;
+    GfastCopyOp ops[GMAP_MAX];
+    for (int pass = 0; pass < 2; pass++) {
+        bool inc_ubuf = (pass == 0 && copy_ubuf);
+        if (pass == 0 && !copy_ubuf) continue;
+        GfastCopyRange raw[16 + 18];
+        int n = 0;
+        for (int i = 0; i < 16; i++) {
+            uint64_t a = st.sbuf[5][i].addr, sz = st.sbuf[5][i].size;
+            if (!a || !sz || a < HEAP_BASE || a - HEAP_BASE > gmem_size || sz > gmem_size - (a - HEAP_BASE)) continue;
+            uint64_t lo = (a - HEAP_BASE) & ~255ull, hi = (a - HEAP_BASE + sz + 255) & ~255ull;
+            if (hi > gmem_size) hi = gmem_size;
+            int k = n++;
+            while (k > 0 && raw[k - 1].lo > lo) { raw[k] = raw[k - 1]; k--; }
+            raw[k] = (GfastCopyRange){lo, hi, true};
+        }
+        int n_sbuf_only = n;
+        if (inc_ubuf) {
+            for (int i = 0; i < 18; i++) {
+                uint64_t a = st.ubuf[5][i].addr, sz = st.ubuf[5][i].size;
+                if (!a || !sz || sz > (1ull << 20) || a < HEAP_BASE || a - HEAP_BASE > gmem_size || sz > gmem_size - (a - HEAP_BASE)) continue;
+                uint64_t lo = (a - HEAP_BASE) & ~255ull, hi = (a - HEAP_BASE + sz + 255) & ~255ull;
+                if (hi > gmem_size) hi = gmem_size;
+                int k = n++;
+                while (k > 0 && raw[k - 1].lo > lo) { raw[k] = raw[k - 1]; k--; }
+                raw[k] = (GfastCopyRange){lo, hi, false};
+            }
+        }
+        GfastCopyRange merged[16 + 18];
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            if (m && raw[i].lo <= merged[m - 1].hi + 4096) {
+                if (raw[i].hi > merged[m - 1].hi) merged[m - 1].hi = raw[i].hi;
+                if (raw[i].writable) merged[m - 1].writable = true;
+            } else {
+                merged[m++] = raw[i];
+            }
+        }
+        uint64_t bytes = 0;
+        n_out = gfast_copy_build(merged, m, GFAST_SIZE, GMAP_MAX, gmap_tab, ops, &bytes);
+        if (n_out > 0) {
+            used_ubuf_copy = inc_ubuf && (n > n_sbuf_only);
+            break;
+        }
+        if (!inc_ubuf) break;
     }
-    VkBufferCopy cp[16];
-    uint64_t off = 0;
-    for (int i = 0; i < m; i++) {
-        uint64_t len = r[i].hi - r[i].lo;
-        if (m > GMAP_MAX || off + len > GFAST_SIZE) return;  // (too much: the heap as before)
-        cp[i] = (VkBufferCopy){r[i].lo, off, len};
-        gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
-        gmap_tab[i * 4 + 1] = (uint32_t)len;
-        gmap_tab[i * 4 + 2] = (uint32_t)(off >> 2);
-        off += (len + 255) & ~255ull;
+    if (!n_out) {
+        gmap_tab[GMAP_MAX * 4] = 0;
+#ifdef __ANDROID__
+        g_vfx_last_reason = 6;
+        if (vps) vps->gfast_buf_fail++;
+#endif
+        return;
     }
-    if (!m) return;
+    VkBufferCopy cp[GMAP_MAX];
+    for (int i = 0; i < n_out; i++) {
+        cp[i] = (VkBufferCopy){ops[i].src_off, ops[i].dst_off, ops[i].size};
+        gfast_cp_wr[i] = ops[i].writable;
+    }
     if (getenv("LARECOMP_LOG_GFAST")) {  // (debug) =<shader code address hex>: that shader's first tables
         static int nlog;
         if (st.program->stages[5].code_addr == strtoull(getenv("LARECOMP_LOG_GFAST"), NULL, 16) && nlog++ < 40) {
-            LOG("[gfast] cs %llx: %d ranges, %llu KB:", (unsigned long long)st.program->stages[5].code_addr, m, (unsigned long long)(off >> 10));
-            for (int i = 0; i < m; i++) LOG(" %llx+%llx", (unsigned long long)(r[i].lo + HEAP_BASE), (unsigned long long)(r[i].hi - r[i].lo));
+            LOG("[gfast] cs %llx: %d ranges (ubuf=%d):", (unsigned long long)st.program->stages[5].code_addr, n_out, used_ubuf_copy ? 1 : 0);
+            for (int i = 0; i < n_out; i++) LOG(" %llx+%llx(%s)", (unsigned long long)(cp[i].srcOffset + HEAP_BASE), (unsigned long long)cp[i].size, gfast_cp_wr[i] ? "rw" : "ro");
             LOG("\n");
         }
     }
     if (dchain_after) { vk_barrier_compute_to_read(cb); dchain_after = false; }
-    copy_buffer(cb, gmem_buf, gfast_buf, (uint32_t)m, cp);
+    copy_buffer(cb, gmem_buf, gfast_buf, (uint32_t)n_out, cp);
     vk_barrier_transfer_to_compute(cb);
-    gmap_tab[GMAP_MAX * 4] = (uint32_t)m;
-    memcpy(gfast_cp, cp, (size_t)m * sizeof cp[0]);
-    gfast_n = m;
+    memcpy(gfast_cp, cp, (size_t)n_out * sizeof cp[0]);
+    gfast_n = n_out;
+#ifdef __ANDROID__
+    g_vfx_last_win_n = (uint32_t)n_out;
+    g_vfx_last_reason = used_ubuf_copy ? 4 : 5;
+    if (vps) {
+        vps->gfast_buf_ok++;
+        if (used_ubuf_copy) vps->gfast_copy_ubuf_rescued++;
+        if ((uint32_t)n_out > vps->gfast_win_count_max) vps->gfast_win_count_max = (uint32_t)n_out;
+    }
+#endif
 }
 
 // Dispatches one after another with no barrier of the game's between them: NVN orders them only on
@@ -7985,10 +8183,16 @@ static void gfast_finish(VkCommandBuffer cb) {
 #endif
     if (!gfast_n) return;
     VkBufferCopy back[GMAP_MAX];
-    for (int i = 0; i < gfast_n; i++) back[i] = (VkBufferCopy){gfast_cp[i].dstOffset, gfast_cp[i].srcOffset, gfast_cp[i].size};
-    vk_barrier_compute_to_transfer(cb);
-    copy_buffer(cb, gfast_buf, gmem_buf, (uint32_t)gfast_n, back);
-    vk_barrier_transfer_to_gfx_compute(cb);
+    uint32_t nb = 0;
+    for (int i = 0; i < gfast_n; i++) {
+        if (!gfast_cp_wr[i]) continue;  // Never write back read-only st.ubuf[5] ranges
+        back[nb++] = (VkBufferCopy){gfast_cp[i].dstOffset, gfast_cp[i].srcOffset, gfast_cp[i].size};
+    }
+    if (nb > 0) {
+        vk_barrier_compute_to_transfer(cb);
+        copy_buffer(cb, gfast_buf, gmem_buf, nb, back);
+        vk_barrier_transfer_to_gfx_compute(cb);
+    }
     dchain_after = false;
     gfast_n = 0;
 }
@@ -10619,7 +10823,20 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         cs_snapped = cs_snap_prepare();
     }
 #endif
-    if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb);
+    int vfx_slot = -1;
+#ifdef __ANDROID__
+    if (cp->si->uses_gmem_map) vfx_slot = vfx_proof_slot_for_frame(renderer_present_count());
+#endif
+    if (cp->si->uses_gmem_map && !cs_snapped && !gcopied) gfast_prepare(cb, vfx_slot);
+#ifdef __ANDROID__
+    if (vfx_slot >= 0) {
+        float cb10_2c = 0.0f;
+        uint64_t ua = st.ubuf[5][10].addr, us = st.ubuf[5][10].size;
+        if (gmem_placed && ua >= HEAP_BASE && us >= 0x30 && ua - HEAP_BASE + 0x30 <= gmem_size)
+            memcpy(&cb10_2c, (const void *)(uintptr_t)(ua + 0x2c), sizeof cb10_2c);
+        vfx_proof_note_cs(vfx_slot, st.program->stages[5].code_addr, cp->si->uses_gmem_store, chained, cb10_2c);
+    }
+#endif
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);

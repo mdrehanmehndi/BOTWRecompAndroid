@@ -74,6 +74,7 @@ typedef struct {
     bool push_desc;               // VK_KHR_push_descriptor enabled and ready (device.c)
     uint32_t max_push_desc;       // VkPhysicalDevicePushDescriptorPropertiesKHR.maxPushDescriptors
     PFN_vkCmdPushDescriptorSetKHR cmd_push_desc;  // cached proc pointer for graphics push descriptors
+    bool bda;                     // VkPhysicalDeviceVulkan12Features.bufferDeviceAddress supported (probe only)
 #endif
     // window
     VkSurfaceKHR surface;

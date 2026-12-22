@@ -97,6 +97,35 @@ int main(void) {
     assert(gfast_win_build(wide_hi, 2, GMEM, 1024ull * MB, 256, GMAP_MAX, tab, &base, &reach) == 0);
     assert(base == 0 && reach == 1024ull * MB && tab[GMAP_MAX * 4] == 0);
 
+    // 8. Diagnostic reason codes on gfast_win_build_ex() for Adreno 750 (128 MB maxStorageBufferRange).
+    int reason = -1;
+    const GfastWinRange a750_span[] = {
+        {2400ull * MB, 2401ull * MB},
+        {2600ull * MB, 2601ull * MB},
+    };
+    memset(tab, 0, sizeof tab);
+    assert(gfast_win_build_ex(a750_span, 2, GMEM, 128ull * MB, 4, GMAP_MAX, tab, &base, &reach, &reason) == 0);
+    assert(reason == 3); // span > win_reach (128 MB)
+
+    reason = -1;
+    assert(gfast_win_build_ex(many, 40, GMEM, MAX_R, 256, GMAP_MAX, tab, &base, &reach, &reason) == 0);
+    assert(reason == 2); // GMAP_MAX exceeded
+
+    // 9. Fallback gfast_copy_build(): read-only UBO ranges stay writable=false while sbuf stays writable=true.
+    const GfastCopyRange cp_in[] = {
+        {2400ull * MB, 2400ull * MB + 65536ull, true},  // sbuf (copy back)
+        {2600ull * MB, 2600ull * MB + 4096ull,  false}, // ubuf (read-only: NEVER copy back)
+    };
+    GfastCopyOp ops[GMAP_MAX];
+    uint64_t bytes = 0;
+    memset(tab, 0, sizeof tab);
+    assert(gfast_copy_build(cp_in, 2, 32ull * MB, GMAP_MAX, tab, ops, &bytes) == 2);
+    assert(ops[0].writable == true && ops[0].dst_off == 0 && ops[0].size == 65536ull);
+    assert(ops[1].writable == false && ops[1].dst_off == 65536ull && ops[1].size == 4096ull);
+    assert(tab[GMAP_MAX * 4] == 2);
+    assert(tab[4] == (uint32_t)(2600ull * MB) && tab[6] == (uint32_t)(65536ull >> 2));
+    assert(bytes == 65536ull + 4096ull);
+
     printf("test_gfast_win: all tests passed!\n");
     return 0;
 }

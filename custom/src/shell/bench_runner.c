@@ -150,10 +150,12 @@ static void bm_write_and_exit(void) {
                 vd->raw_ms, vd->smooth_ms, vd->owed_ms, vd->grid_streak);
         const BenchVfrDiag *vb = g_vfr_bomb.valid ? &g_vfr_bomb : &g_vfr_last;
         fprintf(f,
-                "  \"vfr_bomb\": {\"ratio\": %.3f, \"vfr_iv\": %u, \"game_iv\": %u, \"ovr\": %u, \"paused\": %d, \"in_ev\": %d, \"gstep\": %.3f, \"raw_ms\": %.1f, \"smooth_ms\": %.1f, \"owed_ms\": %.1f}\n",
+                "  \"vfr_bomb\": {\"ratio\": %.3f, \"vfr_iv\": %u, \"game_iv\": %u, \"ovr\": %u, \"paused\": %d, \"in_ev\": %d, \"gstep\": %.3f, \"raw_ms\": %.1f, \"smooth_ms\": %.1f, \"owed_ms\": %.1f}",
                 vb->ratio, vb->vfr_iv, vb->game_iv, vb->ovr, vb->paused ? 1 : 0, vb->in_ev ? 1 : 0,
                 vb->gstep, vb->raw_ms, vb->smooth_ms, vb->owed_ms);
-        fprintf(f, "}\n");
+        extern void vk_vfx_proof_write_json(FILE *f) __attribute__((weak));
+        if (vk_vfx_proof_write_json) vk_vfx_proof_write_json(f);
+        fprintf(f, "\n}\n");
         fflush(f);
         fclose(f);
     }
@@ -186,6 +188,14 @@ bool bench_runner_active(void) {
     bool on = g_bm_init == 1 && g_sm.phase != BENCH_PHASE_OFF;
     pthread_mutex_unlock(&g_bm_lock);
     return on;
+}
+
+int bench_runner_phase(void) {
+    if (!bench_runner_active()) return BENCH_PHASE_OFF;
+    pthread_mutex_lock(&g_bm_lock);
+    int p = g_sm.phase;
+    pthread_mutex_unlock(&g_bm_lock);
+    return p;
 }
 
 bool bench_runner_tick_input(uint64_t *out_btn, int32_t *out_lx, int32_t *out_ly,
