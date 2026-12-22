@@ -1011,6 +1011,9 @@ void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]) {
 void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z, float tan_half_y, float aspect) {
     (void)scene_frame; (void)near_z; (void)far_z; (void)tan_half_y; (void)aspect;
 }
+void fsr4_bridge_push_cpu_proj_ex(uint64_t scene_frame, uint64_t proj_ptr, float near_z, float far_z, float tan_half_y, float aspect) {
+    (void)scene_frame; (void)proj_ptr; (void)near_z; (void)far_z; (void)tan_half_y; (void)aspect;
+}
 '''
 
     ws_src = (ROOT / 'runtime/hle/widescreen.c').read_text(encoding='utf-8')
