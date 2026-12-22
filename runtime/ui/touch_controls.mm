@@ -1746,6 +1746,20 @@ static uint64_t hold_frame(uint64_t now, bool picking) {  // (t_lock held)
 // a cutscene can still be skipped.
 #define EVENT_SHOW_MS 4000
 #define EVENT_WAIT_MS 500    // (this long into it, and after its last box)
+static atomic_bool hold_a_active;
+static SDL_FingerID hold_a_finger;
+static bool hold_a_event_now(void) {
+    if (editing) return false;
+    bool talk_ui = widescreen_talk() ||
+                   framepace_screen_active_190(74) ||
+                   framepace_screen_active_190(17) ||
+                   framepace_screen_active_190(76);
+    bool choice_cur = framepace_screen_active_190(68);
+    return custom_touch_is_hold_a_event(framepace_in_event(), framepace_event_name(),
+                                        framepace_paused(), framepace_in_menu(),
+                                        framepace_on_title(), talk_ui, choice_cur);
+}
+
 static atomic_bool event_hidden;
 static _Atomic uint64_t event_show_until;
 static void event_frame(void) {  // once a presented frame
@@ -1753,7 +1767,7 @@ static void event_frame(void) {  // once a presented frame
     uint64_t now = SDL_GetTicks();
     // (not widescreen_world_play: a new game's opening plays before the world is drawn)
     bool quiet = g_settings.touch_hide_events && !editing && framepace_in_event() && !framepace_in_menu() && !framepace_on_title() &&
-                 !widescreen_talk() && !widescreen_minimap_up();
+                 !widescreen_talk() && !widescreen_minimap_up() && !hold_a_event_now();
     if (!quiet) clear_ms = now;
     event_hidden = quiet && now - clear_ms > EVENT_WAIT_MS && now >= event_show_until;
 }
@@ -1808,6 +1822,10 @@ static void recompute(void) {  // (t_lock held; also once a frame: the power's h
     b |= hold_frame(now, pick >= 0 || wheel >= 0 || rune_goal >= 0 || now < keep_icons_until);
     bool goal = goal_step(now);
     if (goal) b |= 1ull << TB_UP;
+    if (hold_a_active) {
+        if (hold_a_event_now()) b |= 1ull << TB_A;
+        else hold_a_active = false;
+    }
     if (custom_hud_active()) {
         int32_t lx = g_touch_lx, ly = g_touch_ly, rx = g_touch_rx, ry = g_touch_ry;
         custom_hud_frame_apply(disp_w, disp_h, &b, &lx, &ly, &rx, &ry);
@@ -1989,6 +2007,7 @@ static bool icon_release(int f, bool cancelled) {  // (t_lock held)
 }
 
 static void release_all(void) {
+    hold_a_active = false;
     pthread_mutex_lock(&t_lock);
     bool voice_held = false;
     for (int i = 0; i < nfingers; i++) voice_held |= fingers[i].ctl == C_VOICE;
@@ -2256,6 +2275,34 @@ extern "C" bool touch_controls_event(const SDL_Event *e) {
     if (!editing && (menu_input_captured() || !g_settings.touch_controls || hide_auto)) { release_all(); return false; }  // (the menu's clicks)
     used = true;
     last_touch_ms = SDL_GetTicks();
+    if (!editing) {
+        bool hold_a_ev = hold_a_event_now();
+        if (e->type == SDL_EVENT_FINGER_DOWN && hold_a_ev && !hold_a_active) {
+            pthread_mutex_lock(&t_lock);
+            hold_a_active = true;
+            hold_a_finger = e->tfinger.fingerID;
+            recompute();
+            pthread_mutex_unlock(&t_lock);
+            event_hidden = false;
+            fprintf(stderr, "[hold-a-ev] DOWN ev='%s'\n", framepace_event_name());
+            return true;
+        }
+        if (hold_a_active) {
+            pthread_mutex_lock(&t_lock);
+            bool mine = hold_a_active && (e->tfinger.fingerID == hold_a_finger);
+            if (mine) {
+                if (e->type == SDL_EVENT_FINGER_MOTION) {
+                    if (!hold_a_ev) { hold_a_active = false; recompute(); }
+                } else if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
+                    hold_a_active = false;
+                    recompute();
+                    fprintf(stderr, "[hold-a-ev] UP ev='%s'\n", framepace_event_name());
+                }
+            }
+            pthread_mutex_unlock(&t_lock);
+            if (mine) return true;
+        }
+    }
     if (e->type == SDL_EVENT_FINGER_DOWN && g_settings.touch_hide_events && !editing) {
         event_show_until = SDL_GetTicks() + EVENT_SHOW_MS;
         if (event_hidden) { event_hidden = false; return true; }  // (it only brings the controls back)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -95,6 +96,18 @@ void custom_settings_set_aspect_preset(int preset);
 void custom_settings_camera_apply_preset(int preset);
 void custom_settings_camera_sync_preset(void);
 void custom_settings_camera_reset_defaults(void);
+
+
+// True when BOTW's live EventMgr is running an interactive Hold-A event (Master Sword pull)
+// with no dialogue box, choice cursor, pause, or menu open.
+static inline bool custom_touch_is_hold_a_event(bool in_event, const char *ev_name,
+                                                bool paused, bool in_menu, bool on_title,
+                                                bool talk_ui, bool choice_cursor) {
+    if (!in_event || !ev_name || !ev_name[0]) return false;
+    if (paused || in_menu || on_title || talk_ui || choice_cursor) return false;
+    return (strncmp(ev_name, "Get_MasterSword", 15) == 0) ||
+           (strncmp(ev_name, "Demo300_0", 9) == 0);
+}
 
 #ifdef __cplusplus
 }
