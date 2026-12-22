@@ -26,11 +26,12 @@ static inline void vfx_guard_reset(VfxGpuWriteGuard *g) {
 }
 
 // Decide whether cs_snap is enabled for placed-heap global memory (gwin_mode).
-// Default ON when gwin_mode is true; LARECOMP_VK_CS_SNAP=0 disables, =1 enables.
+// Default OFF (Phase 4.1b: cs_snap was not the rain slow-mo root cause; 50-55 fbcopy/f was).
+// LARECOMP_VK_CS_SNAP=1 opts in (protected by VfxGpuWriteGuard).
 static inline bool vfx_cs_snap_enabled(bool gwin_mode, const char *env_val) {
     if (!gwin_mode) return false;
     if (env_val && *env_val) return atoi(env_val) != 0;
-    return true;
+    return false;
 }
 
 // Record that a GPU draw or compute dispatch submitted as `seq` may write [lo, hi) in heap offsets.

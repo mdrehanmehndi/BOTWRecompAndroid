@@ -706,6 +706,8 @@ void input_frame(uint64_t frame) {
     host_test_frame(frame);
     extern bool g_benchmark;
     extern void benchmark_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+    extern bool bench_runner_tick_input(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+    if (bench_runner_tick_input(&script_buttons, &script_lx, &script_ly, &script_rx, &script_ry)) return;
     if (g_benchmark) {  // (its button on the title screen and its stick: hle/benchmark.c)
         uint64_t b;
         int32_t lx, ly, rx, ry;

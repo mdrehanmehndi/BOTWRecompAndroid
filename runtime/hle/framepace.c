@@ -42,6 +42,7 @@
 #include "../platform.h"
 #include "../settings.h"
 #include "../framepace.h"
+#include "../framepace_policy.h"
 #include "../touch_cam.h"
 
 #ifdef LARECOMP_NO_FFMPEG
@@ -640,6 +641,7 @@ void rt_vfr_update(uint64_t vfr) {
     static int last_target = -1;
     static double slow = 1;     // the step in console frames, averaged over about 20 (the interval follows it)
     static uint32_t last_iv;
+    static bool was_paused;
     static int log_every = -1;
     static uint64_t nframe;
     if (log_every < 0) log_every = env_int("LARECOMP_LOG_FRAMEPACE", 0);
@@ -648,16 +650,29 @@ void rt_vfr_update(uint64_t vfr) {
     last_t = now;
     float ratio;
     bool paused = paused_now();
+    extern double vk_frame_work_ms(void);
+    uint32_t iv = g_vfr_iv;
     if (paused) {
-        // paused (it updates twice a frame): the frame's length between presents, nothing owed
+        // paused (pause menu, map, or quick-switch Rune/Weapon wheel pause=4): the frame's length between presents,
+        // nothing owed, and DO NOT drift `slow`/`iv` toward 30/20 fps while paused (prevents 1-2s slow-mo on close).
         ratio = g_step;
         real = given = 0;
         last_target = -1;
+        was_paused = true;
     } else {
         if (s > 0.25) s = 0.25;  // (a load: not owed)
         double period = framepace_period_ns() / 1e9;
         int target = framepace_target();
-        if (target != last_target) smooth = period, last_step = 0;  // (a new pace: start from it)
+        bool unpause_snap = framepace_should_snap_unpause(was_paused, false, &iv, fps_mode_now(), vk_frame_work_ms());
+        was_paused = false;
+        if (target != last_target || unpause_snap) {
+            smooth = period;
+            last_step = 0;  // (a new pace or unpause from Rune Wheel: start at full pace, no 3%/frame slow-mo ramp)
+            if (unpause_snap) {
+                real = given = 0;
+                slow = period * 30.0;
+            }
+        }
         last_target = target;
         // Frame rate changed in the menu: the interval goes to the new one at once - its average took dozens of frames,
         // the frame loop's interval (nvn/objects.c, following this one) and the clock's ratio not matching meanwhile,
@@ -687,12 +702,12 @@ void rt_vfr_update(uint64_t vfr) {
         if (held || fabs(real - given) > 0.25) real = given;  // (nothing owed for a deliberate slow down)
     }
     // The interval switches some of the game's code between its 60 fps and 30 fps ways: only on a lasting change of
-    // the frame rate, never back and forth from one frame to the next.
+    // the frame rate, never back and forth from one frame to the next. Freeze interval updates while paused
+    // (including quick-switch Rune/Weapon wheel pause=4) so opening/closing the wheel never trips interval 3.
+    if (!paused) {
     slow += (ratio - slow) * 0.05;
-    uint32_t iv = g_vfr_iv;
     // (Frame rate 40 / 45: the game's 60 fps way, interval 1, whatever the ratio - at 40 (0.75) the rule below kept 2
     // while the frame loop ran at 1 (nvn/objects.c), the mismatch that sank Link at 20 fps)
-    extern double vk_frame_work_ms(void);
     static int no_escape = -1;
     if (no_escape < 0) no_escape = env_int("LARECOMP_NO_INTERVAL_ESCAPE", 0);
     double w = no_escape ? -1 : vk_frame_work_ms();
@@ -758,6 +773,7 @@ void rt_vfr_update(uint64_t vfr) {
         }
         if (!ev) told = false;
     }
+    } // (!paused)
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;
     if (!paused) g_frame_ratio = ratio;  // (the high frame rate fixes above)

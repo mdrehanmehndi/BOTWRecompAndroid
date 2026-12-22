@@ -1141,6 +1141,7 @@ void fsr4_bridge_push_cpu_proj_ex(uint64_t scene_frame, uint64_t proj_ptr, float
             run_fsr4_bridge_tests(compiler)
             run_winfg_tests(compiler)
             run_phase41_perf_vfx_tests(compiler)
+        run_phase41b_tests(compiler)
 
 def run_fsr4_bridge_tests(compiler):
     br_hdr = (ROOT / 'custom/src/vulkan/fsr4_bridge.h').read_text(encoding='utf-8')
@@ -1789,8 +1790,8 @@ int main(void) {
     {
         assert(vfx_cs_snap_enabled(false, NULL) == false);
         assert(vfx_cs_snap_enabled(false, "1") == false);
-        assert(vfx_cs_snap_enabled(true, NULL) == true);
-        assert(vfx_cs_snap_enabled(true, "") == true);
+        assert(vfx_cs_snap_enabled(true, NULL) == false);
+        assert(vfx_cs_snap_enabled(true, "") == false);
         assert(vfx_cs_snap_enabled(true, "0") == false);
         assert(vfx_cs_snap_enabled(true, "1") == true);
 
@@ -1894,6 +1895,127 @@ int main(void) {
 '''
     with tempfile.TemporaryDirectory(prefix='phase41-test-') as directory:
         binary = Path(directory) / 'test_phase41'
+        subprocess.run(
+            compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE',
+                        '-Wall', '-Wextra', '-Werror', f'-I{ROOT}', '-x', 'c', '-', '-o', str(binary)],
+            input=test_src.encode('utf-8'),
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)
+
+def run_phase41b_tests(compiler):
+    test_src = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "runtime/nvn/vulkan/fb_policy.h"
+#include "runtime/hle/framepace_policy.h"
+#include "custom/src/shell/bench_runner.h"
+
+int main(void) {
+    /* 1. fbcopy coalescing / Adreno 750 #129 protection + kill-switch */
+    {
+        /* Kill-switch (0) never coalesces */
+        assert(fb_snap_policy_should_coalesce(0, true, false, 1, false) == false);
+        assert(fb_snap_policy_should_coalesce(0, false, false, 1, false) == false);
+        /* Large snapshot never coalesces */
+        assert(fb_snap_policy_should_coalesce(1, false, false, 1, true) == false);
+        /* Read-only depth always coalesces (mathematically exact) */
+        assert(fb_snap_policy_should_coalesce(1, true, false, 1, false) == true);
+        assert(fb_snap_policy_should_coalesce(1, true, false, 6, false) == true);
+        /* STRICT #129 guard: depth-writing color self-reads NEVER coalesce */
+        assert(fb_snap_policy_should_coalesce(1, false, true, 1, false) == false);
+        assert(fb_snap_policy_should_coalesce(2, false, true, 1, false) == false);
+        assert(fb_snap_policy_should_coalesce(2, false, true, 6, false) == false);
+        /* Single-RT non-depth-writing VFX color coalesces in default mode 1 */
+        assert(fb_snap_policy_should_coalesce(1, false, false, 1, false) == true);
+        /* MRT non-depth-writing decals stay uncoalesced in mode 1, opt-in in mode 2 */
+        assert(fb_snap_policy_should_coalesce(1, false, false, 4, false) == false);
+        assert(fb_snap_policy_should_coalesce(2, false, false, 4, false) == true);
+    }
+
+    /* 2. Set-0 descriptor bind caching alongside set-1 push descriptors */
+    {
+        /* Cold / disabled / layout changed -> must bind */
+        assert(set0_bind_cache_need_bind(false, true, 1u, 0x10, 0x10, 2, 2, true) == true);
+        assert(set0_bind_cache_need_bind(true, false, 1u, 0x10, 0x10, 2, 2, true) == true);
+        assert(set0_bind_cache_need_bind(true, true, 0u, 0x10, 0x10, 2, 2, true) == true);
+        /* Identical set-0 + dyn offsets -> skip vkCmdBindDescriptorSets */
+        assert(set0_bind_cache_need_bind(true, true, 1u, 0x10, 0x10, 2, 2, true) == false);
+        /* Changed set-0 handle / dyn count / dyn bytes -> rebind */
+        assert(set0_bind_cache_need_bind(true, true, 1u, 0x10, 0x20, 2, 2, true) == true);
+        assert(set0_bind_cache_need_bind(true, true, 1u, 0x10, 0x10, 2, 3, true) == true);
+        assert(set0_bind_cache_need_bind(true, true, 1u, 0x10, 0x10, 2, 2, false) == true);
+    }
+
+    /* 3. framepace.c Rune-Wheel unpause snap & 101281018 vs 1011267c4 interval clamp */
+    {
+        /* Secondary caller requesting interval 3 while clock is at 2 gets clamped to 2 */
+        assert(framepace_clamp_present_interval(3, 2, 2) == 2);
+        assert(framepace_clamp_present_interval(3, 1, 5) == 2);
+        assert(framepace_clamp_present_interval(2, 2, 2) == 2);
+        /* Clock genuinely at 20 fps (vfr_iv=3) -> holds 3 */
+        assert(framepace_clamp_present_interval(2, 3, 2) == 3);
+        /* 40/45 fps mode (fps_mode=4) -> holds 1 */
+        assert(framepace_clamp_present_interval(3, 1, 4) == 1);
+        /* Unpause edge from Rune Wheel snaps and escapes transient interval=3 */
+        uint32_t iv = 3;
+        assert(framepace_should_snap_unpause(false, false, &iv, 2, 12.0) == false && iv == 3);
+        assert(framepace_should_snap_unpause(true, true, &iv, 2, 12.0) == false && iv == 3);
+        assert(framepace_should_snap_unpause(true, false, &iv, 2, 12.0) == true && iv == 1);
+        iv = 3;
+        assert(framepace_should_snap_unpause(true, false, &iv, 2, 22.0) == true && iv == 2);
+        iv = 3;
+        assert(framepace_should_snap_unpause(true, false, &iv, 3, 22.0) == true && iv == 3);
+    }
+
+    /* 4. bench_runner state machine (L -> A -> L bomb sequence, never Pause/Save) */
+    {
+        BenchSm sm = {0};
+        sm.phase = BENCH_PHASE_TITLE;
+        uint64_t b = 0; int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+        const uint64_t MS = 1000000ull;
+
+        /* Title taps A at 650ms */
+        assert(bench_sm_step(&sm, 100 * MS, true, false, &b, &lx, &ly, &rx, &ry) == true && b == 0);
+        assert(bench_sm_step(&sm, 750 * MS, true, false, &b, &lx, &ly, &rx, &ry) == true && b == BENCH_BTN_A);
+        /* Transition into world + 30 settle frames */
+        assert(bench_sm_step(&sm, 1000 * MS, false, true, &b, &lx, &ly, &rx, &ry) == true && sm.phase == BENCH_PHASE_WAIT_WORLD);
+        for (int i = 0; i < 30; i++) bench_sm_step(&sm, (1010 + i * 16) * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_RAIN_IDLE);
+        /* 4s still rain_idle -> bomb_1 */
+        uint64_t t_rain = sm.phase_start_ns;
+        bench_sm_step(&sm, t_rain + 4000 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_BOMB_1);
+        /* Bomb sequence: L (0..160) -> A (500..660) -> L (850..1010) -> advance at 3350 */
+        uint64_t tb = sm.phase_start_ns;
+        bench_sm_step(&sm, tb + 50 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_L);
+        bench_sm_step(&sm, tb + 550 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_A);
+        bench_sm_step(&sm, tb + 900 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(b == BENCH_BTN_L);
+        bench_sm_step(&sm, tb + 3400 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_BOMB_2);
+        /* Skip bomb_2 -> rune_wheel */
+        bench_sm_step(&sm, sm.phase_start_ns + 3400 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_RUNE_WHEEL);
+        uint64_t tw = sm.phase_start_ns;
+        bench_sm_step(&sm, tw + 200 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(ly == 32767 && b == BENCH_BTN_UP);
+        bench_sm_step(&sm, tw + 1000 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(ly == 32767 && b == 0);
+        bench_sm_step(&sm, tw + 3200 * MS, false, true, &b, &lx, &ly, &rx, &ry);
+        assert(sm.phase == BENCH_PHASE_DONE && sm.finished);
+        /* Never returns true after DONE */
+        assert(bench_sm_step(&sm, tw + 4000 * MS, false, true, &b, &lx, &ly, &rx, &ry) == false);
+    }
+
+    printf("PASS: phase4.1b host unit tests (fbcopy coalescing & #129 guard, set0 cache, Rune-Wheel unpause & interval clamp, bench_runner SM)\n");
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='phase41b-test-') as directory:
+        binary = Path(directory) / 'test_phase41b'
         subprocess.run(
             compiler + ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE',
                         '-Wall', '-Wextra', '-Werror', f'-I{ROOT}', '-x', 'c', '-', '-o', str(binary)],

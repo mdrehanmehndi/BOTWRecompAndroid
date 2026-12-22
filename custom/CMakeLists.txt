@@ -4,6 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 # Built separately from upstream runtime/ so upstream v0.8.2-beta stays cleanly isolated.
 add_library(botw_custom STATIC
     src/shell/bridge_impl.c
+    src/shell/bench_runner.c
     src/shell/config_hot.c
     src/shell/custom_settings.c
     src/shell/menu_custom_tabs.mm
