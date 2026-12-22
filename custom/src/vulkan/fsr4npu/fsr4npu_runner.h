@@ -24,7 +24,7 @@ typedef struct Fsr4NpuFrameParams {
     float fov_y_rad;
     bool depth_reversed;
     bool reset;
-    float sharpness;             // 0.0 = bypass CAS, >0.0 = 1-pass 5-tap CAS on 1920x1080 de-logged output
+    float sharpness;             // 0.0 = bypass CAS, >0.0 = 1-pass 5-tap CAS on active output grid
     uint64_t frame_seq;
 
     // Optional non-blocking hardware timestamp query pool slots (owned by fsr4_bridge)
@@ -35,10 +35,13 @@ typedef struct Fsr4NpuFrameParams {
     uint32_t prof_q_pre_e;
     uint32_t prof_q_post_s;
     uint32_t prof_q_post_e;
+    uint32_t prof_q_cas_s;
+    uint32_t prof_q_cas_e;
 
     // Optional per-frame telemetry outputs
     bool *out_in_bypassed;
     bool *out_used_npu;
+    bool *out_cas_ran;
     uint32_t *out_htp_us;
     uint32_t *out_wait_us;
     uint32_t *out_disp_cpu_us;
@@ -58,6 +61,7 @@ bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
 
 void fsr4npu_runner_on_reset(void);
 void fsr4npu_runner_on_resize(void);
+void fsr4npu_runner_set_idle(bool idle);
 
 #ifdef __cplusplus
 }

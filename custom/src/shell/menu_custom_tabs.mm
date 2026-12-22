@@ -176,9 +176,29 @@ void custom_menu_draw_fsr4_section(void) {
     };
     if (!cs->fsr4_bridge_enable || cs->fsr4_upscaler_mode != FSR4_UPSCALER_NPU) opt_disable_next();
     if (opt_choice("FSR 4 Sharpness (CAS)", &cs->fsr4_sharpness, sharp_opts, FSR4_SHARP_COUNT, FSR4_SHARP_MEDIUM,
-                   "1-pass Contrast Adaptive Sharpening (CAS) applied directly to FSR 4's de-logged 1920x1080 output "
+                   "1-pass Contrast Adaptive Sharpening (CAS) applied directly to FSR 4's de-logged output grid "
                    "before scaling to display resolution (clamped to the 5-tap neighborhood to prevent halo ringing). "
                    "Off bypasses the pass with zero GPU cost.")) {
+        custom_settings_save();
+    }
+    static const char *const grid_opts[FSR4_GRID_COUNT] = {
+        "7:5 Fast (1600x1120)", "7:5 Sharp (1984x1408)", "16:9 Classic (1920x1080)"
+    };
+    if (!cs->fsr4_bridge_enable || cs->fsr4_upscaler_mode != FSR4_UPSCALER_NPU) opt_disable_next();
+    if (opt_choice("FSR 4 Output Grid", &cs->fsr4_output_grid, grid_opts, FSR4_GRID_COUNT, FSR4_GRID_75_FAST,
+                   "Native NPU output tensor grid for FSR 4.1.2 Lite. 7:5 Fast (1600x1120) renders true square 7:5 "
+                   "pixels faster than 1080p; 7:5 Sharp (1984x1408) boosts clarity on high-res 7:5 displays; "
+                   "16:9 Classic uses 1920x1080 baseline. Cached on-device per resolution.")) {
+        custom_settings_save();
+    }
+    static const char *const pwr_opts[FSR4_NPU_PWR_COUNT] = {
+        "Auto (Thermal Guard)", "Eco", "Balanced", "Performance"
+    };
+    if (!cs->fsr4_bridge_enable || cs->fsr4_upscaler_mode != FSR4_UPSCALER_NPU) opt_disable_next();
+    if (opt_choice("FSR 4 NPU Power", &cs->fsr4_npu_power, pwr_opts, FSR4_NPU_PWR_COUNT, FSR4_NPU_PWR_AUTO,
+                   "Hexagon HTP v75 power governor with idle sleep enabled between frames and in menus. "
+                   "Auto (Thermal Guard) runs Balanced and steps down to Eco/SVS at >=84C (recovering at <=78C) "
+                   "to protect CPU/GPU clocks from throttling.")) {
         custom_settings_save();
     }
     if (!cs->fsr4_bridge_enable) opt_disable_next();

@@ -20,9 +20,15 @@ extern "C" {
 typedef struct WlFsr412Lite WlFsr412Lite;
 
 WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, const char *fsr4_dir, const char *power_mode);
+WlFsr412Lite *wl_fsr412_lite_create_grid(const WlVkDispatch *vk, const char *fsr4_dir, const char *power_mode,
+                                         uint32_t out_w, uint32_t out_h);
 void          wl_fsr412_lite_destroy(WlFsr412Lite *ctx);
 void          wl_fsr412_lite_reset(WlFsr412Lite *ctx);
 void          wl_fsr412_lite_release_sync_events(WlFsr412Lite *ctx);
+void          wl_fsr412_lite_set_power_mode(WlFsr412Lite *ctx, const char *power_mode);
+int           wl_fsr412_lite_needs_1080p_fallback(const WlFsr412Lite *ctx);
+uint32_t      wl_fsr412_lite_out_w(const WlFsr412Lite *ctx);
+uint32_t      wl_fsr412_lite_out_h(const WlFsr412Lite *ctx);
 int           wl_fsr412_lite_is_gpu_ready(const WlFsr412Lite *ctx);
 int           wl_fsr412_lite_is_npu_ready(const WlFsr412Lite *ctx);
 const char   *wl_fsr412_lite_npu_state(const WlFsr412Lite *ctx);

@@ -42,6 +42,21 @@ enum {
 };
 
 enum {
+    FSR4_NPU_PWR_AUTO  = 0, // Auto (Thermal Guard: Balanced, steps down >=84C -> Eco, recovers <=78C)
+    FSR4_NPU_PWR_ECO   = 1, // Eco (POWER_SAVER / SVS)
+    FSR4_NPU_PWR_BAL   = 2, // Balanced
+    FSR4_NPU_PWR_PERF  = 3, // Performance
+    FSR4_NPU_PWR_COUNT = 4
+};
+
+enum {
+    FSR4_GRID_75_FAST     = 0, // 7:5 Fast (1600x1120)
+    FSR4_GRID_75_SHARP    = 1, // 7:5 Sharp (1984x1408)
+    FSR4_GRID_169_CLASSIC = 2, // 16:9 Classic (1920x1080)
+    FSR4_GRID_COUNT       = 3
+};
+
+enum {
     FSR4_DBG_OFF      = 0,
     FSR4_DBG_MV       = 1,  // Motion Vectors (static = pure black, smooth soft R/G/B/C directional colors)
     FSR4_DBG_DEPTH    = 2,  // Linearized full-res depth (near = bright, far = dark, sky = pure black)
@@ -157,6 +172,26 @@ bool fsr4_bridge_accept_proj(bool have_cur_in_frame, float cur_near, float cur_f
 // Pure helper: compute exact 1.00x UV framing scale (ov_sx, ov_sy) for an upscaled image.
 void fsr4_bridge_compute_override_scale(uint32_t out_w, uint32_t out_h, uint32_t color_w, uint32_t color_h,
                                         float *out_sx, float *out_sy);
+
+// Pure helpers: FSR 4 NPU thermal guard (hysteresis >=84C step-down, <=78C recovery) & 7:5 output grid math.
+enum {
+    FSR4_THERMAL_STEP_DOWN_C = 84,
+    FSR4_THERMAL_RECOVER_C   = 78,
+};
+
+typedef struct Fsr4ThermalGovState {
+    bool     throttled;
+    int      last_temp_c;
+    uint64_t last_sample_ns;
+} Fsr4ThermalGovState;
+
+const char *fsr4_npu_thermal_step(Fsr4ThermalGovState *st, int npu_power_setting, int temp_c);
+void        fsr4_npu_grid_dims(int grid_mode, uint32_t *out_w, uint32_t *out_h);
+bool        fsr4_npu_grid_aligned(uint32_t out_w, uint32_t out_h);
+void        fsr4_npu_ahb_layout(uint32_t out_w, uint32_t out_h,
+                                uint32_t *out_in_bytes, uint32_t *out_out_offset,
+                                uint32_t *out_slot_stride, uint32_t *out_ahb_bytes);
+int         fsr4_read_soc_temp_c(void);
 
 // Vulkan render-thread hooks (guarded so pure-C callers without vk.h stay clean)
 #ifdef FSR4_BRIDGE_VULKAN

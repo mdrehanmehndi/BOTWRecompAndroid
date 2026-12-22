@@ -1576,7 +1576,78 @@ int main(void) {
         assert(out[0] >= 0.10f && out[0] <= 0.95f);
     }
 
-    printf("PASS: fsr4_bridge Phase 3.4 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 3x3 color-box reactive, 1.00x scale, cuts, smooth FOV jitter keep-alive, mipLodBias, CAS 5-tap)\n");
+    /* 14. NPU Thermal Governor hysteresis (84C step-down -> Eco/SVS, 80C hold, 78C recover -> Balanced) */
+    {
+        Fsr4ThermalGovState st;
+        memset(&st, 0, sizeof st);
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_AUTO, 75), "balanced") == 0);
+        assert(!st.throttled);
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_AUTO, 83), "balanced") == 0);
+        assert(!st.throttled);
+        /* >= 84C (85C) steps down to eco */
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_AUTO, 85), "eco") == 0);
+        assert(st.throttled);
+        /* 80C holds throttled eco (hysteresis prevents oscillation) */
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_AUTO, 80), "eco") == 0);
+        assert(st.throttled);
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_AUTO, 79), "eco") == 0);
+        assert(st.throttled);
+        /* <= 78C (77C) recovers to balanced */
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_AUTO, 77), "balanced") == 0);
+        assert(!st.throttled);
+        /* 80C holds balanced */
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_AUTO, 80), "balanced") == 0);
+        assert(!st.throttled);
+        /* Explicit manual modes override thermal state */
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_ECO, 50), "eco") == 0);
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_BAL, 90), "balanced") == 0);
+        assert(strcmp(fsr4_npu_thermal_step(&st, FSR4_NPU_PWR_PERF, 90), "performance") == 0);
+    }
+
+    /* 15. 7:5 Output Grid sizing, alignment, AHB tensor buffer math & override scale */
+    {
+        uint32_t gw = 0, gh = 0;
+        fsr4_npu_grid_dims(FSR4_GRID_75_FAST, &gw, &gh);
+        assert(gw == 1600u && gh == 1120u);
+        assert((gw % 64u) == 0u && (gh % 32u) == 0u);
+        assert(fsr4_npu_grid_aligned(gw, gh));
+
+        fsr4_npu_grid_dims(FSR4_GRID_75_SHARP, &gw, &gh);
+        assert(gw == 1984u && gh == 1408u);
+        assert((gw % 64u) == 0u && (gh % 64u) == 0u);
+        assert(fsr4_npu_grid_aligned(gw, gh));
+
+        fsr4_npu_grid_dims(FSR4_GRID_169_CLASSIC, &gw, &gh);
+        assert(gw == 1920u && gh == 1080u);
+        assert((gw % 64u) == 0u && (gh % 8u) == 0u);
+        assert(fsr4_npu_grid_aligned(gw, gh));
+
+        assert(!fsr4_npu_grid_aligned(1274u, 900u));
+        assert(!fsr4_npu_grid_aligned(1602u, 1120u));
+
+        uint32_t in_b = 0, out_off = 0, stride = 0, total = 0;
+        fsr4_npu_ahb_layout(1920u, 1080u, &in_b, &out_off, &stride, &total);
+        assert(in_b == 8342464u && out_off == 16687104u && stride == 25030656u && total == 50061312u);
+
+        fsr4_npu_ahb_layout(1600u, 1120u, &in_b, &out_off, &stride, &total);
+        assert(in_b == 802u * 562u * 16u);
+        assert((out_off % 4096u) == 0u && out_off >= 2u * in_b);
+        assert((stride % 4096u) == 0u && stride >= out_off + in_b);
+        assert(total == 2u * stride);
+
+        fsr4_npu_ahb_layout(1984u, 1408u, &in_b, &out_off, &stride, &total);
+        assert(in_b == 994u * 706u * 16u);
+        assert((out_off % 4096u) == 0u && out_off >= 2u * in_b);
+        assert((stride % 4096u) == 0u && stride >= out_off + in_b);
+        assert(total == 2u * stride);
+
+        fsr4_bridge_compute_override_scale(1600u, 1120u, 1274u, 900u, &os_x, &os_y);
+        assert(fabsf(os_x * 1274.0f - 1600.0f) < 1e-3f && fabsf(os_y * 900.0f - 1120.0f) < 1e-3f);
+        fsr4_bridge_compute_override_scale(1984u, 1408u, 1274u, 900u, &os_x, &os_y);
+        assert(fabsf(os_x * 1274.0f - 1984.0f) < 1e-3f && fabsf(os_y * 900.0f - 1408.0f) < 1e-3f);
+    }
+
+    printf("PASS: fsr4_bridge Phase 3.4 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 3x3 color-box reactive, 1.00x scale, cuts, smooth FOV jitter keep-alive, mipLodBias, CAS 5-tap, NPU thermal guard, 7:5 grid sizing)\n");
     return 0;
 }
 '''

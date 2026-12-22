@@ -44,6 +44,8 @@ static CustomSettings g_custom = {
     .fsr4_upscaler_mode = 0,
     .fsr4_target_scale = 0,
     .fsr4_sharpness = 2,
+    .fsr4_npu_power = 0,
+    .fsr4_output_grid = 0,
     .fsr4_jitter_enable = false,
     .fsr4_mip_lod_bias = 0,
     .fsr4_debug_view = 0,
@@ -80,6 +82,8 @@ static const CustomSettings g_custom_defaults = {
     .fsr4_upscaler_mode = 0,
     .fsr4_target_scale = 0,
     .fsr4_sharpness = 2,
+    .fsr4_npu_power = 0,
+    .fsr4_output_grid = 0,
     .fsr4_jitter_enable = false,
     .fsr4_mip_lod_bias = 0,
     .fsr4_debug_view = 0,
@@ -192,6 +196,8 @@ static void sanitize_locked(void) {
     if (g_custom.fsr4_upscaler_mode < 0 || g_custom.fsr4_upscaler_mode > 2) g_custom.fsr4_upscaler_mode = 0;
     if (g_custom.fsr4_target_scale < 0 || g_custom.fsr4_target_scale > 2) g_custom.fsr4_target_scale = 0;
     if (g_custom.fsr4_sharpness < 0 || g_custom.fsr4_sharpness > 3) g_custom.fsr4_sharpness = 2;
+    if (g_custom.fsr4_npu_power < 0 || g_custom.fsr4_npu_power > 3) g_custom.fsr4_npu_power = 0;
+    if (g_custom.fsr4_output_grid < 0 || g_custom.fsr4_output_grid > 2) g_custom.fsr4_output_grid = 0;
     if (g_custom.fsr4_mip_lod_bias < 0 || g_custom.fsr4_mip_lod_bias > 6) g_custom.fsr4_mip_lod_bias = 0;
     if (g_custom.fsr4_debug_view < 0 || g_custom.fsr4_debug_view > 4) g_custom.fsr4_debug_view = 0;
     if (g_custom.winfg_mode < 0 || g_custom.winfg_mode > 2) g_custom.winfg_mode = 0;
@@ -289,6 +295,12 @@ static bool parse_ini_file_locked(const char *path, bool legacy_import) {
         } else if (!strcmp(key, "fsr4_sharpness")) {
             g_custom.fsr4_sharpness = atoi(val);
             imported_any = true;
+        } else if (!strcmp(key, "fsr4_npu_power")) {
+            g_custom.fsr4_npu_power = atoi(val);
+            imported_any = true;
+        } else if (!strcmp(key, "fsr4_output_grid")) {
+            g_custom.fsr4_output_grid = atoi(val);
+            imported_any = true;
         } else if (!strcmp(key, "fsr4_jitter_enable")) {
             g_custom.fsr4_jitter_enable = atoi(val) != 0;
             imported_any = true;
@@ -355,6 +367,8 @@ static void save_locked(void) {
     fprintf(f, "fsr4_upscaler_mode = %d\n", g_custom.fsr4_upscaler_mode);
     fprintf(f, "fsr4_target_scale = %d\n", g_custom.fsr4_target_scale);
     fprintf(f, "fsr4_sharpness = %d\n", g_custom.fsr4_sharpness);
+    fprintf(f, "fsr4_npu_power = %d\n", g_custom.fsr4_npu_power);
+    fprintf(f, "fsr4_output_grid = %d\n", g_custom.fsr4_output_grid);
     fprintf(f, "fsr4_jitter_enable = %d\n", g_custom.fsr4_jitter_enable ? 1 : 0);
     fprintf(f, "fsr4_mip_lod_bias = %d\n", g_custom.fsr4_mip_lod_bias);
     fprintf(f, "fsr4_debug_view = %d\n", g_custom.fsr4_debug_view);

@@ -13191,7 +13191,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                     g_fsr4_polish_pending = true;
                     renderer_submit();
                 } else {
-                    g_fsr4_polish_pending = (ov_img->width <= 1920u && ov_img->height <= 1080u &&
+                    g_fsr4_polish_pending = (ov_img->width <= 1984u && ov_img->height <= 1408u &&
                                              fsr4_bridge_temporal_upscaler_active());
                 }
                 return; // auto-bypasses stock SGSR 1 / FSR 1 at RS_SCENE; polishes 1920x1080 -> display in post_process()

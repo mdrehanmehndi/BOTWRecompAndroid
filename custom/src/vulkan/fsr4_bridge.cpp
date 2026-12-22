@@ -576,9 +576,76 @@ bool fsr4_bridge_match_and_jitter_mat4(const float mat[16], const double canon_p
     return false;
 }
 
+const char *fsr4_npu_thermal_step(Fsr4ThermalGovState *st, int npu_power_setting, int temp_c) {
+    if (!st) return "balanced";
+    if (npu_power_setting == FSR4_NPU_PWR_ECO) {
+        st->throttled = false;
+        return "eco";
+    }
+    if (npu_power_setting == FSR4_NPU_PWR_BAL) {
+        st->throttled = false;
+        return "balanced";
+    }
+    if (npu_power_setting == FSR4_NPU_PWR_PERF) {
+        st->throttled = false;
+        return "performance";
+    }
+    // FSR4_NPU_PWR_AUTO (Thermal Guard): hysteresis >=84C -> eco, <=78C -> balanced
+    if (temp_c >= 0) {
+        st->last_temp_c = temp_c;
+        if (!st->throttled && temp_c >= FSR4_THERMAL_STEP_DOWN_C) {
+            st->throttled = true;
+        } else if (st->throttled && temp_c <= FSR4_THERMAL_RECOVER_C) {
+            st->throttled = false;
+        }
+    }
+    return st->throttled ? "eco" : "balanced";
+}
+
+void fsr4_npu_grid_dims(int grid_mode, uint32_t *out_w, uint32_t *out_h) {
+    uint32_t w = 1600u, h = 1120u;
+    if (grid_mode == FSR4_GRID_75_SHARP) {
+        w = 1984u; h = 1408u;
+    } else if (grid_mode == FSR4_GRID_169_CLASSIC) {
+        w = 1920u; h = 1080u;
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+bool fsr4_npu_grid_aligned(uint32_t out_w, uint32_t out_h) {
+    return out_w >= 640u && out_h >= 480u &&
+           (out_w % 32u) == 0u && (out_h % 8u) == 0u;
+}
+
+void fsr4_npu_ahb_layout(uint32_t out_w, uint32_t out_h,
+                         uint32_t *out_in_bytes, uint32_t *out_out_offset,
+                         uint32_t *out_slot_stride, uint32_t *out_ahb_bytes) {
+    uint32_t net_w = out_w / 2u;
+    uint32_t net_h = out_h / 2u;
+    uint32_t in_bytes = (net_w + 2u) * (net_h + 2u) * 16u;
+    uint32_t out_off  = ((2u * in_bytes + 4095u) / 4096u) * 4096u;
+    uint32_t stride   = ((out_off + in_bytes + 4095u) / 4096u) * 4096u;
+    uint32_t total    = 2u * stride;
+    if (out_in_bytes)    *out_in_bytes    = in_bytes;
+    if (out_out_offset)  *out_out_offset  = out_off;
+    if (out_slot_stride) *out_slot_stride = stride;
+    if (out_ahb_bytes)   *out_ahb_bytes   = total;
+}
+
 // ============================================================================
 // Runtime Settings Queries (zero-overhead when OFF)
 // ============================================================================
+
+int fsr4_read_soc_temp_c(void) {
+    FILE *f = fopen("/sys/class/thermal/thermal_zone10/temp", "r");
+    if (!f) return -1;
+    int mc = 0;
+    int ok = fscanf(f, "%d", &mc);
+    fclose(f);
+    if (ok != 1) return -1;
+    return (mc > 1000) ? (mc / 1000) : mc;
+}
 
 bool fsr4_bridge_is_enabled(void) {
     return custom_settings_get()->fsr4_bridge_enable;
@@ -815,7 +882,7 @@ layout(std140, set = 0, binding = 3) uniform BridgeParams {
     vec2  pad1;
     float nearZ;
     float farZ;
-    uint  flags;      // bit0: reset, bit1: reversed_z, bit2: upside_down, bit3: ndc_y_up, bit4: has_prev_color
+    uint  flags;      // bit0: reset, bit1: reversed_z, bit2: upside_down, bit3: ndc_y_up, bit4: has_prev_color, bit5: skip_reactive
     uint  pad0;
 } p;
 
@@ -858,15 +925,19 @@ void main() {
     float rawD = sampleRawDepth(dPx, dMax);
     bool revZ = (p.flags & 2u) != 0u;
     bool isSky = revZ ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+    bool skipReact = (p.flags & 32u) != 0u;
 
-    float linC = linearizeDepth(rawD);
-    float dL = linearizeDepth(sampleRawDepth(dPx - ivec2(1, 0), dMax));
-    float dR = linearizeDepth(sampleRawDepth(dPx + ivec2(1, 0), dMax));
-    float dU = linearizeDepth(sampleRawDepth(dPx - ivec2(0, 1), dMax));
-    float dD = linearizeDepth(sampleRawDepth(dPx + ivec2(0, 1), dMax));
-    float maxDiff = max(max(abs(dL - linC), abs(dR - linC)), max(abs(dU - linC), abs(dD - linC)));
-    float relGrad = maxDiff / max(linC, 0.25);
-    float reactive = isSky ? 0.75 : clamp(smoothstep(0.03, 0.16, relGrad), 0.0, 1.0);
+    float reactive = 0.0;
+    if (!skipReact) {
+        float linC = linearizeDepth(rawD);
+        float dL = linearizeDepth(sampleRawDepth(dPx - ivec2(1, 0), dMax));
+        float dR = linearizeDepth(sampleRawDepth(dPx + ivec2(1, 0), dMax));
+        float dU = linearizeDepth(sampleRawDepth(dPx - ivec2(0, 1), dMax));
+        float dD = linearizeDepth(sampleRawDepth(dPx + ivec2(0, 1), dMax));
+        float maxDiff = max(max(abs(dL - linC), abs(dR - linC)), max(abs(dU - linC), abs(dD - linC)));
+        float relGrad = maxDiff / max(linC, 0.25);
+        reactive = isSky ? 0.75 : clamp(smoothstep(0.03, 0.16, relGrad), 0.0, 1.0);
+    }
 
     vec2 mvPx = vec2(0.0);
     if ((p.flags & 1u) == 0u) {
@@ -921,7 +992,9 @@ void main() {
     }
 
     imageStore(uMotionOut, gid, vec4(mvPx, 0.0, 0.0));
-    imageStore(uReactiveOut, gid, vec4(reactive, 0.0, 0.0, 0.0));
+    if (!skipReact) {
+        imageStore(uReactiveOut, gid, vec4(reactive, 0.0, 0.0, 0.0));
+    }
 }
 )GLSL";
 
@@ -1266,6 +1339,7 @@ enum {
     PQ_PRE_S  = 6u, PQ_PRE_E  = 7u,
     PQ_POST_S = 8u, PQ_POST_E = 9u,
     PQ_S2_S   = 10u, PQ_S2_E  = 11u,
+    PQ_CAS_S  = 12u, PQ_CAS_E = 13u,
 };
 
 enum {
@@ -1292,8 +1366,8 @@ struct Fsr4ProfState {
     int cur_mode = PM_NONE;
     uint32_t n = 0;
     uint64_t t_win_ns = 0;
-    uint32_t gpu_n_botw = 0, gpu_n_br = 0, gpu_n_in = 0, gpu_n_pre = 0, gpu_n_post = 0, gpu_n_s2 = 0;
-    double botw_ms = 0.0, br_ms = 0.0, in_ms = 0.0, pre_ms = 0.0, post_ms = 0.0, s2_ms = 0.0;
+    uint32_t gpu_n_botw = 0, gpu_n_br = 0, gpu_n_in = 0, gpu_n_pre = 0, gpu_n_post = 0, gpu_n_cas = 0, gpu_n_s2 = 0;
+    double botw_ms = 0.0, br_ms = 0.0, in_ms = 0.0, pre_ms = 0.0, post_ms = 0.0, cas_ms = 0.0, s2_ms = 0.0;
     uint64_t htp_us = 0, wait_us = 0, disp_us = 0, br_cpu_us = 0;
     uint32_t htp_max_us = 0, wait_max_us = 0, disp_max_us = 0;
     uint32_t fb_count = 0;
@@ -1310,13 +1384,7 @@ static uint64_t prof_now_ns(void) {
 }
 
 static int prof_read_temp_c(void) {
-    FILE *f = fopen("/sys/class/thermal/thermal_zone10/temp", "r");
-    if (!f) return -1;
-    int mc = 0;
-    int ok = fscanf(f, "%d", &mc);
-    fclose(f);
-    if (ok != 1) return -1;
-    return (mc > 1000) ? (mc / 1000) : mc;
+    return fsr4_read_soc_temp_c();
 }
 
 static void prof_reset_window(int new_mode, uint64_t now_ns) {
@@ -1324,8 +1392,8 @@ static void prof_reset_window(int new_mode, uint64_t now_ns) {
     g_prof.n = 0;
     g_prof.t_win_ns = now_ns;
     g_prof.gpu_n_botw = g_prof.gpu_n_br = g_prof.gpu_n_in = 0;
-    g_prof.gpu_n_pre = g_prof.gpu_n_post = g_prof.gpu_n_s2 = 0;
-    g_prof.botw_ms = g_prof.br_ms = g_prof.in_ms = g_prof.pre_ms = g_prof.post_ms = g_prof.s2_ms = 0.0;
+    g_prof.gpu_n_pre = g_prof.gpu_n_post = g_prof.gpu_n_cas = g_prof.gpu_n_s2 = 0;
+    g_prof.botw_ms = g_prof.br_ms = g_prof.in_ms = g_prof.pre_ms = g_prof.post_ms = g_prof.cas_ms = g_prof.s2_ms = 0.0;
     g_prof.htp_us = g_prof.wait_us = g_prof.disp_us = g_prof.br_cpu_us = 0;
     g_prof.htp_max_us = g_prof.wait_max_us = g_prof.disp_max_us = 0;
     g_prof.fb_count = 0;
@@ -1386,6 +1454,7 @@ static void prof_harvest_slot(uint32_t s) {
     read_pair(3u, PQ_PRE_S,  PQ_PRE_E,  &g_prof.pre_ms,  &g_prof.gpu_n_pre);
     read_pair(4u, PQ_POST_S, PQ_POST_E, &g_prof.post_ms, &g_prof.gpu_n_post);
     read_pair(5u, PQ_S2_S,   PQ_S2_E,   &g_prof.s2_ms,   &g_prof.gpu_n_s2);
+    read_pair(6u, PQ_CAS_S,  PQ_CAS_E,  &g_prof.cas_ms,  &g_prof.gpu_n_cas);
 }
 
 static void prof_record_and_maybe_log(int mode, uint32_t htp_us, uint32_t wait_us,
@@ -1416,6 +1485,7 @@ static void prof_record_and_maybe_log(int mode, uint32_t htp_us, uint32_t wait_u
     double in_m = g_prof.gpu_n_in   ? (g_prof.in_ms   / g_prof.gpu_n_in)   : 0.0;
     double pre  = g_prof.gpu_n_pre  ? (g_prof.pre_ms  / g_prof.gpu_n_pre)  : 0.0;
     double post = g_prof.gpu_n_post ? (g_prof.post_ms / g_prof.gpu_n_post) : 0.0;
+    double cas  = g_prof.gpu_n_cas  ? (g_prof.cas_ms  / g_prof.gpu_n_cas)  : 0.0;
     double s2   = g_prof.gpu_n_s2   ? (g_prof.s2_ms   / g_prof.gpu_n_s2)   : 0.0;
     double htp_a  = (double)g_prof.htp_us  / ((double)g_prof.n * 1000.0);
     if (mode == PM_FSR4_NPU && htp_a > 0.0) g_br.last_htp_ms = (float)htp_a;
@@ -1431,10 +1501,10 @@ static void prof_record_and_maybe_log(int mode, uint32_t htp_us, uint32_t wait_u
             disp_a, (double)g_prof.disp_max_us * 1e-3, brc_a, g_prof.fb_count, temp_c);
     } else {
         const char *mtag = (mode == PM_FSR4_NPU) ? "FSR4_NPU_v75" : "FSR4_GPU_DP4a";
-        double up_tot = br + in_m + pre + post;
-        LOG("[fsr4-prof] mode=%s pwr=%s gear=%d n=%u fps=%.1f | gpu_ms: botw=%.1f br=%.1f in=%.1f pre=%.1f post=%.1f up_tot=%.1f | npu_ms: htp=%.1f(max=%.1f) wait=%.1f(max=%.1f) | cpu_ms: disp=%.1f(max=%.1f) br=%.1f | fb=%u temp=%dC\n",
+        double up_tot = br + in_m + pre + post + cas;
+        LOG("[fsr4-prof] mode=%s pwr=%s gear=%d n=%u fps=%.1f | gpu_ms: botw=%.1f br=%.1f in=%.1f pre=%.1f post=%.1f cas=%.1f up_tot=%.1f | npu_ms: htp=%.1f(max=%.1f) wait=%.1f(max=%.1f) | cpu_ms: disp=%.1f(max=%.1f) br=%.1f | fb=%u temp=%dC\n",
             mtag, g_prof.last_pwr, g_prof.last_gear, g_prof.n, fps,
-            botw, br, in_m, pre, post, up_tot,
+            botw, br, in_m, pre, post, cas, up_tot,
             htp_a, (double)g_prof.htp_max_us * 1e-3,
             wait_a, (double)g_prof.wait_max_us * 1e-3,
             disp_a, (double)g_prof.disp_max_us * 1e-3,
@@ -1447,6 +1517,9 @@ static void prof_record_and_maybe_log(int mode, uint32_t htp_us, uint32_t wait_u
 } // namespace
 
 void fsr4_bridge_prof_frame_begin(VkCommandBuffer cb, uint64_t render_frame) {
+    if (!fsr4_bridge_is_enabled() || custom_settings_get()->fsr4_upscaler_mode != FSR4_UPSCALER_NPU) {
+        fsr4npu_runner_set_idle(true);
+    }
     if (!cb || !fsr4_bridge_temporal_upscaler_active()) return;
     if (!prof_ensure_init()) return;
     if (g_prof.begin_frame == render_frame) return;
@@ -2300,26 +2373,34 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     bool has_prev_col = need_reactive_box && pcol_ok && g_br.prev_color_valid && !do_reset;
     {
         VkImageMemoryBarrier bs[3] = {};
-        bs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bs[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        bs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        bs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bs[0].image = color_b->image;
-        bs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        bs[1] = bs[0];
-        bs[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        bs[1].image = depth_b->image;
-        bs[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-        bs[2] = bs[0];
-        bs[2].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        bs[2].image = pcol_ok ? g_br.prev_color_img.image : color_b->image;
-        uint32_t nb = (pcol_ok && has_prev_col) ? 3u : 2u;
-        vkCmdPipelineBarrier(cb,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        uint32_t nb = 0;
+        VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        bs[nb].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bs[nb].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        bs[nb].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bs[nb].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[nb].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[nb].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[nb].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[nb].image = depth_b->image;
+        bs[nb].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        nb++;
+        if (need_reactive_box) {
+            src_stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            bs[nb] = bs[0];
+            bs[nb].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            bs[nb].image = color_b->image;
+            bs[nb].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            nb++;
+            if (pcol_ok && has_prev_col) {
+                bs[nb] = bs[0];
+                bs[nb].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+                bs[nb].image = g_br.prev_color_img.image;
+                bs[nb].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                nb++;
+            }
+        }
+        vkCmdPipelineBarrier(cb, src_stages,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, nb, bs);
     }
 
@@ -2338,7 +2419,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     ubo.near_z = g_br.near_z;
     ubo.far_z = g_br.far_z;
     ubo.flags = (do_reset ? 1u : 0u) | (g_br.depth_reversed ? 2u : 0u) | 8u |
-                (has_prev_col ? 16u : 0u);  // bit3: ndc_y_up, bit4: has_prev_color
+                (has_prev_col ? 16u : 0u) | (!need_reactive_box ? 32u : 0u);  // bit3: ndc_y_up, bit4: has_prev_color, bit5: skip_reactive
 
     VkSpan us = vk_transient_copy(&ubo, sizeof ubo, 256);
     VkDescriptorSet mv_ds = vk_alloc_set(g_br.mv_dsl);
@@ -2412,10 +2493,10 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
         int umode = req_umode;
         bool npu_fell_back = false;
         if (umode == FSR4_UPSCALER_NPU) {
-            bool in_bypassed = false, used_npu = false;
+            bool in_bypassed = false, used_npu = false, cas_ran = false;
             uint32_t htp_us = 0, wait_us = 0, disp_cpu_us = 0;
             int gear = 0;
-            const char *pwr = "burst";
+            const char *pwr = "balanced";
 
             Fsr4NpuFrameParams np = {};
             np.cb = cb;
@@ -2441,9 +2522,12 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                 np.prof_q_pre_e  = qbase + PQ_PRE_E;
                 np.prof_q_post_s = qbase + PQ_POST_S;
                 np.prof_q_post_e = qbase + PQ_POST_E;
+                np.prof_q_cas_s  = qbase + PQ_CAS_S;
+                np.prof_q_cas_e  = qbase + PQ_CAS_E;
             }
             np.out_in_bypassed = &in_bypassed;
             np.out_used_npu    = &used_npu;
+            np.out_cas_ran     = &cas_ran;
             np.out_htp_us      = &htp_us;
             np.out_wait_us     = &wait_us;
             np.out_disp_cpu_us = &disp_cpu_us;
@@ -2469,6 +2553,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                 if (prof_on) {
                     if (!in_bypassed) pmask |= (1u << 2);
                     pmask |= (1u << 3) | (1u << 4);
+                    if (cas_ran) pmask |= (1u << 6);
                     g_prof.slot_has_comp[ps] = true;
                     g_prof.slot_mask[ps] = pmask;
                     g_prof.slot_mode[ps] = pmode;
@@ -2482,6 +2567,8 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
             g_br.last_npu_fallback = true;
             npu_fell_back = true;
             umode = FSR4_UPSCALER_SGSR2;
+        } else {
+            fsr4npu_runner_set_idle(true);
         }
         if (umode == FSR4_UPSCALER_SGSR2) {
             uint32_t win_w = out_w ? out_w : (g_vk.sc_extent.width ? g_vk.sc_extent.width : rw);

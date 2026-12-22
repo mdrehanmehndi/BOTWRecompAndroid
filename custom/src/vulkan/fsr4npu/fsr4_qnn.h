@@ -61,6 +61,12 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const char *wpa
                                            const char *power_mode,
                                            size_t total_ahb_bytes,
                                            const uint64_t in_offs[2], const uint64_t out_offs[2]);
+wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_grid(const char *fsr4_dir, const char *wpack_rel,
+                                         const char *cache_rel, const char *graph_name,
+                                         const char *power_mode,
+                                         uint32_t out_w, uint32_t out_h,
+                                         size_t total_ahb_bytes,
+                                         const uint64_t in_offs[2], const uint64_t out_offs[2]);
 int          wl_fsr4_qnn_load_preset(wl_fsr4_qnn *q, int preset);
 void        *wl_fsr4_qnn_ahb(const wl_fsr4_qnn *q);
 void        *wl_fsr4_qnn_mapped(const wl_fsr4_qnn *q);
@@ -77,6 +83,7 @@ int          wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
                                          uint64_t out_off, uint32_t out_bytes,
                                          int zero_copy, double *out_ms);
 int          wl_fsr4_qnn_set_power_mode(const char *power_mode);
+int          wl_fsr4_qnn_release_power_vote(void);
 const char  *wl_fsr4_qnn_get_power_mode(void);
 void         wl_fsr4_pin_worker_non_prime(const char *worker_name);
 const char  *wl_fsr4_qnn_last_error(void);
