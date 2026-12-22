@@ -775,7 +775,7 @@ static void create_device(void) {
     bool have_dyn_vi = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     bool have_push_desc = has_ext(ep, ne, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     const char *pd_env = getenv("LARECOMP_VK_PUSH_DESC");
-    bool want_push_desc = (pd_env && *pd_env && atoi(pd_env) != 0);
+    bool want_push_desc = (!pd_env || !*pd_env || atoi(pd_env) != 0);
     uint32_t max_push_desc = 0;
     if (have_push_desc && want_push_desc) {
         VkPhysicalDevicePushDescriptorPropertiesKHR pdp = {
