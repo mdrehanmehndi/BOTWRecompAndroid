@@ -610,7 +610,7 @@ uint32_t framepace_interval(void) { return g_vfr_iv; }
 // not found) the pause shows in the clock: a paused game updates it twice a frame, so a second update since the last
 // present, or two in the frame before, says so. Called once an update.
 static bool paused_now(void) {
-    if (KNOWN_GLOBALS) return *(uint32_t *)(uintptr_t)PAUSE_STATE != 0;
+    if (KNOWN_GLOBALS) return ((*(uint32_t *)(uintptr_t)PAUSE_STATE) & ~32u) != 0;
     extern uint64_t renderer_present_count(void);
     static uint64_t seen;
     static int calls, before;
@@ -781,6 +781,18 @@ void rt_vfr_update(uint64_t vfr) {
     VF(uint32_t, vfr, VFR_INTERVAL) = iv;
     VF(uint8_t, vfr, VFR_CHANGED) = last_iv && iv != last_iv;
     last_iv = g_vfr_iv = iv;
+#ifdef __ANDROID__
+    {
+        extern void bench_runner_note_vfr(int fps_mode, int target, float ratio, float new_ratio,
+                                          uint32_t vfr_iv, uint32_t ovr, bool paused, bool in_ev,
+                                          float gstep, float pstep, double raw_ms, double smooth_ms,
+                                          double owed_ms, int grid_streak);
+        bench_runner_note_vfr(fps_mode_now(), framepace_target(), ratio, VF(float, vfr, VFR_NEW_RATIO),
+                              iv, VF(uint8_t, vfr, VFR_OVERRIDE), paused, in_event(),
+                              g_step, g_present_step, s * 1e3, smooth * 1e3,
+                              (real - given) * 1e3, g_grid_streak);
+    }
+#endif
     if (log_every > 0 && nframe++ % (uint64_t)log_every == 0) {
         // (and the high frame rate fixes: the GUI speed and the solver's microsteps given (the game's), the physics
         // world steps since the last line and how many of them completed a console frame)

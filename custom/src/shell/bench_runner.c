@@ -16,7 +16,18 @@
 
 extern bool framepace_screen_active_190(int sid);
 extern uint64_t renderer_present_count(void);
+extern int g_present_interval;
 extern void log_line_raw(const char *s) __attribute__((weak));
+
+typedef struct {
+    int fps_mode, target, grid_streak;
+    float ratio, new_ratio, gstep, pstep;
+    uint32_t vfr_iv, game_iv, ovr;
+    bool paused, in_ev, valid;
+    double raw_ms, smooth_ms, owed_ms;
+} BenchVfrDiag;
+
+static BenchVfrDiag g_vfr_rain, g_vfr_bomb, g_vfr_last;
 
 typedef struct {
     double fps_sum, p1_min, gpu_sum, fb_sum, up_sum, ud_sum, temp_max;
@@ -129,8 +140,19 @@ static void bm_write_and_exit(void) {
                     (unsigned long long)a->reused_sum,
                     a->up_sum / n, a->k0_sum / n, a->game_sum / n, a->hit_sum / n,
                     a->ud_sum / n, (unsigned long long)a->iv3_sum, tc,
-                    i < 3 ? "," : "");
+                    i < 3 ? "," : ",");
         }
+        const BenchVfrDiag *vd = g_vfr_rain.valid ? &g_vfr_rain : &g_vfr_last;
+        fprintf(f,
+                "  \"vfr_rain\": {\"mode\": %d, \"target\": %d, \"ratio\": %.3f, \"new_ratio\": %.3f, \"vfr_iv\": %u, \"game_iv\": %u, \"ovr\": %u, \"paused\": %d, \"in_ev\": %d, \"gstep\": %.3f, \"pstep\": %.3f, \"raw_ms\": %.1f, \"smooth_ms\": %.1f, \"owed_ms\": %.1f, \"grid\": %d},\n",
+                vd->fps_mode, vd->target, vd->ratio, vd->new_ratio, vd->vfr_iv, vd->game_iv,
+                vd->ovr, vd->paused ? 1 : 0, vd->in_ev ? 1 : 0, vd->gstep, vd->pstep,
+                vd->raw_ms, vd->smooth_ms, vd->owed_ms, vd->grid_streak);
+        const BenchVfrDiag *vb = g_vfr_bomb.valid ? &g_vfr_bomb : &g_vfr_last;
+        fprintf(f,
+                "  \"vfr_bomb\": {\"ratio\": %.3f, \"vfr_iv\": %u, \"game_iv\": %u, \"ovr\": %u, \"paused\": %d, \"in_ev\": %d, \"gstep\": %.3f, \"raw_ms\": %.1f, \"smooth_ms\": %.1f, \"owed_ms\": %.1f}\n",
+                vb->ratio, vb->vfr_iv, vb->game_iv, vb->ovr, vb->paused ? 1 : 0, vb->in_ev ? 1 : 0,
+                vb->gstep, vb->raw_ms, vb->smooth_ms, vb->owed_ms);
         fprintf(f, "}\n");
         fflush(f);
         fclose(f);
@@ -195,6 +217,25 @@ bool bench_runner_tick_input(uint64_t *out_btn, int32_t *out_lx, int32_t *out_ly
     if (take_shot) bm_create_shot_flag();
     if (finish) bm_write_and_exit();
     return override;
+}
+
+void bench_runner_note_vfr(int fps_mode, int target, float ratio, float new_ratio,
+                           uint32_t vfr_iv, uint32_t ovr, bool paused, bool in_ev,
+                           float gstep, float pstep, double raw_ms, double smooth_ms,
+                           double owed_ms, int grid_streak) {
+    if (!bench_runner_active()) return;
+    pthread_mutex_lock(&g_bm_lock);
+    BenchVfrDiag d = {
+        .fps_mode = fps_mode, .target = target, .grid_streak = grid_streak,
+        .ratio = ratio, .new_ratio = new_ratio, .gstep = gstep, .pstep = pstep,
+        .vfr_iv = vfr_iv, .game_iv = (uint32_t)g_present_interval, .ovr = ovr,
+        .paused = paused, .in_ev = in_ev, .valid = true,
+        .raw_ms = raw_ms, .smooth_ms = smooth_ms, .owed_ms = owed_ms,
+    };
+    g_vfr_last = d;
+    if (g_sm.phase == BENCH_PHASE_RAIN_IDLE) g_vfr_rain = d;
+    else if (g_sm.phase == BENCH_PHASE_BOMB_1 || g_sm.phase == BENCH_PHASE_BOMB_2) g_vfr_bomb = d;
+    pthread_mutex_unlock(&g_bm_lock);
 }
 
 void bench_runner_note_window(double avg_fps, double p1_fps, double botw_gpu_ms,
