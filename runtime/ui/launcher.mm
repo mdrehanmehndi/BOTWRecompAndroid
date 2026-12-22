@@ -1639,6 +1639,7 @@ void menu_tabs_focus(bool first_tab);
 extern int g_tab_request_ext;
 extern "C" void menu_apply_window_requests(void *sdl_window);
 extern "C" int g_start_screen;  // runtime/hle/game.c: the start screen is up (no game loaded: don't read its memory)
+extern "C" bool bench_runner_active(void);  // custom/src/shell/bench_runner.c: zero-root AnTuTu bench trigger
 static float g_menu_gap = 0.35f;  // space under each item, in line heights
 
 // The first PLAY ever (settings.menu_tip_seen): a note on opening the BOTWRecompAndroid menu in game (it isn't obvious),
@@ -2417,7 +2418,6 @@ extern "C" void launcher_run(const char *root) {
     static int runs;  // (test: =once - only the first time, so a "Title screen" reboot lands on the start screen)
     const char *ap = getenv("LARECOMP_LAUNCHER_AUTOPLAY");
     if (ap && status.empty() && !(runs && !strcmp(ap, "once"))) play = true;  // (test: PLAY at once)
-    extern "C" bool bench_runner_active(void);
     if (!play && status.empty() && bench_runner_active()) play = true;  // (zero-root AnTuTu bench trigger)
     runs++;
     if (const char *t = getenv("LARECOMP_LAUNCHER_EXTRACT")) {  // (test) <folder>: set the game files up, log, exit
