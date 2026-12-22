@@ -13131,12 +13131,12 @@ static void exec_list(uint64_t handle, int depth) {
             st.rt.ncolor = (int)r->x[0] > 8 ? 8 : (int)r->x[0];
             for (int i = 0; i < st.rt.ncolor; i++) {
                 st.rt.color[i] = (NvnTexture *)(uintptr_t)rt->tex[i];
-                st.rt.cview[i] = rt->views[i];
                 st.rt.has_cview[i] = rt->has_view[i];
+                if (st.rt.has_cview[i]) st.rt.cview[i] = rt->views[i];
             }
             st.rt.depth = (NvnTexture *)(uintptr_t)rt->depth;
-            st.rt.dview = rt->dview;
             st.rt.has_dview = rt->has_dview;
+            if (st.rt.has_dview) st.rt.dview = rt->dview;
             static int always = -1;
             if (always < 0) always = getenv("LARECOMP_VK_PASS_RESTART") != NULL;
             if (always || memcmp(&prev, &st.rt, sizeof prev)) {
