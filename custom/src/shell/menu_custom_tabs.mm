@@ -171,6 +171,16 @@ void custom_menu_draw_fsr4_section(void) {
                    "aspect ratios stay exact with zero stretching).")) {
         custom_settings_save();
     }
+    static const char *const sharp_opts[FSR4_SHARP_COUNT] = {
+        "Off (0.0)", "Low (0.35)", "Medium (0.65)", "High (0.90)"
+    };
+    if (!cs->fsr4_bridge_enable || cs->fsr4_upscaler_mode != FSR4_UPSCALER_NPU) opt_disable_next();
+    if (opt_choice("FSR 4 Sharpness (CAS)", &cs->fsr4_sharpness, sharp_opts, FSR4_SHARP_COUNT, FSR4_SHARP_MEDIUM,
+                   "1-pass Contrast Adaptive Sharpening (CAS) applied directly to FSR 4's de-logged 1920x1080 output "
+                   "before scaling to display resolution (clamped to the 5-tap neighborhood to prevent halo ringing). "
+                   "Off bypasses the pass with zero GPU cost.")) {
+        custom_settings_save();
+    }
     if (!cs->fsr4_bridge_enable) opt_disable_next();
     if (opt_toggle("Sub-Pixel Halton (2,3) Jitter", &cs->fsr4_jitter_enable, false,
                    "Applies shadow-safe 32-phase Halton (2,3) sub-pixel jitter ([-0.5, +0.5] px) strictly to the G-buffer "

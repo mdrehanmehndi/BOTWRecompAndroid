@@ -1658,8 +1658,16 @@ static void android_frame_rate(struct ANativeWindow *aw, bool force_reassert) {
     }
     int r = set_rate2 ? set_rate2(aw, want, compat, 1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */)
           : set_rate ? set_rate(aw, want, compat) : -1;
+    if (fixed120 && want >= 90.0f && (force_reassert || reassert_stuck60)) {
+        extern void plat_set_preferred_refresh_hz(float target_hz);
+        plat_set_preferred_refresh_hz(want);
+    }
     if (reassert_stuck60) {
-        LOG("[vk] re-requesting 120 Hz FIXED_SOURCE (vsync %.2f ms, r=%d)\n", vp / 1e6, r);
+        static bool logged_reassert120 = false;
+        if (!logged_reassert120) {
+            logged_reassert120 = true;
+            LOG("[vk] re-requesting 120 Hz FIXED_SOURCE (vsync %.2f ms, r=%d)\n", vp / 1e6, r);
+        }
     } else if (want != asked || compat != asked_compat || force_reassert) {
         LOG("[vk] the window asks for %.0f fps content compat=%d (%d)\n", want, (int)compat, r);
     }
@@ -2206,12 +2214,12 @@ void backend_present(NvnTexture *t) {
         uint64_t vper = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
         uint64_t vanc = __atomic_load_n(&vs_anchor, __ATOMIC_RELAXED);
         int req_mult = winfg_mult_now();
-        // 60 Hz safety guard: step 2.0x -> 1.5x when screen is stuck <= 60 Hz & real_fps > 28 (skip if > 48).
+        // 60 Hz safety guard: step 2.0x -> 1.5x when screen is stuck <= 60 Hz & real_fps > 22 (skip if > 48).
         int eff_mult = req_mult;
         bool guard_skip = false;
         if (vper > 12000000ull) {
             if (wfg_real_fps_est > 48.0) guard_skip = true;
-            else if (req_mult == 0 && wfg_real_fps_est > 28.0) eff_mult = 1; // WINFG_MULT_15X
+            else if (req_mult == 0 && wfg_real_fps_est > 22.0) eff_mult = 1; // WINFG_MULT_15X
         }
         bool copy_only = guard_skip || (eff_mult == 1 && ((wfg_real_seq & 1ull) == 0ull));
         TexBackend *w_gen = NULL, *w_hudless = NULL;

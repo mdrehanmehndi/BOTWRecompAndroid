@@ -68,6 +68,7 @@ typedef struct {
     bool fsr4_bridge_enable;
     int  fsr4_upscaler_mode;   // 0=Off, 1=SGSR 2 (GPU Temporal), 2=FSR 4.1.2 Lite (NPU v75)
     int  fsr4_target_scale;    // 0=1.5x (Fast), 1=2.0x (Sharp), 2=Match Window
+    int  fsr4_sharpness;       // 0=Off (0.0), 1=Low (0.35), 2=Medium (0.65), 3=High (0.90)
     bool fsr4_jitter_enable;
     int  fsr4_mip_lod_bias;
     int  fsr4_debug_view;

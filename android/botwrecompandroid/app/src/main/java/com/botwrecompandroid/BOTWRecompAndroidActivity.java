@@ -329,6 +329,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        applyPreferredRefreshRate(120.0f);
         watchMap = new WatchMapServer(this);
         coopVoiceTest = new CoopVoiceTest(this);
         coopVoiceRoom = new CoopVoiceRoom(this);
@@ -341,6 +342,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        applyPreferredRefreshRate(120.0f);
         stats.post(report);
         if (watchMap != null) watchMap.resume();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(true);
@@ -385,6 +387,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applyPreferredRefreshRate(120.0f);
         if (!hasFocus && coopVoiceTest != null) coopVoiceTest.interrupt();
         if (coopVoiceRoom != null) coopVoiceRoom.windowFocus(hasFocus);
     }
@@ -1801,6 +1804,80 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static final Object dlgLock = new Object();
     private static boolean dlgDone;
     private static String dlgText;
+
+    private int lastLoggedPreferredModeId = -1;
+
+    // ColorOS / Android 16 ignores ANativeWindow_setFrameRateWithChangeStrategy unless the Java window also pins
+    // WindowManager.LayoutParams.preferredDisplayModeId to a matching high-refresh Display.Mode.
+    private void applyPreferredRefreshRate(float targetHz) {
+        runOnUiThread(() -> {
+            try {
+                android.view.Window win = getWindow();
+                if (win == null) return;
+                android.view.Display d = (android.os.Build.VERSION.SDK_INT >= 30)
+                        ? getDisplay()
+                        : getWindowManager().getDefaultDisplay();
+                if (d == null) return;
+                android.view.Display.Mode cur = d.getMode();
+                android.view.Display.Mode[] modes = d.getSupportedModes();
+                if (cur == null || modes == null || modes.length == 0) return;
+                int w = cur.getPhysicalWidth();
+                int h = cur.getPhysicalHeight();
+                android.view.Display.Mode best = null;
+                if (targetHz >= 90.0f) {
+                    android.view.Display.Mode best120 = null;
+                    android.view.Display.Mode bestHigh = null;
+                    float best120Diff = Float.MAX_VALUE;
+                    float bestHighHz = 0.0f;
+                    for (android.view.Display.Mode m : modes) {
+                        if (m.getPhysicalWidth() != w || m.getPhysicalHeight() != h) continue;
+                        float hz = m.getRefreshRate();
+                        if (hz >= 118.0f && hz <= 122.0f) {
+                            float diff = Math.abs(hz - 120.0f);
+                            if (diff < best120Diff) {
+                                best120Diff = diff;
+                                best120 = m;
+                            }
+                        }
+                        if (hz >= 90.0f && hz > bestHighHz) {
+                            bestHighHz = hz;
+                            bestHigh = m;
+                        }
+                    }
+                    best = (best120 != null) ? best120 : bestHigh;
+                } else if (targetHz > 0.0f) {
+                    float bestDiff = Float.MAX_VALUE;
+                    for (android.view.Display.Mode m : modes) {
+                        if (m.getPhysicalWidth() != w || m.getPhysicalHeight() != h) continue;
+                        float diff = Math.abs(m.getRefreshRate() - targetHz);
+                        if (diff < bestDiff) {
+                            bestDiff = diff;
+                            best = m;
+                        }
+                    }
+                }
+                if (best == null) return;
+                android.view.WindowManager.LayoutParams lp = win.getAttributes();
+                if (lp.preferredDisplayModeId != best.getModeId()
+                        || Math.abs(lp.preferredRefreshRate - best.getRefreshRate()) > 0.1f) {
+                    lp.preferredDisplayModeId = best.getModeId();
+                    lp.preferredRefreshRate = best.getRefreshRate();
+                    win.setAttributes(lp);
+                }
+                if (lastLoggedPreferredModeId != best.getModeId()) {
+                    lastLoggedPreferredModeId = best.getModeId();
+                    Log.i("BOTWRecomp", "Set preferredDisplayModeId=" + best.getModeId() + " (" + best.getRefreshRate() + " Hz)");
+                }
+            } catch (Throwable t) {
+                Log.w("BOTWRecomp", "applyPreferredRefreshRate: " + t);
+            }
+        });
+    }
+
+    public static void setPreferredRefreshRate(float targetHz) {
+        BOTWRecompAndroidActivity a = self;
+        if (a != null) a.applyPreferredRefreshRate(targetHz);
+    }
 
     // The fastest refresh the screen offers at its current resolution (vulkan/device.c, Frame rate 40 / 45): SDL knows
     // only the current mode, and HyperOS keeps a game at 60 Hz on a 120 Hz screen until the window asks for more. 0:

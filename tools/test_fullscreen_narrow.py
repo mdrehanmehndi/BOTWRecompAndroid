@@ -1524,7 +1524,55 @@ int main(void) {
         assert(fsr4_bridge_should_jitter(false, true, false, 10) == false);
     }
 
-    printf("PASS: fsr4_bridge Phase 3.3 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 3x3 color-box reactive, 1.00x scale, cuts, smooth FOV jitter keep-alive, mipLodBias)\n");
+    /* 13. FSR 4 CAS 5-tap sharpening math (flat region unchanged, edge sharpens strictly within [min5, max5]) */
+    {
+        assert(fabsf(fsr4_bridge_sharpness_value(FSR4_SHARP_OFF) - 0.00f) < 1e-6f);
+        assert(fabsf(fsr4_bridge_sharpness_value(FSR4_SHARP_LOW) - 0.35f) < 1e-6f);
+        assert(fabsf(fsr4_bridge_sharpness_value(FSR4_SHARP_MEDIUM) - 0.65f) < 1e-6f);
+        assert(fabsf(fsr4_bridge_sharpness_value(FSR4_SHARP_HIGH) - 0.90f) < 1e-6f);
+
+        /* 13a. Flat region stays strictly identical at all sharpness levels */
+        const float flat[3] = {0.42f, 0.58f, 0.31f};
+        float out[3];
+        for (int m = 0; m < FSR4_SHARP_COUNT; m++) {
+            float sh = fsr4_bridge_sharpness_value(m);
+            fsr4_cas_sharpen_5tap(flat, flat, flat, flat, flat, sh, out);
+            for (int ch = 0; ch < 3; ch++) {
+                assert(fabsf(out[ch] - flat[ch]) < 1e-5f);
+            }
+        }
+
+        /* 13b. High-contrast edge sharpens strictly without exceeding [min5, max5] (zero halo ringing) */
+        const float c_edge[3] = {0.55f, 0.55f, 0.55f};
+        const float n_edge[3] = {0.30f, 0.30f, 0.30f};
+        const float s_edge[3] = {0.70f, 0.70f, 0.70f};
+        const float e_edge[3] = {0.55f, 0.55f, 0.55f};
+        const float w_edge[3] = {0.30f, 0.30f, 0.30f};
+        /* Off leaves center unchanged */
+        fsr4_cas_sharpen_5tap(c_edge, n_edge, s_edge, e_edge, w_edge, 0.0f, out);
+        assert(fabsf(out[0] - 0.55f) < 1e-6f);
+        /* Low < Medium < High sharpening magnitude, all clamped inside [0.30, 0.70] */
+        float o_lo[3], o_md[3], o_hi[3];
+        fsr4_cas_sharpen_5tap(c_edge, n_edge, s_edge, e_edge, w_edge, 0.35f, o_lo);
+        fsr4_cas_sharpen_5tap(c_edge, n_edge, s_edge, e_edge, w_edge, 0.65f, o_md);
+        fsr4_cas_sharpen_5tap(c_edge, n_edge, s_edge, e_edge, w_edge, 0.90f, o_hi);
+        for (int ch = 0; ch < 3; ch++) {
+            assert(o_lo[ch] > 0.55f && o_lo[ch] <= 0.70f);
+            assert(o_md[ch] > o_lo[ch] && o_md[ch] <= 0.70f);
+            assert(o_hi[ch] >= o_md[ch] && o_hi[ch] <= 0.70f);
+        }
+
+        /* 13c. Steep binary step (Link hood/eye silhouette) never rings past [0.10, 0.95] */
+        const float c_hi[3] = {0.95f, 0.95f, 0.95f};
+        const float dark[3] = {0.10f, 0.10f, 0.10f};
+        fsr4_cas_sharpen_5tap(c_hi, dark, c_hi, c_hi, dark, 0.90f, out);
+        assert(out[0] >= 0.10f && out[0] <= 0.95f);
+        const float c_lo[3] = {0.10f, 0.10f, 0.10f};
+        fsr4_cas_sharpen_5tap(c_lo, c_hi, dark, dark, c_hi, 0.90f, out);
+        assert(out[0] >= 0.10f && out[0] <= 0.95f);
+    }
+
+    printf("PASS: fsr4_bridge Phase 3.4 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 3x3 color-box reactive, 1.00x scale, cuts, smooth FOV jitter keep-alive, mipLodBias, CAS 5-tap)\n");
     return 0;
 }
 '''
@@ -1678,7 +1726,9 @@ int main(void) {
         assert(winfg_should_generate_cadence(WINFG_MULT_15X, 2) == false);
         assert(winfg_should_generate_cadence(WINFG_MULT_15X, 3) == true);
 
-        /* 60 Hz guard: 2.0x on stuck 60 Hz (16.67 ms) at 40 FPS steps down to 1.5x; at 52 FPS skips (-1) */
+        /* 60 Hz guard: 2.0x on stuck 60 Hz (16.67 ms) at 25/40 FPS steps down to 1.5x; at 20 stays 2.0x; at 52 skips (-1) */
+        assert(winfg_effective_mult(WINFG_MULT_20X, 16666667ull, 20.0) == WINFG_MULT_20X);
+        assert(winfg_effective_mult(WINFG_MULT_20X, 16666667ull, 25.0) == WINFG_MULT_15X);
         assert(winfg_effective_mult(WINFG_MULT_20X, 16666667ull, 40.0) == WINFG_MULT_15X);
         assert(winfg_effective_mult(WINFG_MULT_20X, 16666667ull, 52.0) == -1);
         assert(winfg_effective_mult(WINFG_MULT_20X, 8333333ull, 45.0) == WINFG_MULT_20X);

@@ -24,6 +24,7 @@ typedef struct Fsr4NpuFrameParams {
     float fov_y_rad;
     bool depth_reversed;
     bool reset;
+    float sharpness;             // 0.0 = bypass CAS, >0.0 = 1-pass 5-tap CAS on 1920x1080 de-logged output
     uint64_t frame_seq;
 
     // Optional non-blocking hardware timestamp query pool slots (owned by fsr4_bridge)

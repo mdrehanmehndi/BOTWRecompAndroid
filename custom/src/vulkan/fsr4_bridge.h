@@ -34,6 +34,14 @@ enum {
 };
 
 enum {
+    FSR4_SHARP_OFF    = 0,  // 0.00 (bypassed)
+    FSR4_SHARP_LOW    = 1,  // 0.35
+    FSR4_SHARP_MEDIUM = 2,  // 0.65 (default)
+    FSR4_SHARP_HIGH   = 3,  // 0.90
+    FSR4_SHARP_COUNT  = 4
+};
+
+enum {
     FSR4_DBG_OFF      = 0,
     FSR4_DBG_MV       = 1,  // Motion Vectors (static = pure black, smooth soft R/G/B/C directional colors)
     FSR4_DBG_DEPTH    = 2,  // Linearized full-res depth (near = bright, far = dark, sky = pure black)
@@ -59,6 +67,10 @@ void  fsr4_bridge_compute_jitter(uint32_t phase_idx, uint32_t render_w, uint32_t
                                  bool scene_active, float *out_jx_px, float *out_jy_px,
                                  float *out_jx_ndc, float *out_jy_ndc);
 float fsr4_bridge_mip_lod_bias_value(int mode, float render_scale);
+float fsr4_bridge_sharpness_value(int mode);
+void  fsr4_cas_sharpen_5tap(const float c[3], const float n[3], const float s[3],
+                            const float e[3], const float w[3], float sharpness,
+                            float out_rgb[3]);
 
 int   fsr4_depth_fmt_bits(uint32_t vk_fmt);
 bool  fsr4_depth_pass_better(uint32_t cur_vw, uint32_t cur_vh, uint32_t cur_aw, uint32_t cur_ah, uint32_t cur_fmt,

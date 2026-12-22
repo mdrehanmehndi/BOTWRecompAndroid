@@ -156,12 +156,12 @@ static inline bool winfg_should_generate_cadence(int eff_mult, uint64_t real_seq
 }
 
 // 60 Hz safety guard: if display is genuinely stuck at <= 60 Hz (vsync > 12 ms) and 2.0x is requested
-// while real_fps > 28, step down to 1.5x so Win-FG never collapses 45 FPS down into BOTW's 20 FPS lock!
+// while real_fps > 22, step down to 1.5x so Win-FG never traps the game at 20 real FPS!
 // Also returns -1 when no refresh slot remains (e.g. > 48 real FPS on a 60 Hz screen).
 static inline int winfg_effective_mult(int req_mult, uint64_t vsync_ns, double real_fps) {
     if (vsync_ns > 12000000ull) {
         if (real_fps > 48.0) return -1;
-        if (req_mult == WINFG_MULT_20X && real_fps > 28.0) return WINFG_MULT_15X;
+        if (req_mult == WINFG_MULT_20X && real_fps > 22.0) return WINFG_MULT_15X;
     }
     return (req_mult == WINFG_MULT_15X) ? WINFG_MULT_15X : WINFG_MULT_20X;
 }

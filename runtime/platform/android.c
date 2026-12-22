@@ -177,6 +177,19 @@ float plat_max_refresh_hz(void) {
     return hz;
 }
 
+// Pin WindowManager.LayoutParams.preferredDisplayModeId from Java (ColorOS / Android 16 ignores C++ setFrameRate alone).
+void plat_set_preferred_refresh_hz(float target_hz) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "setPreferredRefreshRate", "(F)V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m, (jfloat)target_hz);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+
 // BOTWRecompAndroidActivity.openLog / closeLog. openLog's descriptor stays the activity's (its ParcelFileDescriptor is
 // kept open there, so the provider hears of the close): the file here writes to a dup of it, closed before closeLog.
 static int log_java(const char *name, const char *sig, bool first) {

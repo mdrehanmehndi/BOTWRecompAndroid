@@ -96,6 +96,47 @@ float fsr4_bridge_mip_lod_bias_value(int mode, float render_scale) {
     }
 }
 
+float fsr4_bridge_sharpness_value(int mode) {
+    switch (mode) {
+    case FSR4_SHARP_OFF:    return 0.00f;
+    case FSR4_SHARP_LOW:    return 0.35f;
+    case FSR4_SHARP_HIGH:   return 0.90f;
+    case FSR4_SHARP_MEDIUM:
+    default:                return 0.65f;
+    }
+}
+
+// Clean-room 5-tap AMD-style Contrast Adaptive Sharpening (CAS), clamped strictly to [min5, max5].
+// Matches fsr4_cas.comp exactly so host unit tests validate the shader kernel directly.
+void fsr4_cas_sharpen_5tap(const float c[3], const float n[3], const float s[3],
+                           const float e[3], const float w[3], float sharpness,
+                           float out_rgb[3]) {
+    float sh = isfinite(sharpness) ? fmaxf(0.0f, fminf(1.0f, sharpness)) : 0.0f;
+    if (sh <= 0.0f) {
+        for (int ch = 0; ch < 3; ch++) out_rgb[ch] = fmaxf(0.0f, fminf(65000.0f, c[ch]));
+        return;
+    }
+    float peak = -1.0f / (8.0f + (5.0f - 8.0f) * sh);
+    for (int ch = 0; ch < 3; ch++) {
+        float cc = fmaxf(0.0f, fminf(65000.0f, c[ch]));
+        float nn = fmaxf(0.0f, fminf(65000.0f, n[ch]));
+        float ss = fmaxf(0.0f, fminf(65000.0f, s[ch]));
+        float ee = fmaxf(0.0f, fminf(65000.0f, e[ch]));
+        float ww = fmaxf(0.0f, fminf(65000.0f, w[ch]));
+        float mn = fminf(fminf(fminf(nn, ss), fminf(ee, ww)), cc);
+        float mx = fmaxf(fmaxf(fmaxf(nn, ss), fmaxf(ee, ww)), cc);
+        float d_hi = fmaxf(1.0f - mx, 0.0f);
+        float r = fminf(mn, d_hi) / fmaxf(mx, 1e-4f);
+        r = fmaxf(0.0f, fminf(1.0f, r));
+        float amp = sqrtf(r);
+        float wt = amp * peak;
+        float val = (cc + (nn + ss + ee + ww) * wt) / (1.0f + 4.0f * wt);
+        if (val < mn) val = mn;
+        if (val > mx) val = mx;
+        out_rgb[ch] = val;
+    }
+}
+
 int fsr4_depth_fmt_bits(uint32_t vk_fmt) {
     switch (vk_fmt) {
     case 126: /* VK_FORMAT_D32_SFLOAT */
@@ -2390,6 +2431,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
             np.fov_y_rad = 2.0f * atanf(fmaxf(g_br.tan_y, 0.1f));
             np.depth_reversed = g_br.depth_reversed;
             np.reset = do_reset;
+            np.sharpness = fsr4_bridge_sharpness_value(custom_settings_get()->fsr4_sharpness);
             np.frame_seq = sf;
             if (prof_on) {
                 np.prof_qp = g_prof.qp;
