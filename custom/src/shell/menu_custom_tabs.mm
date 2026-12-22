@@ -208,6 +208,23 @@ void custom_menu_draw_fsr4_section(void) {
     }
 
     opt_section("Clean-Room Frame Gen (Win-FG)");
+    {
+        int active_fg = winfg_select_fg_backend(cs->winfg_mode, g_settings.lsfg, g_settings.fg_engine);
+        const char *fg_label =
+            active_fg == FG_BACKEND_WINFG ? (cs->winfg_mode == WINFG_MODE_HYBRID_LINK ? "Win-FG Hybrid" : "Win-FG Fast") :
+            active_fg == FG_BACKEND_S2NFG ? "Upstream S2NFG (NPU)" :
+            active_fg == FG_BACKEND_LSFG  ? "Upstream LSFG" :
+                                            "Off";
+        const char *fg_desc =
+            (active_fg == FG_BACKEND_WINFG && g_settings.lsfg)
+                ? "Mutual exclusion active: Win-FG is running and upstream LSFG/S2NFG is completely bypassed (zero conflict)."
+            : (active_fg == FG_BACKEND_WINFG)
+                ? "Win-FG is active. Upstream LSFG/S2NFG is bypassed."
+            : (active_fg == FG_BACKEND_LSFG || active_fg == FG_BACKEND_S2NFG)
+                ? "Win-FG is completely bypassed (0 passes, 0 GPU ms). FSR 4 outputs directly to post_process / upstream FG."
+                : "No frame generator active (0 extra passes).";
+        opt_info("Active FG Backend", fg_label, fg_desc);
+    }
     static const char *const wfg_opts[WINFG_MODE_COUNT] = {
         "Off", "Fast (Standard)", "BOTW Hybrid Link-Shield (Exp)"
     };

@@ -37,7 +37,7 @@ enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
 enum { RES_MATCH = 0, RES_1X = 1, RES_Q75 = 9, RES_Q50 = 10, RES_Q25 = 11, RES_DYNAMIC = 12 };
 enum { OUT_AUTO = 0 };
 
-static struct { int aspect, res_mode, out_lines; bool center_world_map; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false};
+static struct { int aspect, res_mode, out_lines; bool center_world_map; int dyn_min; } g_settings = {ASPECT_UNLOCKED, RES_MATCH, OUT_AUTO, false, 50};
 static int g_game_version = 190;
 static bool title, menu, touch, low_ram_flag;
 static bool mock_hud_on = true, mock_talk = false;
@@ -70,6 +70,7 @@ bool native_pause_tab_settled(void) { return true; }
 bool widescreen_is_modal_eui_active(void) { return false; }
 bool widescreen_is_closable_menu_active(void) { return false; }
 int rt_coop_lookat(uint64_t cam, uint64_t dst) { (void)cam; (void)dst; return 0; }
+bool rt_in_beast(void) { return false; }  // (runtime/coop.c)
 void rt_coop_persp(uint64_t proj) { (void)proj; }  // (runtime/coop_looks.inc: names over heads)
 
 static float from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -1764,9 +1765,23 @@ int main(void) {
         assert(fw == 1146u && fh == 810u);
         winfg_compute_flow_dims(3000u, 2120u, WINFG_FLOW_50, &fw, &fh);
         assert(fw == 764u && fh == 540u);
+
+        /* Dual-FG mutual exclusion (Win-FG vs Upstream LSFG / S2NFG) + FSR 4 direct-present routing */
+        assert(winfg_select_fg_backend(WINFG_MODE_OFF, false, 0) == FG_BACKEND_OFF);
+        assert(winfg_select_fg_backend(WINFG_MODE_OFF, true, 0) == FG_BACKEND_LSFG);
+        assert(winfg_select_fg_backend(WINFG_MODE_OFF, true, 1) == FG_BACKEND_S2NFG);
+        assert(winfg_select_fg_backend(WINFG_MODE_FAST_2X, false, 0) == FG_BACKEND_WINFG);
+        assert(winfg_select_fg_backend(WINFG_MODE_FAST_2X, true, 0) == FG_BACKEND_WINFG);
+        assert(winfg_select_fg_backend(WINFG_MODE_HYBRID_LINK, true, 1) == FG_BACKEND_WINFG);
+        assert(fsr4_routes_direct_present(true, FG_BACKEND_OFF, true) == true);
+        assert(fsr4_routes_direct_present(true, FG_BACKEND_LSFG, true) == true);
+        assert(fsr4_routes_direct_present(true, FG_BACKEND_S2NFG, true) == true);
+        assert(fsr4_routes_direct_present(true, FG_BACKEND_WINFG, true) == false);
+        assert(fsr4_routes_direct_present(false, FG_BACKEND_LSFG, true) == false);
+        assert(fsr4_routes_direct_present(true, FG_BACKEND_LSFG, false) == false);
     }
 
-    printf("PASS: winfg Phase 3.3 host unit tests (moving-dot midpoint=110, grass-leak-free Link-cliff, 2-layer anti-halo, snap, minimap HUD stamp, 120Hz FIFO, 1.5x cadence, 60Hz guard, dark-fade/warmup, VkFormat 64 blit, flow scale)\n");
+    printf("PASS: winfg Phase 3.3 + v0.9.0 dual-FG mutual exclusion & FSR 4 direct-present host unit tests\n");
     return 0;
 }
 '''

@@ -1,8 +1,8 @@
-name: Build Android APK (Modular v0.8.2)
+name: Build Android APK (v0.9.0 Dual-FG + FSR4)
 
 on:
   push:
-    branches: ["modular-v082", "feat/fsr4-npu"]
+    branches: ["modular-v082", "feat/fsr4-npu", "feat/v090-fsr4-npu"]
   workflow_dispatch:
     inputs:
       build_full_apk:
@@ -301,20 +301,32 @@ jobs:
             "lib/arm64-v8a/libQnnHtpV75Stub.so" \
             "lib/arm64-v8a/libQnnHtpPrepare.so" \
             "assets/fsr4/adsp/libQnnHtpV75Skel.so" \
-            "assets/fsr4/fsr412_lite/weights.bin" \
             "assets/fsr4/fsr412_lite/0000.spv" \
-            "assets/fsr4/fsr412_lite/0013.spv"; do
+            "assets/fsr4/fsr412_lite/0001.spv" \
+            "assets/fsr4/fsr412_lite/0002.spv" \
+            "assets/fsr4/fsr412_lite/0003.spv" \
+            "assets/fsr4/fsr412_lite/0004.spv" \
+            "assets/fsr4/fsr412_lite/0005.spv" \
+            "assets/fsr4/fsr412_lite/0006.spv" \
+            "assets/fsr4/fsr412_lite/0007.spv" \
+            "assets/fsr4/fsr412_lite/0008.spv" \
+            "assets/fsr4/fsr412_lite/0009.spv" \
+            "assets/fsr4/fsr412_lite/0010.spv" \
+            "assets/fsr4/fsr412_lite/0013.spv" \
+            "assets/fsr4/fsr412_lite/fsr412_lite_zc_i8.wpack" \
+            "assets/fsr4/fsr412_lite/fsr412_lite_zc_s8.wpack" \
+            "assets/fsr4/fsr412_lite/weights.bin"; do
             if ! echo "$LISTING" | grep -qE "[[:space:]]${req}$"; then
               echo "::error::Missing required APK entry: $req"
               exit 1
             fi
           done
-          echo "Verified all required Recompiled Mode binaries, 6 custom UI/Title .bps patches, and FSR 4.1.2 Lite v75 payload in AnTuTu APK."
+          echo "Verified all required Recompiled Mode binaries, 6 custom UI/Title .bps patches, 4/4 QNN arm64 libs, V75 Skel, and 15/15 FSR 4.1.2 Lite files in AnTuTu APK."
 
       - name: Upload tiny hotfix-only libmain.so artifact (~3 MB)
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-fsr4-hotfix-so
+          name: BOTWRecompAndroid-v090-fsr4-dualfg-hotfix-so
           path: |
             dist/libmain.so
             dist/libmain.so.sha256
@@ -324,6 +336,6 @@ jobs:
         if: steps.mode.outputs.full_apk == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-fsr4-phase2_6-antutu
+          name: BOTWRecompAndroid-v090-fsr4-dualfg-antutu
           path: |
             dist/BOTWRecompAndroid-antutu-release.apk

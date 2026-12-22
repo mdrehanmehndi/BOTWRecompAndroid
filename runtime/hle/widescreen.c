@@ -613,6 +613,11 @@ float widescreen_hud_top(float x, float y) {
     if (g_game_version < 182) return 0;
     uint64_t now = renderer_present_count();
     uint64_t mf = atomic_load_explicit(&minimap_frame, memory_order_acquire);
+    // A Divine Beast has no disc: the game draws the Beast's hologram there instead, under the buttons and the thumb. Up too,
+    // but not while a talk's box is up (its answers sit there, #200). (1.9.0: coop.c rt_in_beast)
+    extern bool rt_in_beast(void);
+    uint64_t tf = atomic_load_explicit(&talk_frame, memory_order_acquire);
+    bool holo = rt_in_beast() && !frame_recent(now, tf, 30);
     int why = 0;
     if (g_game_version >= 190) {
         bool covering = framepace_is_movie_state() ||
@@ -630,12 +635,12 @@ float widescreen_hud_top(float x, float y) {
                         framepace_screen_active_190(89) ||
                         framepace_fade_active_190() ||
                         widescreen_is_title_active() || widescreen_is_modal_eui_active();
-        bool hud_on = framepace_hud_active_190() || framepace_screen_active_190(34) || framepace_screen_active_190(45);
+        bool hud_on = framepace_hud_active_190() || framepace_screen_active_190(34) || framepace_screen_active_190(45) || holo;
         why = !in_world() ? 1 : covering ? 2 : !hud_on ? 3 : 0;
     } else {
-        why = !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) ? 3 : 0;
+        why = !in_world() ? 1 : framepace_in_menu() ? 2 : !frame_recent(now, mf, 3) && !holo ? 3 : 0;
     }
-    if (ENV("LARECOMP_LOG_HUDTOP")) {
+    if (ENV("LARECOMP_LOG_HUDTOP")) {  // (a test: each change of the group's place, and why)
         static int last = -1;
         if (why != last) {
             static const char *const name[] = {"up", "down: not in the world", "down: a menu", "down: no minimap disc"};
@@ -897,11 +902,17 @@ bool widescreen_is_real_loading(void) {
 
 void widescreen_ui_rect(float disp_w, float disp_h, float *rx, float *ry, float *rw, float *rh);
 
+// The minimap's disc is on screen, wherever it is
+bool widescreen_minimap_up(void) {
+    extern uint64_t renderer_present_count(void);
+    return frame_recent(renderer_present_count(), atomic_load_explicit(&minimap_frame, memory_order_acquire), 3);
+}
+
 // Where the minimap is on a w x h screen, moved up as above (its centre at layout 515, -245; about 100 units across):
 // a touch there opens the map (ui/touch_controls.mm). false: not up there now.
 bool widescreen_minimap_at(float w, float h, float *x, float *y, float *r) {
     if (widescreen_is_scope_active() || !widescreen_world_play()) return false;
-    if (widescreen_hud_top(515.0f, -245.0f) == 0) return false;
+    if (widescreen_hud_top(515.0f, -245.0f) == 0 || !widescreen_minimap_up()) return false;
     float rx, ry, rw, rh;
     widescreen_ui_rect(w, h, &rx, &ry, &rw, &rh);
     float bx = 0.0f, by = 0.0f, bw = w, bh = h;

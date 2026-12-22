@@ -223,6 +223,28 @@ static inline void winfg_compute_midpoint_schedule(uint64_t now_ns, uint64_t las
     if (out_real_ns) *out_real_ns = gen_at + half_dt;
 }
 
+enum {
+    FG_BACKEND_OFF   = 0,
+    FG_BACKEND_WINFG = 1,
+    FG_BACKEND_LSFG  = 2,
+    FG_BACKEND_S2NFG = 3
+};
+
+// Mutual-exclusion policy: Win-FG takes priority if enabled; otherwise upstream LSFG or S2NFG.
+// Never allows two frame generators to run simultaneously.
+static inline int winfg_select_fg_backend(int winfg_mode, bool upstream_lsfg_on, int upstream_fg_engine) {
+    if (winfg_mode != WINFG_MODE_OFF) return FG_BACKEND_WINFG;
+    if (upstream_lsfg_on) return (upstream_fg_engine == 1) ? FG_BACKEND_S2NFG : FG_BACKEND_LSFG;
+    return FG_BACKEND_OFF;
+}
+
+// When Win-FG is OFF (FG Off or Upstream LSFG/S2NFG ON), Win-FG runs 0 passes / 0 GPU ms and FSR 4's
+// CAS-sharpened 1920x1080 SHADER_READ_ONLY_OPTIMAL output routes directly through exec.c's standard
+// post_process() / present path (cleanly feeding upstream LSFG/S2NFG when enabled).
+static inline bool fsr4_routes_direct_present(bool fsr4_active, int active_fg_backend, bool out_readonly) {
+    return fsr4_active && out_readonly && active_fg_backend != FG_BACKEND_WINFG;
+}
+
 void winfg_get_hud_info(WinFgHudInfo *out);
 
 #ifdef WINFG_VULKAN
