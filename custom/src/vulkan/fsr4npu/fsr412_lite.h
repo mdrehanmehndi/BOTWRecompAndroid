@@ -30,6 +30,10 @@ const char   *wl_fsr412_lite_fail_reason(const WlFsr412Lite *ctx);
 const char   *wl_fsr412_lite_power_mode(const WlFsr412Lite *ctx);
 uint32_t      wl_fsr412_lite_last_wait_us(const WlFsr412Lite *ctx);
 uint64_t      wl_fsr412_lite_exec_errs(const WlFsr412Lite *ctx);
+int           wl_fsr412_lite_htp_gear(const WlFsr412Lite *ctx);
+void          wl_fsr412_lite_set_prof_query(WlFsr412Lite *ctx, VkQueryPool qp,
+                                            uint32_t q_pre_s, uint32_t q_pre_e,
+                                            uint32_t q_post_s, uint32_t q_post_e);
 
 // Record one FSR 4.1.2 Lite frame (GPU DP4a or Hexagon HTP v81 NPU).
 // Returns:

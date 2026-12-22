@@ -3164,6 +3164,7 @@ static void begin_pass(void) {
     if (st.rt.depth && st.rt.ncolor >= 1 && st.rt.color[0] && vk_texture_scale_group(st.rt.color[0]) == RS_SCENE &&
         fsr4_bridge_is_enabled()) {
         fsr4_bridge_set_depth_mode(nvn_depth_mode() == 0);
+        fsr4_bridge_prof_frame_begin(vk_cmd(), renderer_present_count());
         bool clr_d = has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
         if (clr_d) fsr4_bridge_on_depth_clear(vk_cmd(), st.rt.depth);
         fsr4_bridge_note_scene_pass(st.rt.color[0], st.rt.ncolor, st.rt.depth,
@@ -11774,6 +11775,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                 scene_up.sx = ov_sx;
                 scene_up.sy = ov_sy;
                 scene_up.read_only = fsr4_bridge_output_is_readonly();
+                if (fsr4_bridge_last_used_npu()) renderer_submit();
                 return; // auto-bypasses stock SGSR 1 / FSR 1 when FSR 4 or SGSR 2 is active
             }
             if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1) ||

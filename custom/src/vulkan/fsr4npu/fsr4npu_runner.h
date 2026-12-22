@@ -25,6 +25,24 @@ typedef struct Fsr4NpuFrameParams {
     bool depth_reversed;
     bool reset;
     uint64_t frame_seq;
+
+    // Optional non-blocking hardware timestamp query pool slots (owned by fsr4_bridge)
+    VkQueryPool prof_qp;
+    uint32_t prof_q_in_s;
+    uint32_t prof_q_in_e;
+    uint32_t prof_q_pre_s;
+    uint32_t prof_q_pre_e;
+    uint32_t prof_q_post_s;
+    uint32_t prof_q_post_e;
+
+    // Optional per-frame telemetry outputs
+    bool *out_in_bypassed;
+    bool *out_used_npu;
+    uint32_t *out_htp_us;
+    uint32_t *out_wait_us;
+    uint32_t *out_disp_cpu_us;
+    int *out_gear;
+    const char **out_power_mode;
 } Fsr4NpuFrameParams;
 
 // Dispatches AMD FSR 4.1.2 Lite INT8 (Hexagon HTP v75 NPU via QNN, zero-copy AHB when available).
@@ -39,7 +57,6 @@ bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
 
 void fsr4npu_runner_on_reset(void);
 void fsr4npu_runner_on_resize(void);
-void fsr4npu_runner_note_bridge_cpu_us(uint64_t bridge_cpu_us, bool sgsr1_bypass);
 
 #ifdef __cplusplus
 }

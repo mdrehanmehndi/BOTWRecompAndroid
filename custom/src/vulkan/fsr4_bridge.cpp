@@ -1060,8 +1060,10 @@ struct BridgeState {
     float       jitter_ndc_x = 0.0f, jitter_ndc_y = 0.0f;
     bool        jitter_applied_this_frame = false;
 
-    // Output read-only layout flag for exec.c descriptor update
+    // Output read-only layout flag for exec.c descriptor update + early NPU flush trigger
     bool        out_is_readonly = false;
+    bool        last_used_npu = false;
+    bool        last_npu_fallback = false;
 
     // 4-entry jitter fast-path table (prevents thrashing when slot=0 binds both 0x100 and 0x200)
     struct JitterHint {
@@ -1159,12 +1161,229 @@ bool fsr4_bridge_output_is_readonly(void) {
     return g_br.out_is_readonly;
 }
 
+bool fsr4_bridge_last_used_npu(void) {
+    return g_br.last_used_npu;
+}
+
+// ============================================================================
+// Continuous Non-Blocking Hardware Timestamp Profiler ([fsr4-prof], 16x4 ring)
+// ============================================================================
+namespace {
+
+enum {
+    PROF_SLOTS = 4u,
+    PROF_Q_PER_SLOT = 16u,
+    PQ_BOTW_S = 0u, PQ_BOTW_E = 1u,
+    PQ_BR_S   = 2u, PQ_BR_E   = 3u,
+    PQ_IN_S   = 4u, PQ_IN_E   = 5u,
+    PQ_PRE_S  = 6u, PQ_PRE_E  = 7u,
+    PQ_POST_S = 8u, PQ_POST_E = 9u,
+    PQ_S2_S   = 10u, PQ_S2_E  = 11u,
+};
+
+enum {
+    PM_NONE      = 0,
+    PM_SGSR2     = 1,
+    PM_FSR4_GPU  = 2,
+    PM_FSR4_NPU  = 3,
+};
+
+struct Fsr4ProfState {
+    VkQueryPool qp = VK_NULL_HANDLE;
+    bool init_tried = false;
+    bool enabled = false;
+    double ns_per_tick = 0.0;
+
+    uint32_t slot = 0;
+    uint64_t begin_frame = ~0ull;
+    bool slot_q0_valid[PROF_SLOTS] = {};
+    bool slot_has_comp[PROF_SLOTS] = {};
+    uint32_t slot_mask[PROF_SLOTS] = {};
+    int slot_mode[PROF_SLOTS] = {};
+
+    // 60-frame window accumulators
+    int cur_mode = PM_NONE;
+    uint32_t n = 0;
+    uint64_t t_win_ns = 0;
+    uint32_t gpu_n_botw = 0, gpu_n_br = 0, gpu_n_in = 0, gpu_n_pre = 0, gpu_n_post = 0, gpu_n_s2 = 0;
+    double botw_ms = 0.0, br_ms = 0.0, in_ms = 0.0, pre_ms = 0.0, post_ms = 0.0, s2_ms = 0.0;
+    uint64_t htp_us = 0, wait_us = 0, disp_us = 0, br_cpu_us = 0;
+    uint32_t htp_max_us = 0, wait_max_us = 0, disp_max_us = 0;
+    uint32_t fb_count = 0;
+    int last_gear = 0;
+    char last_pwr[24] = "off";
+};
+
+static Fsr4ProfState g_prof;
+
+static uint64_t prof_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int prof_read_temp_c(void) {
+    FILE *f = fopen("/sys/class/thermal/thermal_zone10/temp", "r");
+    if (!f) return -1;
+    int mc = 0;
+    int ok = fscanf(f, "%d", &mc);
+    fclose(f);
+    if (ok != 1) return -1;
+    return (mc > 1000) ? (mc / 1000) : mc;
+}
+
+static void prof_reset_window(int new_mode, uint64_t now_ns) {
+    g_prof.cur_mode = new_mode;
+    g_prof.n = 0;
+    g_prof.t_win_ns = now_ns;
+    g_prof.gpu_n_botw = g_prof.gpu_n_br = g_prof.gpu_n_in = 0;
+    g_prof.gpu_n_pre = g_prof.gpu_n_post = g_prof.gpu_n_s2 = 0;
+    g_prof.botw_ms = g_prof.br_ms = g_prof.in_ms = g_prof.pre_ms = g_prof.post_ms = g_prof.s2_ms = 0.0;
+    g_prof.htp_us = g_prof.wait_us = g_prof.disp_us = g_prof.br_cpu_us = 0;
+    g_prof.htp_max_us = g_prof.wait_max_us = g_prof.disp_max_us = 0;
+    g_prof.fb_count = 0;
+}
+
+static bool prof_ensure_init(void) {
+    if (g_prof.init_tried) return g_prof.enabled;
+    g_prof.init_tried = true;
+    if (!g_vk.dev || !g_vk.props.limits.timestampComputeAndGraphics ||
+        g_vk.props.limits.timestampPeriod <= 0.0f) {
+        return false;
+    }
+    VkQueryPoolCreateInfo ci = {};
+    ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = PROF_SLOTS * PROF_Q_PER_SLOT;
+    if (vkCreateQueryPool(g_vk.dev, &ci, nullptr, &g_prof.qp) != VK_SUCCESS || !g_prof.qp) {
+        g_prof.qp = VK_NULL_HANDLE;
+        return false;
+    }
+    g_prof.ns_per_tick = (double)g_vk.props.limits.timestampPeriod;
+    g_prof.enabled = true;
+    return true;
+}
+
+static void prof_destroy(void) {
+    if (g_prof.qp && g_vk.dev) {
+        vkDestroyQueryPool(g_vk.dev, g_prof.qp, nullptr);
+    }
+    g_prof = Fsr4ProfState{};
+}
+
+static void prof_harvest_slot(uint32_t s) {
+    if (!g_prof.enabled || !g_prof.slot_has_comp[s] || g_prof.slot_mode[s] != g_prof.cur_mode) {
+        return;
+    }
+    uint64_t res[PROF_Q_PER_SLOT * 2u] = {};
+    VkResult r = vkGetQueryPoolResults(
+        g_vk.dev, g_prof.qp, s * PROF_Q_PER_SLOT, PROF_Q_PER_SLOT,
+        sizeof res, res, sizeof(uint64_t) * 2u,
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (r != VK_SUCCESS && r != VK_NOT_READY) return;
+
+    auto read_pair = [&](uint32_t bit, uint32_t qs, uint32_t qe, double *acc, uint32_t *cnt) {
+        if ((g_prof.slot_mask[s] & (1u << bit)) == 0u) return;
+        if (!res[qs * 2u + 1u] || !res[qe * 2u + 1u]) return;
+        uint64_t t0 = res[qs * 2u + 0u], t1 = res[qe * 2u + 0u];
+        if (t1 < t0) return;
+        double ms = (double)(t1 - t0) * g_prof.ns_per_tick * 1e-6;
+        if (ms >= 0.0 && ms < 500.0) {
+            *acc += ms;
+            (*cnt)++;
+        }
+    };
+    read_pair(0u, PQ_BOTW_S, PQ_BOTW_E, &g_prof.botw_ms, &g_prof.gpu_n_botw);
+    read_pair(1u, PQ_BR_S,   PQ_BR_E,   &g_prof.br_ms,   &g_prof.gpu_n_br);
+    read_pair(2u, PQ_IN_S,   PQ_IN_E,   &g_prof.in_ms,   &g_prof.gpu_n_in);
+    read_pair(3u, PQ_PRE_S,  PQ_PRE_E,  &g_prof.pre_ms,  &g_prof.gpu_n_pre);
+    read_pair(4u, PQ_POST_S, PQ_POST_E, &g_prof.post_ms, &g_prof.gpu_n_post);
+    read_pair(5u, PQ_S2_S,   PQ_S2_E,   &g_prof.s2_ms,   &g_prof.gpu_n_s2);
+}
+
+static void prof_record_and_maybe_log(int mode, uint32_t htp_us, uint32_t wait_us,
+                                      uint32_t disp_us, uint32_t br_cpu_us,
+                                      bool fell_back, int gear, const char *pwr) {
+    uint64_t now = prof_now_ns();
+    if (mode != g_prof.cur_mode || g_prof.t_win_ns == 0) {
+        prof_reset_window(mode, now);
+    }
+    g_prof.n++;
+    g_prof.htp_us += htp_us;
+    g_prof.wait_us += wait_us;
+    g_prof.disp_us += disp_us;
+    g_prof.br_cpu_us += br_cpu_us;
+    if (htp_us > g_prof.htp_max_us) g_prof.htp_max_us = htp_us;
+    if (wait_us > g_prof.wait_max_us) g_prof.wait_max_us = wait_us;
+    if (disp_us > g_prof.disp_max_us) g_prof.disp_max_us = disp_us;
+    if (fell_back) g_prof.fb_count++;
+    g_prof.last_gear = gear;
+    if (pwr && *pwr) snprintf(g_prof.last_pwr, sizeof g_prof.last_pwr, "%s", pwr);
+
+    if (g_prof.n < 60u) return;
+
+    double dt_s = (now > g_prof.t_win_ns) ? (double)(now - g_prof.t_win_ns) * 1e-9 : 0.0;
+    double fps = (dt_s > 1e-3) ? ((double)g_prof.n / dt_s) : 0.0;
+    double botw = g_prof.gpu_n_botw ? (g_prof.botw_ms / g_prof.gpu_n_botw) : 0.0;
+    double br   = g_prof.gpu_n_br   ? (g_prof.br_ms   / g_prof.gpu_n_br)   : 0.0;
+    double in_m = g_prof.gpu_n_in   ? (g_prof.in_ms   / g_prof.gpu_n_in)   : 0.0;
+    double pre  = g_prof.gpu_n_pre  ? (g_prof.pre_ms  / g_prof.gpu_n_pre)  : 0.0;
+    double post = g_prof.gpu_n_post ? (g_prof.post_ms / g_prof.gpu_n_post) : 0.0;
+    double s2   = g_prof.gpu_n_s2   ? (g_prof.s2_ms   / g_prof.gpu_n_s2)   : 0.0;
+    double htp_a  = (double)g_prof.htp_us  / ((double)g_prof.n * 1000.0);
+    double wait_a = (double)g_prof.wait_us / ((double)g_prof.n * 1000.0);
+    double disp_a = (double)g_prof.disp_us / ((double)g_prof.n * 1000.0);
+    double brc_a  = (double)g_prof.br_cpu_us / ((double)g_prof.n * 1000.0);
+    int temp_c = prof_read_temp_c();
+
+    if (mode == PM_SGSR2) {
+        double up_tot = br + s2;
+        LOG("[fsr4-prof] mode=SGSR2 pwr=off gear=0 n=%u fps=%.1f | gpu_ms: botw=%.1f br=%.1f sgsr2=%.1f up_tot=%.1f | npu_ms: htp=0.0(max=0.0) wait=0.0(max=0.0) | cpu_ms: disp=%.1f(max=%.1f) br=%.1f | fb=%u temp=%dC\n",
+            g_prof.n, fps, botw, br, s2, up_tot,
+            disp_a, (double)g_prof.disp_max_us * 1e-3, brc_a, g_prof.fb_count, temp_c);
+    } else {
+        const char *mtag = (mode == PM_FSR4_NPU) ? "FSR4_NPU_v75" : "FSR4_GPU_DP4a";
+        double up_tot = br + in_m + pre + post;
+        LOG("[fsr4-prof] mode=%s pwr=%s gear=%d n=%u fps=%.1f | gpu_ms: botw=%.1f br=%.1f in=%.1f pre=%.1f post=%.1f up_tot=%.1f | npu_ms: htp=%.1f(max=%.1f) wait=%.1f(max=%.1f) | cpu_ms: disp=%.1f(max=%.1f) br=%.1f | fb=%u temp=%dC\n",
+            mtag, g_prof.last_pwr, g_prof.last_gear, g_prof.n, fps,
+            botw, br, in_m, pre, post, up_tot,
+            htp_a, (double)g_prof.htp_max_us * 1e-3,
+            wait_a, (double)g_prof.wait_max_us * 1e-3,
+            disp_a, (double)g_prof.disp_max_us * 1e-3,
+            brc_a, g_prof.fb_count, temp_c);
+    }
+    fflush(stderr);
+    prof_reset_window(mode, now);
+}
+
+} // namespace
+
+void fsr4_bridge_prof_frame_begin(VkCommandBuffer cb, uint64_t render_frame) {
+    if (!cb || !fsr4_bridge_temporal_upscaler_active()) return;
+    if (!prof_ensure_init()) return;
+    if (g_prof.begin_frame == render_frame) return;
+    g_prof.begin_frame = render_frame;
+
+    uint32_t s = (g_prof.slot + 1u) % PROF_SLOTS;
+    g_prof.slot = s;
+    prof_harvest_slot(s);
+    g_prof.slot_q0_valid[s] = true;
+    g_prof.slot_has_comp[s] = false;
+    g_prof.slot_mask[s] = 0u;
+    g_prof.slot_mode[s] = PM_NONE;
+    vkCmdResetQueryPool(cb, g_prof.qp, s * PROF_Q_PER_SLOT, PROF_Q_PER_SLOT);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof.qp, s * PROF_Q_PER_SLOT + PQ_BOTW_S);
+}
+
 RT_ON_RESET(fsr4_bridge_reset) {
     drop_images();
     destroy_pipelines();
+    prof_destroy();
     sgsr2_pass_on_reset();
     fsr4npu_runner_on_reset();
     g_br.out_is_readonly = false;
+    g_br.last_used_npu = false;
+    g_br.last_npu_fallback = false;
     g_br.pass_frame = ~0ull;
     g_br.has_canonical_pass = false;
     g_br.canonical_color0 = nullptr;
@@ -1869,7 +2088,15 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     }
 
     if (!ensure_pipelines() || !ensure_images(rw, rh, cb)) return false;
-    bool pcol_ok = ensure_prev_color(rw, rh, color_b->format, cb);
+
+    const int dbg_mode = custom_settings_get()->fsr4_debug_view;
+    const int req_umode = custom_settings_get()->fsr4_upscaler_mode;
+    // FSR 4.1.2 Lite (NPU) does NOT read reactive_img: skip the 1274x900 prev_color_img copy
+    // and the 14-tap 3x3 reactive color-box check whenever NPU is the active path!
+    const bool need_reactive_box = (dbg_mode > FSR4_DBG_OFF && dbg_mode < FSR4_DBG_COUNT) ||
+                                   (req_umode == FSR4_UPSCALER_SGSR2) ||
+                                   (req_umode == FSR4_UPSCALER_NPU && g_br.last_npu_fallback);
+    bool pcol_ok = need_reactive_box ? ensure_prev_color(rw, rh, color_b->format, cb) : false;
 
     VkImageView depth_v = get_view_2d(depth_b, VK_IMAGE_ASPECT_DEPTH_BIT);
     VkImageView mv_v    = get_view_2d(&g_br.mv_img, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1880,8 +2107,18 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                               : ccol_v;
     if (!depth_v || !mv_v || !react_v || !ccol_v || !pcol_v) return false;
 
+    const uint32_t ps = g_prof.slot;
+    const uint32_t qbase = ps * PROF_Q_PER_SLOT;
+    const bool prof_on = g_prof.enabled && g_prof.slot_q0_valid[ps];
+    uint32_t pmask = 0u;
+    if (prof_on) {
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof.qp, qbase + PQ_BOTW_E);
+        pmask |= (1u << 0);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof.qp, qbase + PQ_BR_S);
+    }
+
     uint64_t t_br0_us = bridge_now_us();
-    bool has_prev_col = pcol_ok && g_br.prev_color_valid && !do_reset;
+    bool has_prev_col = need_reactive_box && pcol_ok && g_br.prev_color_valid && !do_reset;
     {
         VkImageMemoryBarrier bs[3] = {};
         bs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1945,8 +2182,9 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_br.mv_pl, 0, 1, &mv_ds, 0, nullptr);
     vkCmdDispatch(cb, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
 
-    // Snapshot active pre-HUD RS_SCENE color into prev_color_img for next frame's 3x3 color-box reactive check.
-    if (pcol_ok) {
+    // Snapshot active pre-HUD RS_SCENE color into prev_color_img for next frame's 3x3 color-box reactive check
+    // (only when SGSR 2 or debug view needs reactive_img; skipped on FSR 4 NPU!).
+    if (need_reactive_box && pcol_ok) {
         br_img_bar(cb, g_br.prev_color_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -1958,12 +2196,22 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                        g_br.prev_color_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &creg);
         g_br.prev_color_valid = true;
     }
+    if (prof_on) {
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof.qp, qbase + PQ_BR_E);
+        pmask |= (1u << 1);
+    }
 
     g_br.out_is_readonly = false;
-    int dbg_mode = custom_settings_get()->fsr4_debug_view;
+    g_br.last_used_npu = false;
     if (dbg_mode <= FSR4_DBG_OFF || dbg_mode >= FSR4_DBG_COUNT) {
-        int umode = custom_settings_get()->fsr4_upscaler_mode;
+        int umode = req_umode;
+        bool npu_fell_back = false;
         if (umode == FSR4_UPSCALER_NPU) {
+            bool in_bypassed = false, used_npu = false;
+            uint32_t htp_us = 0, wait_us = 0, disp_cpu_us = 0;
+            int gear = 0;
+            const char *pwr = "burst";
+
             Fsr4NpuFrameParams np = {};
             np.cb = cb;
             np.color_img = color_b;
@@ -1979,19 +2227,49 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
             np.depth_reversed = g_br.depth_reversed;
             np.reset = do_reset;
             np.frame_seq = sf;
+            if (prof_on) {
+                np.prof_qp = g_prof.qp;
+                np.prof_q_in_s   = qbase + PQ_IN_S;
+                np.prof_q_in_e   = qbase + PQ_IN_E;
+                np.prof_q_pre_s  = qbase + PQ_PRE_S;
+                np.prof_q_pre_e  = qbase + PQ_PRE_E;
+                np.prof_q_post_s = qbase + PQ_POST_S;
+                np.prof_q_post_e = qbase + PQ_POST_E;
+            }
+            np.out_in_bypassed = &in_bypassed;
+            np.out_used_npu    = &used_npu;
+            np.out_htp_us      = &htp_us;
+            np.out_wait_us     = &wait_us;
+            np.out_disp_cpu_us = &disp_cpu_us;
+            np.out_gear        = &gear;
+            np.out_power_mode  = &pwr;
 
             TexBackend *n_tex = nullptr;
             VkImageView n_view = VK_NULL_HANDLE;
             uint32_t nw = 0, nh = 0;
             if (fsr4npu_runner_dispatch(&np, &n_tex, &n_view, &nw, &nh) && n_tex && n_view && nw && nh) {
                 g_br.out_is_readonly = true;
+                g_br.last_used_npu = used_npu;
+                g_br.last_npu_fallback = false;
                 if (out_override_img) *out_override_img = n_tex;
                 if (out_override_view) *out_override_view = n_view;
                 fsr4_bridge_compute_override_scale(nw, nh, color_tex->width, color_tex->height, out_sx, out_sy);
-                fsr4npu_runner_note_bridge_cpu_us(bridge_now_us() - t_br0_us, true);
+                int pmode = used_npu ? PM_FSR4_NPU : PM_FSR4_GPU;
+                if (prof_on) {
+                    if (!in_bypassed) pmask |= (1u << 2);
+                    pmask |= (1u << 3) | (1u << 4);
+                    g_prof.slot_has_comp[ps] = true;
+                    g_prof.slot_mask[ps] = pmask;
+                    g_prof.slot_mode[ps] = pmode;
+                    g_prof.slot_q0_valid[ps] = false;
+                }
+                uint32_t br_cpu_us = (uint32_t)(bridge_now_us() - t_br0_us);
+                prof_record_and_maybe_log(pmode, htp_us, wait_us, disp_cpu_us, br_cpu_us, false, gear, pwr);
                 return true;
             }
             // Safe fallback to SGSR 2 (GPU) if FSR 4.1.2 Lite NPU is unavailable or warming up
+            g_br.last_npu_fallback = true;
+            npu_fell_back = true;
             umode = FSR4_UPSCALER_SGSR2;
         }
         if (umode == FSR4_UPSCALER_SGSR2) {
@@ -2051,11 +2329,25 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
 
             TexBackend *s2_tex = nullptr;
             VkImageView s2_view = VK_NULL_HANDLE;
-            if (sgsr2_pass_dispatch(&sp, &s2_tex, &s2_view) && s2_tex && s2_view) {
+            uint64_t t_s2_0 = bridge_now_us();
+            if (prof_on) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_prof.qp, qbase + PQ_S2_S);
+            bool s2_ok = sgsr2_pass_dispatch(&sp, &s2_tex, &s2_view) && s2_tex && s2_view;
+            if (prof_on && s2_ok) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_prof.qp, qbase + PQ_S2_E);
+            uint32_t s2_cpu_us = (uint32_t)(bridge_now_us() - t_s2_0);
+            if (s2_ok) {
                 g_br.out_is_readonly = true;
                 if (out_override_img) *out_override_img = s2_tex;
                 if (out_override_view) *out_override_view = s2_view;
                 fsr4_bridge_compute_override_scale(tw, th, color_tex->width, color_tex->height, out_sx, out_sy);
+                if (prof_on) {
+                    pmask |= (1u << 5);
+                    g_prof.slot_has_comp[ps] = true;
+                    g_prof.slot_mask[ps] = pmask;
+                    g_prof.slot_mode[ps] = PM_SGSR2;
+                    g_prof.slot_q0_valid[ps] = false;
+                }
+                uint32_t br_cpu_us = (uint32_t)(bridge_now_us() - t_br0_us);
+                prof_record_and_maybe_log(PM_SGSR2, 0u, 0u, s2_cpu_us, br_cpu_us, npu_fell_back, 0, "off");
                 return true;
             }
         }

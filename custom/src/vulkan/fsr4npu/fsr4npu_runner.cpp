@@ -66,18 +66,7 @@ struct RunnerState {
     uint64_t t_init_start_ns = 0;
     uint32_t init_ms = 0;
     char last_fallback[160] = {};
-
-    // One-shot microsecond profiler (logs once after 60 frames on NPU_v75, or 60 frames stuck on GPU_DP4a)
-    bool perf_logged_npu = false;
-    bool perf_logged_gpu = false;
-    uint32_t perf_frames = 0;
-    int perf_last_backend = -1; // 0=GPU_DP4a, 1=NPU_v75
-    uint64_t perf_htp_us = 0;
-    uint64_t perf_gpu_us = 0;
-    uint64_t perf_disp_cpu_us = 0;
-    uint64_t perf_bridge_cpu_us = 0;
-    uint64_t perf_npu_wait_us = 0;
-    bool perf_sgsr1_bypass = false;
+    bool logged_in_bypass = false;
 };
 
 static RunnerState g_r;
@@ -159,6 +148,16 @@ static bool is_hdr_float_fmt(VkFormat f) {
            f == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 
+// 0000.spv and 0009.spv both bind color at binding 3 as SAMPLED_IMAGE (sampler2D).
+// For UNORM formats, all channels are guaranteed finite in [0.0, 1.0], so fsr4_in.comp
+// (max(c,0), min(c,65000)) is a pure identity copy and can be safely bypassed.
+static bool can_bypass_in_comp(VkFormat f) {
+    return f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+           f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+           f == VK_FORMAT_R8G8B8A8_UNORM ||
+           f == VK_FORMAT_B8G8R8A8_UNORM;
+}
+
 static void fill_dispatch(WlVkDispatch *d) {
     memset(d, 0, sizeof *d);
     d->instance = g_vk.inst;
@@ -238,6 +237,8 @@ static void fill_dispatch(WlVkDispatch *d) {
     d->has_8bit_storage = f12.storageBuffer8BitAccess ? 1 : 0;
     d->has_16bit_storage = f11.storageBuffer16BitAccess ? 1 : 0;
     d->has_compute_derivs = has_quad ? 1 : 0;
+    d->has_timestamps = g_vk.props.limits.timestampComputeAndGraphics ? 1 : 0;
+    d->timestamp_period = g_vk.props.limits.timestampPeriod;
     d->subgroup_req_stages = p13.requiredSubgroupSizeStages;
     d->subgroup_min = p13.minSubgroupSize;
     d->subgroup_max = p13.maxSubgroupSize;
@@ -364,12 +365,7 @@ static void destroy_all(void) {
     g_r.logged_active_npu = false;
     g_r.logged_fallback = false;
     g_r.logged_npu_ready = false;
-    g_r.perf_logged_npu = false;
-    g_r.perf_logged_gpu = false;
-    g_r.perf_frames = 0;
-    g_r.perf_last_backend = -1;
-    g_r.perf_htp_us = g_r.perf_gpu_us = g_r.perf_disp_cpu_us = g_r.perf_bridge_cpu_us = g_r.perf_npu_wait_us = 0;
-    g_r.perf_sgsr1_bypass = false;
+    g_r.logged_in_bypass = false;
 }
 
 } // namespace
@@ -380,11 +376,6 @@ extern "C" void fsr4npu_runner_on_reset(void) {
 
 extern "C" void fsr4npu_runner_on_resize(void) {
     if (g_r.lite) wl_fsr412_lite_reset(g_r.lite);
-}
-
-extern "C" void fsr4npu_runner_note_bridge_cpu_us(uint64_t bridge_cpu_us, bool sgsr1_bypass) {
-    g_r.perf_bridge_cpu_us += bridge_cpu_us;
-    g_r.perf_sgsr1_bypass = sgsr1_bypass;
 }
 
 extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
@@ -405,7 +396,8 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
 
     VkCommandBuffer cb = p->cb;
     const uint32_t rw = p->render_w, rh = p->render_h;
-    if (!g_r.in_img.image || g_r.in_w != rw || g_r.in_h != rh) {
+    const bool bypass_in = can_bypass_in_comp(p->color_img->format);
+    if (!bypass_in && (!g_r.in_img.image || g_r.in_w != rw || g_r.in_h != rh)) {
         free_tex(&g_r.in_img);
         if (!make_tex(&g_r.in_img, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT,
                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, cb)) {
@@ -432,7 +424,7 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     }
 
     VkImageView v_src = view_2d(p->color_img, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView v_in  = view_2d(&g_r.in_img, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView v_in  = bypass_in ? v_src : view_2d(&g_r.in_img, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageView v_dep = view_2d(p->depth_img, VK_IMAGE_ASPECT_DEPTH_BIT);
     VkImageView v_mv  = view_2d(p->mv_img, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageView v_out = view_2d(&g_r.out_img, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -442,53 +434,62 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     }
 
     uint64_t t_disp0 = now_ns();
-    // Convert RS_SCENE color (e.g. A2B10G10R10_UNORM_PACK32, color_fmt=64) -> RGBA16F
-    VkDescriptorSet ds_in = vk_alloc_set(g_r.in_dsl);
-    VkDescriptorImageInfo ii_s = {g_r.smp_nearest, v_src, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo ii_d = {VK_NULL_HANDLE,  v_in,  VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet ws[2] = {};
-    ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_in, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii_s, nullptr, nullptr};
-    ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_in, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &ii_d, nullptr, nullptr};
-    vkUpdateDescriptorSets(g_vk.dev, 2, ws, 0, nullptr);
+    TexBackend *col_tex = bypass_in ? p->color_img : &g_r.in_img;
+    VkFormat col_fmt = col_tex->format;
+    if (!bypass_in) {
+        // Convert float HDR RS_SCENE color -> clamped RGBA16F (protects against NaN/neg/inf)
+        if (p->prof_qp) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p->prof_qp, p->prof_q_in_s);
+        VkDescriptorSet ds_in = vk_alloc_set(g_r.in_dsl);
+        VkDescriptorImageInfo ii_s = {g_r.smp_nearest, v_src, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo ii_d = {VK_NULL_HANDLE,  v_in,  VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet ws[2] = {};
+        ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_in, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii_s, nullptr, nullptr};
+        ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_in, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &ii_d, nullptr, nullptr};
+        vkUpdateDescriptorSets(g_vk.dev, 2, ws, 0, nullptr);
 
-    // Targeted image barriers (zero vk_full_barrier stalls)
-    {
-        VkImageMemoryBarrier bs[2] = {};
-        bs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bs[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        bs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        bs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        bs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bs[0].image = p->color_img->image;
-        bs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        bs[1] = bs[0];
-        bs[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        bs[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        bs[1].image = g_r.in_img.image;
-        vkCmdPipelineBarrier(cb,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, bs);
-    }
-    uint32_t pc[3] = {rw, rh, 0u};
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_r.in_pipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_r.in_pl, 0, 1, &ds_in, 0, nullptr);
-    vkCmdPushConstants(cb, g_r.in_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
-    vkCmdDispatch(cb, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
-    {
-        VkImageMemoryBarrier b = {};
-        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = g_r.in_img.image;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        // Targeted image barriers (zero vk_full_barrier stalls)
+        {
+            VkImageMemoryBarrier bs[2] = {};
+            bs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            bs[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            bs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            bs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            bs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bs[0].image = p->color_img->image;
+            bs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            bs[1] = bs[0];
+            bs[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            bs[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            bs[1].image = g_r.in_img.image;
+            vkCmdPipelineBarrier(cb,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, bs);
+        }
+        uint32_t pc[3] = {rw, rh, 0u};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_r.in_pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_r.in_pl, 0, 1, &ds_in, 0, nullptr);
+        vkCmdPushConstants(cb, g_r.in_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        vkCmdDispatch(cb, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
+        {
+            VkImageMemoryBarrier b = {};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = g_r.in_img.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        }
+        if (p->prof_qp) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p->prof_qp, p->prof_q_in_e);
+    } else if (!g_r.logged_in_bypass) {
+        g_r.logged_in_bypass = true;
+        LOG("[fsr4-npu] bypassed fsr4_in.comp for UNORM color_fmt=%d (0000/0009 read sampler2D directly)\n", (int)col_fmt);
     }
 
     const bool is_hdr = is_hdr_float_fmt(p->color_img->format);
@@ -509,14 +510,20 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     fd.flags = (p->reset ? WLFSR4_FLAG_RESET : 0u)
              | (is_hdr ? WLFSR4_FLAG_HDR : 0u)
              | (p->depth_reversed ? WLFSR4_FLAG_DEPTH_INVERTED : 0u);
-    fd.color = {(uint64_t)(uintptr_t)g_r.in_img.image, (uint64_t)(uintptr_t)v_in,
-                VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_LAYOUT_GENERAL, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    fd.color = {(uint64_t)(uintptr_t)col_tex->image, (uint64_t)(uintptr_t)v_in,
+                (uint32_t)col_fmt, VK_IMAGE_LAYOUT_GENERAL, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
     fd.depth = {(uint64_t)(uintptr_t)p->depth_img->image, (uint64_t)(uintptr_t)v_dep,
                 (uint32_t)p->depth_img->format, VK_IMAGE_LAYOUT_GENERAL, p->depth_img->width, p->depth_img->height, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0};
     fd.motion = {(uint64_t)(uintptr_t)p->mv_img->image, (uint64_t)(uintptr_t)v_mv,
                  (uint32_t)p->mv_img->format, VK_IMAGE_LAYOUT_GENERAL, p->mv_img->width, p->mv_img->height, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
     fd.output = {(uint64_t)(uintptr_t)g_r.out_img.image, (uint64_t)(uintptr_t)v_out,
                  VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_LAYOUT_GENERAL, F4_OUT_W, F4_OUT_H, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+
+    if (p->prof_qp) {
+        wl_fsr412_lite_set_prof_query(g_r.lite, p->prof_qp,
+                                      p->prof_q_pre_s, p->prof_q_pre_e,
+                                      p->prof_q_post_s, p->prof_q_post_e);
+    }
 
     int used_npu = 0;
     uint32_t gpu_us = 0, htp_us = 0;
@@ -525,7 +532,7 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     const VkImageUsageFlags out_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     int rc = wl_fsr412_lite_dispatch(g_r.lite, cb, &fd,
-                                     g_r.in_img.image, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh,
+                                     col_tex->image, col_fmt, rw, rh,
                                      p->depth_img->image, p->depth_img->format,
                                      p->mv_img->image, p->mv_img->format,
                                      VK_NULL_HANDLE, VK_FORMAT_UNDEFINED,
@@ -537,8 +544,8 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     if (wl_fsr412_lite_is_npu_ready(g_r.lite) && !g_r.logged_npu_ready) {
         g_r.logged_npu_ready = true;
         uint32_t compile_ms = (uint32_t)((now_ns() - g_r.t_init_start_ns) / 1000000ull);
-        LOG("[fsr4-npu] HTP v75 graph ready in %u ms (AHB=%s, async_eco=1, direct_out=1)\n",
-            compile_ms, g_vk.ahb_ext_enabled ? "enabled" : "off");
+        LOG("[fsr4-npu] HTP v75 graph ready in %u ms (AHB=%s, in_bypass=%d, direct_out=1)\n",
+            compile_ms, g_vk.ahb_ext_enabled ? "enabled" : "off", bypass_in ? 1 : 0);
     }
 
     if (rc < 2) {
@@ -555,43 +562,22 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     if (used_npu ? !g_r.logged_active_npu : !g_r.logged_active_gpu) {
         if (used_npu) g_r.logged_active_npu = true;
         else g_r.logged_active_gpu = true;
-        LOG("[fsr4-npu] active: %ux%u -> %ux%u backend=%s power=%s hdr=%d color_fmt=%d htp_us=%u gpu_us=%u npu_state=%s direct_out=1 layout=SHADER_READ_ONLY_OPTIMAL\n",
+        LOG("[fsr4-npu] active: %ux%u -> %ux%u backend=%s power=%s hdr=%d color_fmt=%d in_bypass=%d htp_us=%u gpu_us=%u npu_state=%s direct_out=1 layout=SHADER_READ_ONLY_OPTIMAL\n",
             rw, rh, F4_OUT_W, F4_OUT_H, used_npu ? "NPU_v75" : "GPU_DP4a",
             wl_fsr412_lite_power_mode(g_r.lite),
-            is_hdr ? 1 : 0, (int)p->color_img->format, htp_us, gpu_us,
+            is_hdr ? 1 : 0, (int)p->color_img->format, bypass_in ? 1 : 0, htp_us, gpu_us,
             wl_fsr412_lite_npu_state(g_r.lite));
         fflush(stderr);
     }
 
-    uint64_t disp_cpu_us = (now_ns() - t_disp0) / 1000ull;
-    int cur_be = used_npu ? 1 : 0;
-    if (cur_be != g_r.perf_last_backend) {
-        g_r.perf_last_backend = cur_be;
-        g_r.perf_frames = 0;
-        g_r.perf_htp_us = g_r.perf_gpu_us = g_r.perf_disp_cpu_us = g_r.perf_bridge_cpu_us = g_r.perf_npu_wait_us = 0;
-    }
-    if ((used_npu && !g_r.perf_logged_npu) || (!used_npu && !g_r.perf_logged_gpu)) {
-        g_r.perf_frames++;
-        g_r.perf_htp_us += htp_us;
-        g_r.perf_gpu_us += gpu_us;
-        g_r.perf_disp_cpu_us += disp_cpu_us;
-        g_r.perf_npu_wait_us += wl_fsr412_lite_last_wait_us(g_r.lite);
-        if (g_r.perf_frames >= 60u) {
-            if (used_npu) g_r.perf_logged_npu = true;
-            else g_r.perf_logged_gpu = true;
-            LOG("[fsr4-npu-perf] backend=%s power=%s frames=60 avg_htp_us=%llu avg_gpu_us=%llu avg_dispatch_cpu_us=%llu avg_bridge_cpu_us=%llu avg_npu_wait_us=%llu avg_fence_wait_us=0 exec_errs=%llu sgsr1_bypass=%d\n",
-                used_npu ? "NPU_v75" : "GPU_DP4a",
-                wl_fsr412_lite_power_mode(g_r.lite),
-                (unsigned long long)(g_r.perf_htp_us / 60u),
-                (unsigned long long)(g_r.perf_gpu_us / 60u),
-                (unsigned long long)(g_r.perf_disp_cpu_us / 60u),
-                (unsigned long long)(g_r.perf_bridge_cpu_us / 60u),
-                (unsigned long long)(g_r.perf_npu_wait_us / 60u),
-                (unsigned long long)wl_fsr412_lite_exec_errs(g_r.lite),
-                g_r.perf_sgsr1_bypass ? 1 : 0);
-            fflush(stderr);
-        }
-    }
+    uint32_t disp_cpu_us = (uint32_t)((now_ns() - t_disp0) / 1000ull);
+    if (p->out_in_bypassed) *p->out_in_bypassed = bypass_in;
+    if (p->out_used_npu) *p->out_used_npu = (used_npu != 0);
+    if (p->out_htp_us) *p->out_htp_us = htp_us;
+    if (p->out_wait_us) *p->out_wait_us = wl_fsr412_lite_last_wait_us(g_r.lite);
+    if (p->out_disp_cpu_us) *p->out_disp_cpu_us = disp_cpu_us;
+    if (p->out_gear) *p->out_gear = wl_fsr412_lite_htp_gear(g_r.lite);
+    if (p->out_power_mode) *p->out_power_mode = wl_fsr412_lite_power_mode(g_r.lite);
 
     if (out_tex) *out_tex = &g_r.out_img;
     if (out_view) *out_view = v_out;

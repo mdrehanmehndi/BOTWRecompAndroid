@@ -103,6 +103,7 @@ bool  fsr4_bridge_jitter_active(void);
 bool  fsr4_bridge_bypass_fxaa(void);
 float fsr4_bridge_active_mip_lod_bias(void);
 bool  fsr4_bridge_output_is_readonly(void);
+bool  fsr4_bridge_last_used_npu(void);
 
 // Guest-side monotonic frame sequence & canonical CPU camera snapshot ring (async 1-frame-ahead safe)
 uint64_t fsr4_bridge_guest_frame_seq(void);
@@ -132,6 +133,7 @@ void fsr4_bridge_set_depth_mode(bool depth_minus_one);
 bool fsr4_bridge_is_canonical_depth(const struct NvnTexture *depth);
 void fsr4_bridge_log_jit_perf(uint64_t ubo_calls, uint64_t ubo_matches, uint64_t transient_copies,
                               uint64_t bytes_copied, uint64_t misses, uint64_t distinct_matched);
+void fsr4_bridge_prof_frame_begin(VkCommandBuffer cb, uint64_t render_frame);
 void fsr4_bridge_note_scene_pass(struct NvnTexture *color0, int ncolor, struct NvnTexture *depth,
                                  float vp_w, float vp_h, uint64_t render_frame, bool clearing_depth,
                                  float depth_clear_val);
