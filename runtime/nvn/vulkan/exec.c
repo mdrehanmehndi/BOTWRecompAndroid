@@ -101,6 +101,7 @@ static uint64_t stat_upload_bucket[UP_N];
 static int g_up_bucket = UP_OTHER;
 static uint64_t stat_cbuf_checks, stat_cbuf_hits, stat_cbuf_big_bytes, stat_cbwin_xray;
 static uint64_t stat_fb_color_dwrite, stat_fb_color_nodwrite, stat_fb_color_mrt_nodwrite;
+static uint64_t stat_fb_dw_bar, stat_fb_dw_rt, stat_fb_dw_fresh, stat_fb_dw_new;
 static uint64_t stat_fb_depth, stat_fb_inplace, stat_fb_reused;
 static VfxGpuWriteGuard g_vfx_guard;               // (render-thread only: in-flight GPU-written heap ranges)
 // LARECOMP_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
@@ -2503,14 +2504,17 @@ const char *renderer_stats(void) {
     double cbuf_game_mb = stat_upload_bucket[UP_CBUF_GAME] / 1048576.0;
     double cbuf_total_mb = (stat_upload_bucket[UP_CBUF] + stat_upload_bucket[UP_CBUF_K0] + stat_upload_bucket[UP_CBUF_GAME]) / 1048576.0;
     double cbuf_hit_pct = stat_cbuf_checks ? (100.0 * (double)stat_cbuf_hits / (double)stat_cbuf_checks) : 0.0;
-    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f big=%.1f hit=%.0f%% cbwin=%llu) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu\n",
+    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f big=%.1f hit=%.0f%% cbwin=%llu) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu (bar=%llu rt=%llu fr=%llu nw=%llu) c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu\n",
         stat_upload_bucket[UP_VTX] / 1048576.0, stat_upload_bucket[UP_IDX] / 1048576.0,
         cbuf_total_mb, cbuf_k0_mb, cbuf_game_mb, stat_cbuf_big_bytes / 1048576.0, cbuf_hit_pct,
         (unsigned long long)stat_cbwin_xray,
         stat_upload_bucket[UP_GSNAP] / 1048576.0,
         stat_upload_bucket[UP_CS] / 1048576.0, stat_upload_bucket[UP_TEX] / 1048576.0,
         stat_upload_bucket[UP_OTHER] / 1048576.0,
-        (unsigned long long)stat_fb_color_dwrite, (unsigned long long)stat_fb_color_nodwrite,
+        (unsigned long long)stat_fb_color_dwrite,
+        (unsigned long long)stat_fb_dw_bar, (unsigned long long)stat_fb_dw_rt,
+        (unsigned long long)stat_fb_dw_fresh, (unsigned long long)stat_fb_dw_new,
+        (unsigned long long)stat_fb_color_nodwrite,
         (unsigned long long)stat_fb_color_mrt_nodwrite, (unsigned long long)stat_fb_depth,
         (unsigned long long)stat_fb_inplace, (unsigned long long)stat_fb_reused,
         (unsigned long long)stat_set_binds, (unsigned long long)stat_push_calls);
@@ -2540,6 +2544,7 @@ const char *renderer_stats(void) {
     memset(stat_upload_bucket, 0, sizeof stat_upload_bucket);
     stat_cbuf_checks = stat_cbuf_hits = stat_cbuf_big_bytes = stat_cbwin_xray = 0;
     stat_fb_color_dwrite = stat_fb_color_nodwrite = stat_fb_color_mrt_nodwrite = 0;
+    stat_fb_dw_bar = stat_fb_dw_rt = stat_fb_dw_fresh = stat_fb_dw_new = 0;
     stat_fb_depth = stat_fb_inplace = stat_fb_reused = 0;
     if (getenv("LARECOMP_LOG_CBUF_BYTES")) {
         LOG("[cbuf] fixed %llu x %.1f KB, dynamic %llu x %.1f KB; copied %.1f MB; in place, patched %llu\n",
@@ -5514,7 +5519,7 @@ static void snapshots_flush_fb_dirty(const char *why) {
     bool is_barrier = (why && why[0] == 'b' && !strcmp(why, "barrier"));
     for (int i = 0; i < 8; i++) {
         if (!snap_fb_dirty[i]) continue;
-        if (is_barrier && snap_coalesce[i]) {
+        if (is_barrier && fb_barrier_preserve_snap(vfx_fb_opt_mode(), snap_coalesce[i])) {
             // Keep pre-VFX / read-only-depth snapshot valid across CMD_BARRIER for non-depth-writing draws.
             // A depth-writing draw arriving later will see snap_barrier_seen[i] and force a fresh copy (#129 safe).
             snap_barrier_seen[i] = true;
@@ -6071,7 +6076,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
             VkImageAspectFlags sa = src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : src->aspect;
             static const VkComponentMapping id = {0};
             bool is_depth_t = (t == st.rt.depth);
-            bool draw_dwrite = (st.rt.depth && st.ds[0] && st.ds[1]);
+            bool draw_dwrite = fb_draw_modifies_depth(st.rt.depth != NULL, st.ds[0] != 0, st.ds[1] != 0, st.ds[2]);
             bool can_coalesce = fb_snap_policy_should_coalesce(vfx_fb_opt_mode(), is_depth_t, draw_dwrite, st.rt.ncolor, fresh);
             if (!nosnap && !fresh && si >= 0 && snap_ok[si] && existing && (!snap_barrier_seen[si] || can_coalesce)) {
                 if (!can_coalesce) snap_coalesce[si] = false;
@@ -6082,7 +6087,13 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                 continue;
             }
             if (is_depth_t) stat_fb_depth++;
-            else if (draw_dwrite) stat_fb_color_dwrite++;
+            else if (draw_dwrite) {
+                stat_fb_color_dwrite++;
+                if (fresh) stat_fb_dw_fresh++;
+                else if (si >= 0 && snap_ok[si] && snap_barrier_seen[si]) stat_fb_dw_bar++;
+                else if (si >= 0 && snap_why[si] && snap_why[si][0] == 'r') stat_fb_dw_rt++;
+                else stat_fb_dw_new++;
+            }
             else if (st.rt.ncolor <= 1) stat_fb_color_nodwrite++;
             else stat_fb_color_mrt_nodwrite++;
             stat_feedback_copies++;

@@ -1991,6 +1991,7 @@ def run_phase42_tests(compiler):
 #include <string.h>
 #include "runtime/nvn/vulkan/fb_policy.h"
 #include "runtime/nvn/vulkan/cbuf_dedup.h"
+#include "runtime/hle/framepace_policy.h"
 #include "custom/src/shell/bench_runner.h"
 
 int main(void) {
@@ -2173,7 +2174,26 @@ int main(void) {
         assert(cbuf_cbwin_auto_on(0, false, true, false) == false);
     }
 
-    printf("PASS: phase4.2 host unit tests (fb mode 2, cbuf_dedup, Screen-ID bench_runner SM, iter2 cbuf policy)\n");
+    /* 6. Iteration 3: depth-func EQUAL/NEVER, barrier preserve (#129 safe), 120Hz catch-up g_step guard */
+    {
+        assert(fb_draw_modifies_depth(false, true, true, 2) == false);
+        assert(fb_draw_modifies_depth(true, false, true, 2) == false);
+        assert(fb_draw_modifies_depth(true, true, false, 2) == false);
+        assert(fb_draw_modifies_depth(true, true, true, 1) == false); /* NEVER */
+        assert(fb_draw_modifies_depth(true, true, true, 3) == false); /* EQUAL */
+        assert(fb_draw_modifies_depth(true, true, true, 2) == true);  /* LESS */
+        assert(fb_draw_modifies_depth(true, true, true, 4) == true);  /* LEQUAL */
+        assert(fb_barrier_preserve_snap(0, true) == false);
+        assert(fb_barrier_preserve_snap(1, false) == false);
+        assert(fb_barrier_preserve_snap(1, true) == true);
+        assert(fb_barrier_preserve_snap(2, false) == true);
+        assert(framepace_effective_step(true, true, 0.25f, 0.86f) == 0.86f);
+        assert(framepace_effective_step(true, true, 0.25f, 0.28f) == 0.25f);
+        assert(framepace_effective_step(false, true, 0.25f, 0.86f) == 0.25f);
+        assert(framepace_effective_step(true, false, 0.90f, 0.86f) == 0.90f);
+    }
+
+    printf("PASS: phase4.2 host unit tests (fb mode 2, cbuf_dedup, Screen-ID bench_runner SM, iter2 cbuf policy, iter3 fb+gstep)\n");
     return 0;
 }
 '''

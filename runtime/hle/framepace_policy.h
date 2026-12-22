@@ -26,3 +26,11 @@ static inline bool framepace_should_snap_unpause(bool was_paused, bool now_pause
     }
     return true;
 }
+
+// Guard CONTROLLER_STEP / paused ratio from collapsing to 0.25 at 120 Hz when catch-up fires
+// on frames whose real wall-time interval is much slower (e.g. 30-35 FPS).
+static inline float framepace_effective_step(bool is_120_mode, bool on_grid,
+                                             float grid_step, float real_step) {
+    float step = (is_120_mode && on_grid && grid_step < real_step * 0.65f) ? real_step : grid_step;
+    return step < 0.1f ? 0.1f : step > 1.5f ? 1.5f : step;
+}

@@ -350,17 +350,8 @@ static int g_grid_streak;  // presents in a row that kept the pace
 
 void framepace_presented(uint64_t t, bool on_grid) {
     if (!framepace_on()) return;
-    static uint64_t prev;
-    static double smooth;
-    double s = prev && t > prev ? (t - prev) / 1e9 : 1.0 / 30;
-    prev = t;
-    if (s > 0.25) s = 0.25;
-    smooth = smooth > 0 ? smooth + (s - smooth) * 0.25 : s;
-    float step = (float)((on_grid ? s : smooth) * 30);
-    g_step = step < 0.1f ? 0.1f : step > 1.5f ? 1.5f : step;
-    g_grid_streak = on_grid ? g_grid_streak + 1 : 0;
     // The real time between presents, averaged: a late frame keeps the grid (catch-up: up to 3 periods at 120 fps), so
-    // a game held at ~65 fps by its CPU had g_step at 0.25, a quarter, for frames half a console frame long.
+    // a game held at ~32-65 fps had g_step at 0.25, a quarter, for frames ~0.85-0.5 console frames long.
     static uint64_t prev_real;
     static double real_smooth;
     uint64_t now = plat_now_ns();
@@ -370,6 +361,16 @@ void framepace_presented(uint64_t t, bool on_grid) {
     real_smooth = real_smooth > 0 ? real_smooth + (r - real_smooth) * 0.25 : r;
     float real_step = (float)(real_smooth * 30);
     g_present_step = real_step < 0.1f ? 0.1f : real_step > 1.5f ? 1.5f : real_step;
+
+    static uint64_t prev;
+    static double smooth;
+    double s = prev && t > prev ? (t - prev) / 1e9 : 1.0 / 30;
+    prev = t;
+    if (s > 0.25) s = 0.25;
+    smooth = smooth > 0 ? smooth + (s - smooth) * 0.25 : s;
+    float grid_step = (float)((on_grid ? s : smooth) * 30);
+    g_step = framepace_effective_step(fps_mode_now() == 5, on_grid, grid_step, g_present_step);
+    g_grid_streak = on_grid ? g_grid_streak + 1 : 0;
     static int fixed = -1;
     if (fixed < 0) fixed = env_int("LARECOMP_NO_CONTROLLER_STEP", 0);
     if (!fixed && KNOWN_GLOBALS) *(float *)(uintptr_t)CONTROLLER_STEP = g_step;
