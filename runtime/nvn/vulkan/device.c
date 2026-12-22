@@ -1561,9 +1561,11 @@ static int vk_between_target(void) {
     static int fps;
     static uint64_t next_check;
     uint64_t now = SDL_GetTicksNS();
-    // Re-evaluate once a second while capped at <= 30 fps: adaptive displays often boot briefly
-    // at 60 Hz before offering 120 Hz ~200 ms later, so never lock 40 / 45 -> 30 permanently!
-    if (!fps || (fps <= 30 && now >= next_check)) {
+    // Re-evaluate once a second while capped at <= 30 fps OR screen is still <= 65 Hz:
+    // adaptive displays often boot briefly at 60 Hz before offering 120 Hz, so never lock 40 / 45 -> 30 permanently!
+    const SDL_DisplayMode *cm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+    bool still_60 = (!cm || cm->refresh_rate <= 65.0f);
+    if (!fps || ((fps <= 30 || still_60) && now >= next_check)) {
         next_check = now + 1000000000ull;
         extern float plat_max_refresh_hz(void);
         float hz = plat_max_refresh_hz();
@@ -1590,10 +1592,19 @@ static void android_frame_rate(struct ANativeWindow *aw) {
     static struct ANativeWindow *asked_aw;
     static float asked = -1;
     float want = fps_mode_now() == 4 && vk_between_target() != 30 ? (float)vk_between_target() : 0.0f;
+    // On ColorOS/Android 16 (OnePlus Pad 2), asking for 40.0f FIXED_SOURCE can stay stuck at 60 Hz.
+    // Request 120.0f DEFAULT when the panel offers >= 110 Hz so 40/45 promotes out of 30 fps cleanly!
+    bool fg = false;
+    if (fps_mode_now() == 4 && vk_between_target() == 40) {
+        extern float plat_max_refresh_hz(void);
+        if (plat_max_refresh_hz() >= 110.0f) {
+            want = 120.0f;
+            fg = true;
+        }
+    }
     // (Frame rate 120: the screen's 120 Hz - HyperOS keeps a game at 60 Hz until it asks, and FIFO then held the frames
     // to 60; hle/framepace.c framepace_120_ok offers 120 only where the screen has it)
     if (fps_mode_now() == 5) want = 120.0f;
-    bool fg = false;
     {   // Frame generation on: room on the screen for the frames it makes - the chosen frame rate times its multiplier
         // (60 fps x 2: 120 Hz). Android leaves a game at 60 Hz unless asked, and then a 40-50 fps game left no refresh
         // between its frames, nothing was generated (ROG Phone 8, 165 Hz screen; lsfg_present.c's refresh cap). The
@@ -1658,7 +1669,7 @@ static bool android_surface_ready(void) {  // false: no window to draw into now
 
 // ================================================================== frames (start screen and game)
 // Acquire semaphores rotate per frame in flight; a slot is reused once the submission that waited on it is done.
-#define FRAMES 3
+#define FRAMES 6  // Matches Android 16 6-image FIFO swapchain so 2x Win-FG never wraps/waits on acquire_sem!
 static VkSemaphore acquire_sem[FRAMES], done_sem[VK_MAX_SWAP_IMAGES];
 static uint64_t slot_seq[FRAMES];
 static int slot;
@@ -2126,40 +2137,47 @@ void backend_present(NvnTexture *t) {
     static const float black[4] = {0, 0, 0, 1};
 #ifdef __ANDROID__
     static struct { bool ok; float vx, vy, vw, vh, pv[8]; } fg_place;
-    // Clean-Room Win-FG Native Model 3 / Hybrid Link-Shield 2x with true SurfaceFlinger FIFO midpoint pacing
+    // Clean-Room Win-FG Native Model 3 / Hybrid Link-Shield 2x:
+    // - Post-WFG_HUD_SCENE_SHADER hudless snapshot + diff-mask HUD stamp (100% stock colors, intact minimap!)
+    // - Non-blocking SurfaceFlinger FIFO midpoint pacing (zero render-thread sleep, zero 45->21 FPS stall!)
     bool wfg_handled = false;
+    uint64_t wfg_t0 = SDL_GetTicksNS();
     {
         extern bool winfg_is_enabled(void);
-        extern bool vk_winfg_prepare(TexBackend *composite, TexBackend **out_gen, TexBackend **out_real, TexBackend **out_ui, bool *out_real_ro, bool *out_hud_sep);
-        extern void vk_present_draw_scene_ui(VkCommandBuffer cb, TexBackend *scene, bool scene_ro, TexBackend *ui, float vx, float vy, float vw, float vh, const float pv[8]);
+        extern bool vk_winfg_prepare(TexBackend *composite, TexBackend **out_gen, TexBackend **out_hudless, bool *out_hud_sep);
+        extern void vk_present_draw_winfg_gen(VkCommandBuffer cb, TexBackend *gen, TexBackend *hudless, TexBackend *final_hud,
+                                              float vx, float vy, float vw, float vh, const float pv[8]);
         extern void winfg_compute_midpoint_schedule_c(uint64_t now_ns, uint64_t last_real_ns, uint64_t frame_dt_ns, uint64_t vsync_ns, uint64_t anchor_ns, uint64_t *out_gen_ns, uint64_t *out_real_ns);
         extern void winfg_note_present_fps(double real_fps, double pres_fps);
         static uint64_t wfg_last_real_ns, wfg_last_frame_ns, wfg_win_ns;
         static uint32_t wfg_real_cnt, wfg_pres_cnt;
-        TexBackend *w_gen = NULL, *w_real = NULL, *w_ui = NULL;
-        bool w_ro = false, w_hud = false;
-        if (fg_place.ok && vk_winfg_prepare(b, &w_gen, &w_real, &w_ui, &w_ro, &w_hud)) {
+        TexBackend *w_gen = NULL, *w_hudless = NULL;
+        bool w_hud = false;
+        if (fg_place.ok && vk_winfg_prepare(b, &w_gen, &w_hudless, &w_hud)) {
             uint64_t now_ns = plat_now_ns();
             uint64_t fdt = (wfg_last_frame_ns && now_ns > wfg_last_frame_ns && (now_ns - wfg_last_frame_ns) < 100000000ull)
-                         ? (now_ns - wfg_last_frame_ns) : 22000000ull;
+                         ? (now_ns - wfg_last_frame_ns) : 22222222ull;
             wfg_last_frame_ns = now_ns;
             uint64_t gen_at = 0, real_at = 0;
             uint64_t vper = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
             uint64_t vanc = __atomic_load_n(&vs_anchor, __ATOMIC_RELAXED);
             if (w_gen) {
-                winfg_compute_midpoint_schedule_c(now_ns, wfg_last_real_ns, fdt, vper, vanc, &gen_at, &real_at);
+                if (display_timing) {
+                    winfg_compute_midpoint_schedule_c(now_ns, wfg_last_real_ns, fdt, vper, vanc, &gen_at, &real_at);
+                }
                 if (vk_frame_begin(black)) {
                     VkCommandBuffer cb = vk_cmd();
-                    vk_present_draw_scene_ui(cb, w_gen, false, w_ui, fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+                    vk_present_draw_winfg_gen(cb, w_gen, w_hud ? w_hudless : NULL, b,
+                                              fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
                     g_drawing_generated = true;
                     menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
                     g_drawing_generated = false;
-                    g_present_at = gen_at; // NEVER 0 on FIFO — true 120 Hz vblank timestamp!
+                    g_present_at = display_timing ? gen_at : 0; // Never sleep on render thread!
                     vk_frame_end(NULL);
                     wfg_pres_cnt++;
                 }
-                g_present_at = real_at; // Midpoint +frame_dt/2 (>= 8.333 ms after generated frame!)
-                wfg_last_real_ns = real_at;
+                g_present_at = display_timing ? real_at : 0;
+                if (display_timing) wfg_last_real_ns = real_at;
             }
             wfg_real_cnt++;
             wfg_pres_cnt++;
@@ -2170,24 +2188,23 @@ void backend_present(NvnTexture *t) {
                 wfg_real_cnt = wfg_pres_cnt = 0;
                 wfg_win_ns = now_ns;
             }
-            (void)w_hud;
-            // Draw real full-res scene + UI directly to 3000x2120 (zero 1528x1080 crush!)
-            if (w_real && frame_begin_timed(black, render_start)) {
+            // Real frame: exact stock vk_present_draw() color/HUD/gamma path (100% identical to stock BOTW!)
+            if (frame_begin_timed(black, render_start)) {
                 extern void widescreen_frame_end(uint64_t frame);
                 widescreen_frame_end(total_frames);
                 VkCommandBuffer cb = vk_cmd();
-                vk_present_draw_scene_ui(cb, w_real, w_ro, w_ui, fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
+                vk_present_draw(cb, b, fg_place.vx, fg_place.vy, fg_place.vw, fg_place.vh, fg_place.pv);
                 menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
                 vk_frame_end(NULL);
                 wfg_handled = true;
             } else {
-                g_present_at = 0; // ensure stale midpoint timestamp never leaks to fallback present
+                g_present_at = 0; // ensure stale timestamp never leaks to fallback present
             }
         }
     }
     if (wfg_handled) {
         extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
-        vk_prof_frame(total_frames, SDL_GetTicksNS() - render_start);
+        vk_prof_frame(total_frames, SDL_GetTicksNS() - wfg_t0);
         frames++;
         total_frames++;
         g_frame_counter++;

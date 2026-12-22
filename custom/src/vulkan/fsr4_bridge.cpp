@@ -2404,11 +2404,15 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
             int smode = custom_settings_get()->fsr4_target_scale;
             if (smode == FSR4_SCALE_15X || smode == FSR4_SCALE_20X) {
                 float mul = (smode == FSR4_SCALE_20X) ? 2.0f : 1.5f;
+                // Clamp against the actual display swapchain (e.g. 3000x2120), NOT RS_OUT (1528x1080),
+                // so SGSR 2 (2.0x Sharp) delivers true 2548x1800 even when Output resolution = Auto!
+                uint32_t max_w = (g_vk.sc_extent.width > win_w) ? g_vk.sc_extent.width : win_w;
+                uint32_t max_h = (g_vk.sc_extent.height > win_h) ? g_vk.sc_extent.height : win_h;
                 tw = ((uint32_t)lroundf((float)rw * mul) + 1u) & ~1u;
                 th = ((uint32_t)lroundf((float)rh * mul) + 1u) & ~1u;
-                // Clamp proportionally to window dimensions so aspect ratio stays exact (7:5, 16:9, 21:9)
-                if (tw > win_w || th > win_h) {
-                    float fit = fminf((float)win_w / fmaxf((float)tw, 1.0f), (float)win_h / fmaxf((float)th, 1.0f));
+                // Clamp proportionally to display dimensions so aspect ratio stays exact (7:5, 16:9, 21:9)
+                if (tw > max_w || th > max_h) {
+                    float fit = fminf((float)max_w / fmaxf((float)tw, 1.0f), (float)max_h / fmaxf((float)th, 1.0f));
                     tw = ((uint32_t)floorf((float)tw * fit) + 0u) & ~1u;
                     th = ((uint32_t)floorf((float)th * fit) + 0u) & ~1u;
                 }

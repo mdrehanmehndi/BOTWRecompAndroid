@@ -34,15 +34,18 @@ static inline float winfg_linearize_depth(float raw_z, float near_z, float far_z
     return (n * f) / (den > 1e-6f ? den : 1e-6f);
 }
 
-// Step A: Foreground depth-cliff detection from center linear depth and 3x3 minimum (closest) linear depth.
-static inline bool winfg_is_depth_cliff(float d_center, float d_min3x3) {
+// Step A: Sharp foreground Link silhouette cliff detection (rejects smooth grassy hillside slopes!).
+// Returns true only on a real depth discontinuity where center is on the NEAR foreground side (< 8m).
+static inline bool winfg_is_fg_cliff(float d_center, float d_min3x3, float d_max3x3) {
     float ref = d_min3x3 > 0.5f ? d_min3x3 : 0.5f;
-    return fabsf(d_center - d_min3x3) / ref > 0.18f;
+    float rel_span = (d_max3x3 - d_min3x3) / ref;
+    return rel_span > 0.35f && d_center < 8.0f && d_center <= d_min3x3 * 1.10f;
 }
 
 // Step B: Decide whether pixel uses depth-masked local optical flow (rejecting background camera MVs).
-static inline bool winfg_use_fg_flow(float reactive, bool on_cliff, float d_min3x3) {
-    return reactive >= 0.35f || (on_cliff && d_min3x3 < 12.0f);
+// Smooth slopes return false (keep exact analytical camera MVs!); only Link silhouette / reactive pixels return true.
+static inline bool winfg_use_fg_flow(float reactive, bool on_fg_cliff, float d_center, float d_min3x3) {
+    return reactive >= 0.45f || (on_fg_cliff && d_center < 8.0f && d_center <= d_min3x3 * 1.10f);
 }
 
 // Step C (background layer): Reject foreground sample landing on a much closer object to eliminate halos.
@@ -57,27 +60,52 @@ static inline int winfg_bg_anti_halo_select(float d_center, float d_prev_sample,
     return 0;
 }
 
-// Step C (foreground Link layer): Snap cleanly to crisp curr_color when warped photometric error is high.
+// Step C (foreground Link layer): Tightened anti-ghost snap to crisp curr_color on fast swing/spin.
 static inline bool winfg_fg_should_snap(float photo_err, float content_diff) {
-    return photo_err > 0.12f || content_diff > 0.28f;
+    return photo_err > 0.06f || content_diff > 0.14f;
 }
 
-// True SurfaceFlinger FIFO midpoint pacing schedule (never back-to-back 0, always >= 4 ms / vblank-snapped).
+// Motion-vector warp algebra check (shared by FAST_2X and HYBRID_LINK):
+// Given object at prev_x (t=0) and curr_x (t=1), F01 = curr - prev (prev->curr), F10 = prev - curr (curr->prev).
+// At intermediate frame position p (t=alpha):
+//   prev_sample_pos = p - alpha * F01
+//   curr_sample_pos = p - (1.0f - alpha) * F10
+static inline void winfg_warp_sample_positions(float p, float f01, float f10, float alpha,
+                                               float *out_prev_pos, float *out_curr_pos) {
+    if (out_prev_pos) *out_prev_pos = p - alpha * f01;
+    if (out_curr_pos) *out_curr_pos = p - (1.0f - alpha) * f10;
+}
+
+// Diff-mask HUD stamp (wfg_hud_stamp.frag): unchanged bg keeps gen_col; HUD pixels stamp crisp final_col.
+static inline float winfg_hud_stamp_mix(float gen_val, float hudless_val, float final_val, float max_neighbor_diff) {
+    float d0 = fabsf(final_val - hudless_val);
+    float diff = d0 > max_neighbor_diff ? d0 : max_neighbor_diff;
+    float t = (diff - 0.015f) / (0.055f - 0.015f);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float m = t * t * (3.0f - 2.0f * t); // smoothstep(0.015, 0.055, diff)
+    return gen_val * (1.0f - m) + final_val * m;
+}
+
+// Non-drifting SurfaceFlinger FIFO midpoint pacing schedule (never back-to-back 0, never runaway past now + 2*vs).
 static inline void winfg_compute_midpoint_schedule(uint64_t now_ns, uint64_t last_real_ns,
                                                    uint64_t frame_dt_ns, uint64_t vsync_ns,
                                                    uint64_t anchor_ns,
                                                    uint64_t *out_gen_ns, uint64_t *out_real_ns) {
     uint64_t vs = (vsync_ns >= 4000000ull && vsync_ns <= 20000000ull) ? vsync_ns : 8333333ull; // default 120 Hz
     uint64_t min_gap = vs > 4000000ull ? vs : 4000000ull;
-    uint64_t half_dt = frame_dt_ns / 2ull;
-    if (half_dt < min_gap) half_dt = min_gap;
-    // Snap half_dt up to nearest vsync multiple when close to 120 Hz cadence
+    uint64_t clamped_dt = frame_dt_ns < 12000000ull ? 12000000ull : (frame_dt_ns > 50000000ull ? 50000000ull : frame_dt_ns);
+    // Round half_dt to nearest vsync multiple (NOT always ceiling!) so 45 real FPS (22.2ms) uses 1 vsync (8.33ms) on 120Hz.
+    uint64_t half_dt = clamped_dt / 2ull;
     uint64_t steps = (half_dt + vs / 2ull) / vs;
     if (steps < 1ull) steps = 1ull;
     half_dt = steps * vs;
+    if (half_dt < min_gap) half_dt = min_gap;
 
     uint64_t gen_at = now_ns + vs / 2ull;
-    if (last_real_ns > 0 && gen_at < last_real_ns + min_gap) {
+    uint64_t max_ahead = now_ns + 2ull * vs;
+    // Respect last_real_ns only within bounded window so schedule can never drift ahead and starve acquire.
+    if (last_real_ns > 0 && gen_at < last_real_ns + min_gap && (last_real_ns + min_gap) <= max_ahead) {
         gen_at = last_real_ns + min_gap;
     }
     if (anchor_ns > 0 && gen_at > anchor_ns) {

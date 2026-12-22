@@ -1543,22 +1543,39 @@ int main(void) {
         assert(fabsf(d_far_rev - 1000.0f) < 1.0f);
     }
 
-    /* 2. Step A & B: Depth-cliff isolation & foreground flow selection */
+    /* 2. Step A & B: Smooth-hill vs sharp Link cliff isolation & foreground flow selection */
     {
-        /* Background grass at 18m next to Link at 3m -> cliff=true, use_fg_flow=true */
-        assert(winfg_is_depth_cliff(18.0f, 3.0f) == true);
-        assert(winfg_use_fg_flow(0.0f, true, 3.0f) == true);
-        /* Flat ground -> cliff=false, static bg uses analytical camera MVs */
-        assert(winfg_is_depth_cliff(18.0f, 17.5f) == false);
-        assert(winfg_use_fg_flow(0.10f, false, 17.5f) == false);
-        /* Distant cliff (>12m mountain ridge vs sky) with low reactive stays on analytical MV */
-        assert(winfg_is_depth_cliff(120.0f, 40.0f) == true);
-        assert(winfg_use_fg_flow(0.0f, true, 40.0f) == false);
-        /* High reactive pixel (Link swinging sword / cape) always uses foreground local flow */
-        assert(winfg_use_fg_flow(0.60f, false, 20.0f) == true);
+        /* Smooth grassy hillside slope (3.0m .. 9.0m across 3x3, center 6.0m) -> MUST return fg_mask = 0! */
+        assert(winfg_is_fg_cliff(6.0f, 5.2f, 6.8f) == false);
+        assert(winfg_use_fg_flow(0.0f, winfg_is_fg_cliff(6.0f, 5.2f, 6.8f), 6.0f, 5.2f) == false);
+        /* Gentle hill even with larger span: background side of cliff (center 8.5m > min 3.0m * 1.10) -> 0 */
+        assert(winfg_is_fg_cliff(8.5f, 3.0f, 9.0f) == false);
+        /* Sharp Link silhouette cliff (4.0m vs 40.0m grass behind him) -> MUST return fg_mask = 1! */
+        assert(winfg_is_fg_cliff(4.0f, 4.0f, 40.0f) == true);
+        assert(winfg_use_fg_flow(0.0f, true, 4.0f, 4.0f) == true);
+        /* Distant cliff (> 8m mountain ridge vs sky) stays on exact analytical camera MV */
+        assert(winfg_is_fg_cliff(12.0f, 12.0f, 120.0f) == false);
+        assert(winfg_use_fg_flow(0.0f, false, 12.0f, 12.0f) == false);
+        /* High reactive pixel (>= 0.45, Link swinging sword/cape) always uses foreground local flow */
+        assert(winfg_use_fg_flow(0.55f, false, 20.0f, 20.0f) == true);
+        assert(winfg_use_fg_flow(0.35f, false, 20.0f, 20.0f) == false);
     }
 
-    /* 3. Step C: Two-layer anti-halo background rejection & foreground snap gate */
+    /* 3. Moving-dot warp interpolation algebra (both FAST_2X and HYBRID_LINK) */
+    {
+        /* Dot moves from prev_x = 100 (t=0) to curr_x = 120 (t=1); at alpha = 0.5, dot MUST be at x = 110! */
+        float prev_x = 100.0f, curr_x = 120.0f, alpha = 0.5f;
+        float f01 = curr_x - prev_x;  /* +20 (prev -> curr, of3_flow / FAST_2X / HYBRID_LINK uBwd) */
+        float f10 = prev_x - curr_x;  /* -20 (curr -> prev, fsr4_mv_reconstruct / uFwd) */
+        float p_mid = prev_x + alpha * (curr_x - prev_x); /* 110 */
+        float sp_prev = 0.0f, sp_curr = 0.0f;
+        winfg_warp_sample_positions(p_mid, f01, f10, alpha, &sp_prev, &sp_curr);
+        assert(fabsf(p_mid - 110.0f) < 1e-4f);
+        assert(fabsf(sp_prev - 100.0f) < 1e-4f);
+        assert(fabsf(sp_curr - 120.0f) < 1e-4f);
+    }
+
+    /* 4. Step C: Two-layer anti-halo background rejection & tightened foreground snap gate */
     {
         /* Background grass (20m): clean bg at both endpoints -> 0 (normal blend) */
         assert(winfg_bg_anti_halo_select(20.0f, 19.5f, 20.2f) == 0);
@@ -1571,28 +1588,43 @@ int main(void) {
         /* Mild grass depth variation (18m vs 20m) is NOT rejected */
         assert(winfg_bg_anti_halo_select(20.0f, 18.0f, 19.0f) == 0);
 
-        /* Foreground Link snap gate: high photometric error or content diff snaps cleanly to curr_color */
-        assert(winfg_fg_should_snap(0.25f, 0.05f) == true);
-        assert(winfg_fg_should_snap(0.04f, 0.40f) == true);
-        assert(winfg_fg_should_snap(0.05f, 0.10f) == false);
+        /* Tightened foreground Link snap gate: photoErr > 0.06 or contentDiff > 0.14 snaps to crisp curr_color */
+        assert(winfg_fg_should_snap(0.08f, 0.05f) == true);
+        assert(winfg_fg_should_snap(0.02f, 0.18f) == true);
+        assert(winfg_fg_should_snap(0.04f, 0.10f) == false);
     }
 
-    /* 4. SurfaceFlinger FIFO 120 Hz midpoint pacing schedule */
+    /* 5. Diff-mask HUD stamp (wfg_hud_stamp.frag) */
+    {
+        /* Unchanged background (diff = 0) keeps gen_col identically */
+        float bg = winfg_hud_stamp_mix(0.75f, 0.40f, 0.40f, 0.0f);
+        assert(fabsf(bg - 0.75f) < 1e-5f);
+        /* Crisp HUD pixel (diff = 0.50 > 0.055) stamps final_col identically */
+        float hud = winfg_hud_stamp_mix(0.10f, 0.40f, 0.90f, 0.0f);
+        assert(fabsf(hud - 0.90f) < 1e-5f);
+        /* 1-texel dilated HUD edge (neighbor diff = 0.10) also stamps final_col */
+        float edge = winfg_hud_stamp_mix(0.10f, 0.40f, 0.40f, 0.10f);
+        assert(fabsf(edge - 0.40f) < 1e-5f);
+    }
+
+    /* 6. Non-drifting SurfaceFlinger FIFO 120 Hz midpoint pacing schedule */
     {
         const uint64_t vs120 = 8333333ull;
         uint64_t anchor = 1000000000ull;
         uint64_t last_real = 0;
-        for (int i = 0; i < 6; i++) {
-            uint64_t now = anchor + (uint64_t)i * 22000000ull + 1500000ull;
+        for (int i = 0; i < 60; i++) {
+            uint64_t now = anchor + (uint64_t)i * 22222222ull + 1500000ull; /* steady 45 real FPS */
             uint64_t gen_ns = 0, real_ns = 0;
-            winfg_compute_midpoint_schedule(now, last_real, 22000000ull, vs120, anchor, &gen_ns, &real_ns);
+            winfg_compute_midpoint_schedule(now, last_real, 22222222ull, vs120, anchor, &gen_ns, &real_ns);
             /* Never back-to-back 0 */
             assert(gen_ns > 0 && real_ns > gen_ns);
             /* Strictly >= 4 ms and snapped to 120 Hz vblank (>= 8.333 ms) */
             assert((real_ns - gen_ns) >= 4000000ull);
             assert((real_ns - gen_ns) >= vs120);
-            /* Monotonically ordered after previous real frame */
-            if (last_real > 0) assert(gen_ns >= last_real + vs120);
+            /* 45 real FPS (half_dt=11.1ms) rounds to nearest vsync (8.333ms), NEVER runaway 2*vs! */
+            assert((real_ns - gen_ns) == vs120);
+            /* NEVER drifts more than 3 vsyncs ahead of now even after 60 frames! */
+            assert(real_ns <= now + 4ull * vs120);
             /* Aligned to anchor + k * vs120 */
             assert(((gen_ns - anchor) % vs120) == 0);
             assert(((real_ns - anchor) % vs120) == 0);
@@ -1604,7 +1636,7 @@ int main(void) {
         assert(g2 > 0 && (r2 - g2) >= vs120);
     }
 
-    printf("PASS: winfg Phase 3.1 host unit tests (depth-cliff, foreground flow mask, 2-layer anti-halo reject, fg snap gate, 120Hz FIFO midpoint pacing)\n");
+    printf("PASS: winfg Phase 3.2 host unit tests (moving-dot midpoint=110, smooth-hill vs Link-cliff, 2-layer anti-halo, tightened snap, HUD diff-mask stamp, non-drifting 120Hz FIFO midpoint pacing)\n");
     return 0;
 }
 '''
