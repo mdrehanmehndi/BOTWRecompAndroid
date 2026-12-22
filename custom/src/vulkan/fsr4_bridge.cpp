@@ -1723,6 +1723,16 @@ void fsr4_bridge_log_jit_perf(uint64_t ubo_calls, uint64_t ubo_matches, uint64_t
         (unsigned long long)ubo_calls, (unsigned long long)ubo_matches,
         (unsigned long long)transient_copies, (unsigned long long)bytes_copied,
         (unsigned long long)misses, (unsigned long long)distinct_matched);
+    if (ubo_matches == 0) {
+        int hv = 0;
+        for (int i = 0; i < 4; i++) if (g_br.jitter_hints[i].valid) hv++;
+        LOG("[fsr4-jit-diag0] has_cam=%d has_pass=%d in_cut=%d gseq=%llu hints=%d h0=(%d,0x%llx,+0x%x) last_mf=%llu tanY=%.4f asp=%.4f revZ=%d dm1=%d\n",
+            g_br.has_curr_cam ? 1 : 0, g_br.has_canonical_pass ? 1 : 0, widescreen_in_cutscene() ? 1 : 0,
+            (unsigned long long)g_render_guest_seq.load(std::memory_order_relaxed),
+            hv, g_br.jitter_hints[0].slot, (unsigned long long)g_br.jitter_hints[0].size, g_br.jitter_hints[0].off,
+            (unsigned long long)g_br.last_hint_match_frame,
+            g_br.tan_y, g_br.aspect, g_br.depth_reversed ? 1 : 0, g_br.depth_minus_one ? 1 : 0);
+    }
 }
 
 void fsr4_bridge_note_scene_pass(NvnTexture *color0, int ncolor, NvnTexture *depth,
@@ -1896,11 +1906,22 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
     float *dst_patched = do_jitter ? out_patched_16 : tmp_patched;
 
     // 4-entry fast-path table: slot=0 sizes 0x100 and 0x200 stay cached side-by-side without thrashing.
+    // IMPORTANT: NEVER clear h.valid on a single mismatch — unrelated actor UBOs share size=0x100/0x200
+    // with the camera block and previously wiped the valid camera hint immediately after matching!
     bool any_hint_valid = false;
     bool slot_matches_any = false;
+    const bool hints_fresh = (g_br.last_hint_match_frame != ~0ull &&
+                              render_frame >= g_br.last_hint_match_frame &&
+                              (render_frame - g_br.last_hint_match_frame) <= 8u);
     for (int i = 0; i < 4; i++) {
         auto &h = g_br.jitter_hints[i];
         if (!h.valid) continue;
+        if (!hints_fresh && g_br.last_hint_match_frame != ~0ull &&
+            render_frame > g_br.last_hint_match_frame &&
+            (render_frame - g_br.last_hint_match_frame) > 16u) {
+            h.valid = false;
+            continue;
+        }
         any_hint_valid = true;
         if (h.slot != slot_idx) continue;
         slot_matches_any = true;
@@ -1909,7 +1930,10 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
             bool col_major = true;
             const float *m = ubo_f + (h.off / 4u);
             if (fsr4_bridge_match_and_jitter_mat4(m, g_br.proj_curr, g_br.vp_curr,
-                                                  jx_ndc, jy_ndc, true, dst_patched, &kind, &col_major)) {
+                                                  jx_ndc, jy_ndc, true, dst_patched, &kind, &col_major) ||
+                (g_br.has_prev_cam &&
+                 fsr4_bridge_match_and_jitter_mat4(m, g_br.proj_prev, g_br.vp_prev,
+                                                   jx_ndc, jy_ndc, true, dst_patched, &kind, &col_major))) {
                 h.last_hit = ++g_br.jitter_hint_clock;
                 g_br.last_hint_match_frame = render_frame;
                 note_matched_gpu_matrix(slot_idx, h.off, size_bytes, m, kind, col_major, render_frame);
@@ -1917,19 +1941,10 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
                 *out_byte_off = h.off;
                 return true;
             }
-            h.valid = false;
         }
     }
-    // Once slot=0 (or any canonical slot) is known, immediately skip unrelated slots (idx >= 1).
-    if (any_hint_valid && !slot_matches_any) return false;
-    // Also skip the expensive 256-float linear scan on unrelated actor UBO sizes when a verified
-    // camera block size matched recently (re-enables automatically if >1 frame passes without a hit).
-    if (any_hint_valid && g_br.last_hint_match_frame != ~0ull &&
-        render_frame >= g_br.last_hint_match_frame &&
-        (render_frame - g_br.last_hint_match_frame) <= 1u &&
-        size_bytes != 0x100u && size_bytes != 0x200u) {
-        return false;
-    }
+    // Once slot=0 (or any canonical slot) is known and fresh, skip unrelated slots (idx >= 1).
+    if (any_hint_valid && hints_fresh && !slot_matches_any) return false;
 
     uint64_t nfloats = (size_bytes > 0x1000 ? 0x1000 : size_bytes) / 4;
     // Surgical numerical match ONLY (never blind heuristic patching!)
@@ -1940,7 +1955,10 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
         if (fsr4_bridge_match_and_jitter_mat4(m, g_br.proj_curr, g_br.vp_curr,
                                               jx_ndc, jy_ndc,
                                               true /* BOTWRecompAndroid negative-height viewport: NDC +Y UP */,
-                                              dst_patched, &kind, &col_major)) {
+                                              dst_patched, &kind, &col_major) ||
+            (g_br.has_prev_cam &&
+             fsr4_bridge_match_and_jitter_mat4(m, g_br.proj_prev, g_br.vp_prev,
+                                               jx_ndc, jy_ndc, true, dst_patched, &kind, &col_major))) {
             uint32_t byte_off = (uint32_t)(k * 4);
             record_jitter_hint(slot_idx, byte_off, size_bytes);
             g_br.last_hint_match_frame = render_frame;

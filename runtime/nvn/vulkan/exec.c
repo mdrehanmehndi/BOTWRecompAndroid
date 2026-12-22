@@ -6063,7 +6063,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             float orig_16[16], patched_16[16];
             VkDescriptorBufferInfo info;
         } Fsr4MatchCache;
-        typedef struct { uint64_t frame, addr, size; } Fsr4MissCache;
+        typedef struct { uint64_t frame, addr, size, sig; } Fsr4MissCache;
         typedef struct { uint64_t seq, size; uint8_t raw[0x200]; VkDescriptorBufferInfo info; } Fsr4RawDedupe;
         static Fsr4MatchCache mc[32];
         static Fsr4MissCache ms[256];
@@ -6122,9 +6122,15 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             }
             me->frame = ~0ull; // guest rewrote UBO in-place between flushes; re-match below
         } else {
-            // 2. Check negative cache
+            // 2. Check content-tagged negative cache (re-tests if guest rewrote UBO in-place at same addr!)
+            uint64_t u_sig = 0;
+            {
+                uint64_t qw[8];
+                memcpy(qw, (const void *)(uintptr_t)r.addr, sizeof qw);
+                u_sig = qw[0] ^ (qw[1] * 0x9e3779b97f4a7c15ull) ^ (qw[6] * 0xbf58476d1ce4e5b9ull) ^ (qw[7] * 0x94d049bb133111ebull);
+            }
             uint32_t sh = (uint32_t)(((r.addr >> 6) ^ (size >> 4) ^ (r.addr >> 13)) & 255u);
-            if (ms[sh].frame == cur_frame && ms[sh].addr == r.addr && ms[sh].size == size) {
+            if (ms[sh].frame == cur_frame && ms[sh].addr == r.addr && ms[sh].size == size && ms[sh].sig == u_sig) {
                 pf_misses++;
             } else {
                 float patched_16[16];
@@ -6174,6 +6180,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
                 ms[sh].frame = cur_frame;
                 ms[sh].addr = r.addr;
                 ms[sh].size = size;
+                ms[sh].sig = u_sig;
                 pf_misses++;
             }
         }
@@ -11634,9 +11641,15 @@ static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *src
 // (an A/B of the filter's cost in one run: post_process and vk_present_draw ask in the same frame).
 static int scale_filter_now(void) { return AB("sfilter") == 1 ? SCALE_FILTER_BILINEAR : g_settings.scale_filter; }
 
+// Tracks whether FSR 4 (1920x1080) handled the current frame's scene composite so post_process()
+// can polish 1920x1080 -> 3000x2120 with SGSR 1 / FSR 1 when the user has one selected.
+static bool g_fsr4_polish_pending = false;
+
 // The view the present samples: the game image, or its anti-aliased / upscaled / color-graded version. ow x oh: the
 // whole image's size in the window (its crop is drawn into the viewport). *iw x *ih: the returned view's image size.
 static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, uint32_t *iw_out, uint32_t *ih_out) {
+    bool fsr4_polish = g_fsr4_polish_pending;
+    g_fsr4_polish_pending = false;
     VkImageView v = raw_view(b);
     *iw_out = b->width, *ih_out = b->height;
     bool smaa = g_settings.antialias == AA_SMAA, fxaa = g_settings.antialias == AA_FXAA && !fsr4_bridge_bypass_fxaa();
@@ -11651,12 +11664,16 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     // scale of 1.33 (POCO F7 Ultra, 2026-10-26): the scene had its own upscale already. Scaling filter "AMD FSR 1" runs
     // FSR 1 here, by choice. LARECOMP_PRESENT_UPSCALE (over the setting, A/B): =sgsr: SGSR 1, =setting: the Upscaler's
     // - both only with the Upscaler on FSR 1 / SGSR 1 -, anything else: none.
+    // Exception: when FSR 4 outputs its fixed 1920x1080 tensor below the display size (e.g. 3000x2120), allow
+    // the user's selected SGSR 1 / FSR 1 to sharpen the final 1920x1080 -> 3000x2120 step (0013.spv keeps rcas_enabled=0).
     static int pmode = -1;
     if (pmode < 0) {
         const char *e = getenv("LARECOMP_PRESENT_UPSCALE");
         pmode = !e ? 98 : !strcmp(e, "sgsr") ? UPSCALE_SGSR1 : !strcmp(e, "setting") ? 99 : UPSCALE_BILINEAR;
     }
-    int up = pmode == 98 ? (scale_filter_now() == SCALE_FILTER_FSR1 ? UPSCALE_FSR1 : UPSCALE_BILINEAR)
+    int up = pmode == 98 ? (scale_filter_now() == SCALE_FILTER_FSR1 ? UPSCALE_FSR1
+                          : (fsr4_polish && (g_settings.upscaler == UPSCALE_SGSR1 || g_settings.upscaler == UPSCALE_FSR1))
+                            ? g_settings.upscaler : UPSCALE_BILINEAR)
            : pmode == 99 ? g_settings.upscaler : pmode;
     bool fsr = upscale && (up == UPSCALE_FSR1 || up == UPSCALE_SGSR1) &&
                (pmode == 98 || g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_SGSR1);
@@ -11775,8 +11792,14 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                 scene_up.sx = ov_sx;
                 scene_up.sy = ov_sy;
                 scene_up.read_only = fsr4_bridge_output_is_readonly();
-                if (fsr4_bridge_last_used_npu()) renderer_submit();
-                return; // auto-bypasses stock SGSR 1 / FSR 1 when FSR 4 or SGSR 2 is active
+                if (fsr4_bridge_last_used_npu()) {
+                    g_fsr4_polish_pending = true;
+                    renderer_submit();
+                } else {
+                    g_fsr4_polish_pending = (ov_img->width <= 1920u && ov_img->height <= 1080u &&
+                                             fsr4_bridge_temporal_upscaler_active());
+                }
+                return; // auto-bypasses stock SGSR 1 / FSR 1 at RS_SCENE; polishes 1920x1080 -> display in post_process()
             }
             if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1) ||
                 fsr4_bridge_temporal_upscaler_active()) {

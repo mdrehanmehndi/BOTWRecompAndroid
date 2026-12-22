@@ -785,7 +785,7 @@ static int apply_power_profile_once(qnn_rt *rt, const char *eff_mode) {
 }
 
 static int apply_power_profile(qnn_rt *rt, const char *mode) {
-    const char *want = (mode && *mode) ? mode : "burst";
+    const char *want = (mode && *mode) ? mode : "balanced";
     if (!strcmp(want, "burst")) {
         static const char *const k_chain[] = {
             "burst", "sustained_high_performance", "high_performance", "balanced"

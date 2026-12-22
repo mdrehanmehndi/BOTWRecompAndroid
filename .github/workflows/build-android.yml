@@ -192,7 +192,7 @@ jobs:
             test -s "$req" || { echo "::error::Required FSR 4.1.2 Lite v75 file missing: $req"; exit 1; }
           done
 
-      - name: Build Standard Android APK (arm64-v8a)
+      - name: Build AnTuTu Android APK (arm64-v8a)
         if: steps.mode.outputs.full_apk == 'true'
         working-directory: android/botwrecompandroid
         env:
@@ -202,7 +202,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleStandardRelease --no-daemon \
+          ./gradlew assembleAntutuRelease --no-daemon \
             -PnxFsr4Jni="${{ runner.temp }}/nxFsr4Jni" \
             -PnxFsr4Files="${{ runner.temp }}/nxFsr4Files"
 
@@ -211,7 +211,7 @@ jobs:
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           APKSIGNER="$SDK/build-tools/36.0.0/apksigner"
-          APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
+          APK=$(find android/botwrecompandroid/app/build/outputs/apk/antutu/release -name "*.apk" | head -n 1)
           test -n "$APK"
           echo "Verifying APK: $APK"
           "$APKSIGNER" verify --print-certs "$APK"
@@ -226,9 +226,9 @@ jobs:
         run: |
           mkdir -p dist
           if [ "${{ steps.mode.outputs.full_apk }}" = "true" ]; then
-            STD_APK=$(find android/botwrecompandroid/app/build/outputs/apk/standard/release -name "*.apk" | head -n 1)
-            cp "$STD_APK" dist/BOTWRecompAndroid-standard-release.apk
-            SO=$(find android/botwrecompandroid/app/build -path "*/standardRelease/*/arm64-v8a/libmain.so" -o -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
+            ANTUTU_APK=$(find android/botwrecompandroid/app/build/outputs/apk/antutu/release -name "*.apk" | head -n 1)
+            cp "$ANTUTU_APK" dist/BOTWRecompAndroid-antutu-release.apk
+            SO=$(find android/botwrecompandroid/app/build -path "*/antutuRelease/*/arm64-v8a/libmain.so" -o -path "*/release/*/arm64-v8a/libmain.so" | head -n 1)
           else
             SO=$(find android/botwrecompandroid/app/build/intermediates/cxx -path "*/obj/arm64-v8a/libmain.so" | head -n 1)
             if [ -z "$SO" ]; then
@@ -240,7 +240,7 @@ jobs:
           cp "$SO" dist/libmain.so
           # Strip debug symbols for compact hotfix (~6 MB raw, ~2-3 MB zipped) matching release APK packaging
           NDK_STRIP="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          if [ "${{ steps.mode.outputs.full_apk }}" != "true" ] && [ -x "$NDK_STRIP" ]; then
+          if [ -x "$NDK_STRIP" ]; then
             "$NDK_STRIP" --strip-unneeded dist/libmain.so
           fi
           SHA=$(sha256sum dist/libmain.so | awk '{print $1}')
@@ -278,10 +278,10 @@ jobs:
           print("Verified 16 KB ELF PT_LOAD alignment on dist/libmain.so.")
           '
 
-      - name: Verify required Recompiled Mode libs and custom shell assets in standard release APK
+      - name: Verify required Recompiled Mode libs and custom shell assets in AnTuTu release APK
         if: steps.mode.outputs.full_apk == 'true'
         run: |
-          LISTING=$(unzip -l dist/BOTWRecompAndroid-standard-release.apk)
+          LISTING=$(unzip -l dist/BOTWRecompAndroid-antutu-release.apk)
           for req in \
             "lib/arm64-v8a/libzig.so" \
             "lib/arm64-v8a/libpymain.so" \
@@ -296,7 +296,10 @@ jobs:
             "assets/patches/RSTB.bps" \
             "assets/patches/Title_tall.pack.bps" \
             "assets/patches/Title_wide.pack.bps" \
+            "lib/arm64-v8a/libQnnHtp.so" \
+            "lib/arm64-v8a/libQnnSystem.so" \
             "lib/arm64-v8a/libQnnHtpV75Stub.so" \
+            "lib/arm64-v8a/libQnnHtpPrepare.so" \
             "assets/fsr4/adsp/libQnnHtpV75Skel.so" \
             "assets/fsr4/fsr412_lite/weights.bin" \
             "assets/fsr4/fsr412_lite/0000.spv" \
@@ -306,7 +309,7 @@ jobs:
               exit 1
             fi
           done
-          echo "Verified all required Recompiled Mode binaries, 6 custom UI/Title .bps patches, and FSR 4.1.2 Lite v75 payload."
+          echo "Verified all required Recompiled Mode binaries, 6 custom UI/Title .bps patches, and FSR 4.1.2 Lite v75 payload in AnTuTu APK."
 
       - name: Upload tiny hotfix-only libmain.so artifact (~3 MB)
         uses: actions/upload-artifact@v4
@@ -317,13 +320,10 @@ jobs:
             dist/libmain.so.sha256
             dist/hotfix_manifest.json
 
-      - name: Upload full APK artifact (when built)
+      - name: Upload full AnTuTu APK artifact (when built)
         if: steps.mode.outputs.full_apk == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: BOTWRecompAndroid-v082-fsr4-phase2-test
+          name: BOTWRecompAndroid-v082-fsr4-phase2_6-antutu
           path: |
-            dist/BOTWRecompAndroid-standard-release.apk
-            dist/libmain.so
-            dist/libmain.so.sha256
-            dist/hotfix_manifest.json
+            dist/BOTWRecompAndroid-antutu-release.apk

@@ -323,7 +323,7 @@ static bool ensure_ready(void) {
     fill_dispatch(&g_r.disp);
     uint64_t t0 = now_ns();
     g_r.t_init_start_ns = t0;
-    g_r.lite = wl_fsr412_lite_create(&g_r.disp, g_r.asset_dir, "burst");
+    g_r.lite = wl_fsr412_lite_create(&g_r.disp, g_r.asset_dir, "balanced");
     g_r.init_ms = (uint32_t)((now_ns() - t0) / 1000000ull);
     if (!g_r.lite || !wl_fsr412_lite_is_gpu_ready(g_r.lite)) {
         const char *why = g_r.lite ? wl_fsr412_lite_fail_reason(g_r.lite) : "create_failed";

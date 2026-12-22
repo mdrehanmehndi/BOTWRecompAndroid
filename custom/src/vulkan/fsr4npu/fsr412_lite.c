@@ -538,7 +538,8 @@ static void *l4_npu_exec_worker(void *arg) {
     wl_fsr4_pin_worker_non_prime("fsr412_lite_npu");
 
     const int is_burst_override = (strcmp(c->power_mode, "burst") == 0);
-    int htp_gear = is_burst_override ? 2 : 0; // Async starts in async_eco (0 -> async_mid -> balanced)
+    const int is_low_lat_poll = is_burst_override || (strcmp(c->power_mode, "balanced") == 0);
+    int htp_gear = is_low_lat_poll ? 2 : 0; // balanced/burst start directly in base profile (no async_eco lag)
     __atomic_store_n(&c->active_htp_gear, htp_gear, __ATOMIC_RELEASE);
     int last_was_sync = -1;
     int htp_is_idle = 0;
@@ -591,7 +592,7 @@ static void *l4_npu_exec_worker(void *arg) {
                 }
             } else {
                 if (last_was_sync != 0) {
-                    htp_gear = is_burst_override ? 2 : 0;
+                    htp_gear = is_low_lat_poll ? 2 : 0;
                     __atomic_store_n(&c->active_htp_gear, htp_gear, __ATOMIC_RELEASE);
                     last_was_sync = 0;
                     htp_is_idle = 0;
@@ -659,8 +660,8 @@ static void *l4_npu_exec_worker(void *arg) {
                     gpu_ready = 1;
                     break;
                 }
-                struct timespec ts = { 0, is_burst_override ? ((iter == 0) ? 150000L : 100000L)
-                                                            : ((iter == 0) ? 1000000L : 250000L) };
+                struct timespec ts = { 0, is_low_lat_poll ? ((iter == 0) ? 150000L : 100000L)
+                                                          : ((iter == 0) ? 1000000L : 250000L) };
                 clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
             }
         }
@@ -696,7 +697,7 @@ static void *l4_npu_exec_worker(void *arg) {
                 last_dispatch_ns = now_ns;
                 ema_htp_ms = (ema_htp_ms <= 0.0) ? ms : (0.80 * ema_htp_ms + 0.20 * ms);
 
-                if (!is_sync && !is_burst_override) {
+                if (!is_sync && !is_low_lat_poll) {
                     if (ema_htp_ms > 0.68 * ema_frame_ms) {
                         high_pressure_frames++;
                         low_pressure_frames = 0;
@@ -1042,7 +1043,7 @@ WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, const char *fsr4_dir
 
     c->gpu_ready = 1;
     c->need_reset = 1;
-    c->active_htp_gear = (strcmp(c->power_mode, "burst") == 0) ? 2 : 0;
+    c->active_htp_gear = (strcmp(c->power_mode, "burst") == 0 || strcmp(c->power_mode, "balanced") == 0) ? 2 : 0;
     L4_LOGI("AMD FSR 4.1.2 Lite INT8 GPU DP4a pipeline READY (12 passes, classic descriptors, sg32=%d, scratch=%u B)",
             c->sg32, L4_SCRATCH_BYTES);
     return c;
