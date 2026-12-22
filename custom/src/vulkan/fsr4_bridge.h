@@ -88,6 +88,12 @@ bool  fsr4_bridge_match_and_jitter_mat4(const float mat[16], const double canon_
                                         const double canon_vp[16], float jx_ndc, float jy_ndc,
                                         bool ndc_y_up, float out_patched[16],
                                         int *out_kind, bool *out_col_major);
+bool  fsr4_bridge_extract_gpu_proj_zf(const float mat[16], int kind, bool col_major,
+                                      const double view_curr[16], bool depth_minus_one,
+                                      bool depth_reversed, float *out_near, float *out_far);
+bool  fsr4_bridge_compose_curr_to_prev(const double view_prev[16], const double proj_prev[16],
+                                       const double view_curr[16], const double proj_curr[16],
+                                       double out_curr_to_prev[16]);
 
 // Runtime queries (cheap, zero-overhead when disabled)
 bool  fsr4_bridge_is_enabled(void);
@@ -120,6 +126,7 @@ void fsr4_bridge_compute_override_scale(uint32_t out_w, uint32_t out_h, uint32_t
 struct NvnTexture;
 struct TexBackend;
 
+void fsr4_bridge_set_depth_mode(bool depth_minus_one);
 void fsr4_bridge_note_scene_pass(struct NvnTexture *color0, int ncolor, struct NvnTexture *depth,
                                  float vp_w, float vp_h, uint64_t render_frame, bool clearing_depth,
                                  float depth_clear_val);

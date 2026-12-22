@@ -1353,11 +1353,14 @@ int main(void) {
     fsr4_bridge_reproject_uv_y(c2p_s, 0.5f, 0.5f, 0.99f, 1274, 900, true, &mvx_u, &mvy_u);
     assert(fabsf(mvx_u) < 0.25f && mvy_u < -5.0f);
 
-    /* 8. Secondary near-plane rejection (n=0.10 beats n=0.98 both intra-frame and cross-frame) */
+    /* 8. Dynamic open-field near-plane policy (allows 0.10 <-> 0.85/0.98; rejects secondary/extreme) */
     assert(fsr4_bridge_accept_proj(false, 0, 0, 0, 0, false, 0, 0, 0, 0, 0.10f, 25000.0f, 0.5204f, 1.4151f));
-    assert(!fsr4_bridge_accept_proj(true, 0.10f, 25000.0f, 0.5204f, 1.4151f, true, 0.10f, 25000.0f, 0.5204f, 1.4151f, 0.98f, 25000.0f, 0.5204f, 1.4151f));
-    assert(!fsr4_bridge_accept_proj(false, 0, 0, 0, 0, true, 0.10f, 25000.0f, 0.5204f, 1.4151f, 0.98f, 25000.0f, 0.5204f, 1.4151f));
+    assert(fsr4_bridge_accept_proj(true, 0.10f, 25000.0f, 0.5204f, 1.4151f, true, 0.10f, 25000.0f, 0.5204f, 1.4151f, 0.85f, 25000.0f, 0.5204f, 1.4151f));
+    assert(fsr4_bridge_accept_proj(true, 0.10f, 25000.0f, 0.5204f, 1.4151f, true, 0.10f, 25000.0f, 0.5204f, 1.4151f, 0.98f, 25000.0f, 0.5204f, 1.4151f));
     assert(fsr4_bridge_accept_proj(true, 0.98f, 25000.0f, 0.5204f, 1.4151f, false, 0, 0, 0, 0, 0.10f, 25000.0f, 0.5204f, 1.4151f));
+    /* Reject extreme secondary near planes (> 4.0m intra-frame, or > 1.5m && > 3x locked) and small-far passes */
+    assert(!fsr4_bridge_accept_proj(true, 0.85f, 25000.0f, 0.5204f, 1.4151f, true, 0.85f, 25000.0f, 0.5204f, 1.4151f, 6.0f, 25000.0f, 0.5204f, 1.4151f));
+    assert(!fsr4_bridge_accept_proj(true, 0.85f, 25000.0f, 0.5204f, 1.4151f, false, 0, 0, 0, 0, 0.85f, 2000.0f, 0.5204f, 1.4151f));
 
     /* 9. Exact 1.00x UV override scale across SGSR 2 (1.5x/2.0x/Match Window) & FSR 4 (1920x1080) */
     float os_x, os_y;
@@ -1370,7 +1373,109 @@ int main(void) {
     fsr4_bridge_compute_override_scale(1920, 1080, 1274, 900, &os_x, &os_y);
     assert(fabsf(os_x * 1274.0f - 1920.0f) < 1e-3f && fabsf(os_y * 900.0f - 1080.0f) < 1e-3f);
 
-    printf("PASS: fsr4_bridge Phase 2.1 host unit tests (depth priority, Halton32, J*VP/Proj jitter, revZ=0/1 MV, near lock, 1.00x scale, cuts, mipLodBias)\n");
+    /* 10. GPU Z-row extraction (GL [-1,1] & VK [0,1] & revZ=1) + Sky vs Near/Mid/Far MV sign consistency */
+    {
+        /* 10a. Extract exact (near, far) from GL [-1,1] VP at Hyrule Field coords (2000, 200, 2000) */
+        const float gn = 0.85f, gf = 25000.0f, ty = 0.5858f, asp = 1274.0f / 900.0f;
+        double p_gl[16] = {0};
+        p_gl[0] = (1.0 / ty) / asp;
+        p_gl[5] = 1.0 / ty;
+        p_gl[10] = -(double)(gf + gn) / (double)(gf - gn);
+        p_gl[11] = -1.0;
+        p_gl[14] = -(2.0 * (double)gf * (double)gn) / (double)(gf - gn);
+        double v_hy[16], vp_gl[16];
+        make_yaw_view(0.25, -2000.0, -200.0, -2000.0, v_hy);
+        fsr4_bridge_mat4_mul_d(p_gl, v_hy, vp_gl);
+        float vp_gl_f[16], vp_gl_row[16], en = 0, ef = 0;
+        for (int i = 0; i < 16; i++) vp_gl_f[i] = (float)vp_gl[i];
+        for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) vp_gl_row[r*4+c] = (float)vp_gl[c*4+r];
+        assert(fsr4_bridge_extract_gpu_proj_zf(vp_gl_f, FSR4_JITTER_MATCH_VP, true, v_hy, true, false, &en, &ef));
+        assert(fabsf(en - gn) < 0.01f && fabsf(ef - gf) < 250.0f);
+        assert(fsr4_bridge_extract_gpu_proj_zf(vp_gl_row, FSR4_JITTER_MATCH_VP, false, v_hy, true, false, &en, &ef));
+        assert(fabsf(en - gn) < 0.01f && fabsf(ef - gf) < 250.0f);
+
+        /* 10b. Extract exact (near, far) from VK [0,1] stdZ and revZ=1 standalone Proj */
+        double p_vk[16], p_rv[16];
+        fsr4_bridge_build_proj(gn, gf, ty, asp, false, false, p_vk);
+        fsr4_bridge_build_proj(gn, gf, ty, asp, false, true, p_rv);
+        float p_vk_f[16], p_rv_f[16];
+        for (int i = 0; i < 16; i++) { p_vk_f[i] = (float)p_vk[i]; p_rv_f[i] = (float)p_rv[i]; }
+        assert(fsr4_bridge_extract_gpu_proj_zf(p_vk_f, FSR4_JITTER_MATCH_PROJ, true, NULL, false, false, &en, &ef));
+        assert(fabsf(en - gn) < 0.005f && fabsf(ef - gf) < 100.0f);
+        assert(fsr4_bridge_extract_gpu_proj_zf(p_rv_f, FSR4_JITTER_MATCH_PROJ, true, NULL, false, true, &en, &ef));
+        assert(fabsf(en - gn) < 0.005f && fabsf(ef - gf) < 100.0f);
+
+        /* 10c. Pure yaw-right and pitch-up at (2000,200,2000): 5m, 50m, 5000m, AND sky MUST ALL share exact same MV sign! */
+        const double dists[3] = {5.0, 50.0, 5000.0};
+        const double wpos[3] = {2000.0, 200.0, 2000.0};
+        for (int rev = 0; rev <= 1; rev++) {
+            double p_cur[16], vp_p[16], vp_c[16], c2p_rel[16];
+            fsr4_bridge_build_proj(gn, gf, ty, asp, false, rev != 0, p_cur);
+            float sky_z = rev ? 1e-5f : (1.0f - 1e-5f);
+
+            /* Helper: compute rigid view translation t = -R * wpos so the camera rotates in place at (2000,200,2000) */
+            double tp[3], tc[3];
+            /* Yaw RIGHT (+0.02 rad): all depths + sky must be +X (positive) */
+            make_yaw_view(0.0, 0.0, 0.0, 0.0, vp_p);
+            for (int r = 0; r < 3; r++) tp[r] = -(vp_p[r]*wpos[0] + vp_p[4+r]*wpos[1] + vp_p[8+r]*wpos[2]);
+            vp_p[12] = tp[0]; vp_p[13] = tp[1]; vp_p[14] = tp[2];
+            make_yaw_view(0.02, 0.0, 0.0, 0.0, vp_c);
+            for (int r = 0; r < 3; r++) tc[r] = -(vp_c[r]*wpos[0] + vp_c[4+r]*wpos[1] + vp_c[8+r]*wpos[2]);
+            vp_c[12] = tc[0]; vp_c[13] = tc[1]; vp_c[14] = tc[2];
+            assert(fsr4_bridge_compose_curr_to_prev(vp_p, p_cur, vp_c, p_cur, c2p_rel));
+            float sx_sky, sy_sky;
+            fsr4_bridge_reproject_uv_y(c2p_rel, 0.5f, 0.5f, sky_z, 1274, 900, true, &sx_sky, &sy_sky);
+            assert(sx_sky > 5.0f && fabsf(sy_sky) < 0.25f);
+            for (int di = 0; di < 3; di++) {
+                double pt[4] = {0.0, 0.0, -dists[di], 1.0}, cl[4];
+                mul_mat4_vec4_d(p_cur, pt, cl);
+                float dz = (float)(cl[2] / cl[3]);
+                float mx, my;
+                fsr4_bridge_reproject_uv_y(c2p_rel, 0.5f, 0.5f, dz, 1274, 900, true, &mx, &my);
+                assert(mx > 5.0f && mx * sx_sky > 0.0f && fabsf(mx - sx_sky) < 0.1f && fabsf(my) < 0.25f);
+            }
+
+            /* Pitch UP (+0.02 rad): all depths + sky must be -Y (negative) */
+            make_pitch_view(0.02, vp_c);
+            for (int r = 0; r < 3; r++) tc[r] = -(vp_c[r]*wpos[0] + vp_c[4+r]*wpos[1] + vp_c[8+r]*wpos[2]);
+            vp_c[12] = tc[0]; vp_c[13] = tc[1]; vp_c[14] = tc[2];
+            assert(fsr4_bridge_compose_curr_to_prev(vp_p, p_cur, vp_c, p_cur, c2p_rel));
+            fsr4_bridge_reproject_uv_y(c2p_rel, 0.5f, 0.5f, sky_z, 1274, 900, true, &sx_sky, &sy_sky);
+            assert(sy_sky < -5.0f && fabsf(sx_sky) < 0.25f);
+            for (int di = 0; di < 3; di++) {
+                double pt[4] = {0.0, 0.0, -dists[di], 1.0}, cl[4];
+                mul_mat4_vec4_d(p_cur, pt, cl);
+                float dz = (float)(cl[2] / cl[3]);
+                float mx, my;
+                fsr4_bridge_reproject_uv_y(c2p_rel, 0.5f, 0.5f, dz, 1274, 900, true, &mx, &my);
+                assert(my < -5.0f && my * sy_sky > 0.0f && fabsf(my - sy_sky) < 0.1f && fabsf(mx) < 0.25f);
+            }
+        }
+
+        /* 10d. Orbit camera (Link at 6m): matching n_cpu==n_gpu==0.85 keeps field(15m)/hill(50m)/sky ALL same sign! */
+        {
+            double p_bad[16], p_good[16], vp_o0[16], vp_o1[16], c2p_bad[16], c2p_good[16];
+            fsr4_bridge_build_proj(0.10f, gf, ty, asp, false, false, p_bad);
+            fsr4_bridge_build_proj(0.85f, gf, ty, asp, false, false, p_good);
+            /* Camera orbits +0.035 rad around origin at distance 6.0m (right-handed) */
+            double a = 0.035, d = 6.0;
+            make_yaw_view(0.0, 0.0, 0.0, -d, vp_o0);
+            make_yaw_view(a,   0.0, 0.0, -d, vp_o1);
+            assert(fsr4_bridge_compose_curr_to_prev(vp_o0, p_bad,  vp_o1, p_bad,  c2p_bad));
+            assert(fsr4_bridge_compose_curr_to_prev(vp_o0, p_good, vp_o1, p_good, c2p_good));
+            double field_pt[4] = {0.0, 0.0, -15.0, 1.0}, cl[4];
+            mul_mat4_vec4_d(p_good, field_pt, cl);
+            float z_field = (float)(cl[2] / cl[3]);
+            float mx_sky, my_sky, mx_bad, my_bad, mx_good, my_good;
+            fsr4_bridge_reproject_uv_y(c2p_good, 0.5f, 0.5f, 1.0f - 1e-5f, 1274, 900, true, &mx_sky, &my_sky);
+            fsr4_bridge_reproject_uv_y(c2p_bad,  0.5f, 0.5f, z_field, 1274, 900, true, &mx_bad, &my_bad);
+            fsr4_bridge_reproject_uv_y(c2p_good, 0.5f, 0.5f, z_field, 1274, 900, true, &mx_good, &my_good);
+            assert(mx_bad * mx_sky < 0.0f);   /* confirms old n=0.10 vs 0.85 bug flipped field opposite to sky! */
+            assert(mx_good * mx_sky > 0.0f);  /* confirms matched GPU Z-row aligns field and sky! */
+        }
+    }
+
+    printf("PASS: fsr4_bridge Phase 2.2 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 1.00x scale, cuts, mipLodBias)\n");
     return 0;
 }
 '''

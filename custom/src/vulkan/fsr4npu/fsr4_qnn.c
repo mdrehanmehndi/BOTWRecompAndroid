@@ -179,21 +179,46 @@ static void ensure_adsp_path(const char *fsr4_dir) {
 
 typedef struct android_namespace_t *(*pfn_get_exported_ns)(const char *name);
 
+static int is_system_dl_android_path(const char *fname) {
+    if (!fname || !*fname) return 0;
+    if (strstr(fname, "libmain") || strstr(fname, "hook_impl") || strstr(fname, "adreno")) return 0;
+    return strstr(fname, "libdl_android") != NULL ||
+           strstr(fname, "linker64") != NULL ||
+           strstr(fname, "ld-android") != NULL;
+}
+
 static struct android_namespace_t *get_sphal_ns(void) {
     static int probed = 0;
     static struct android_namespace_t *ns = NULL;
     if (probed) return ns;
     probed = 1;
-    pfn_get_exported_ns fn = (pfn_get_exported_ns)dlsym(RTLD_DEFAULT, "android_get_exported_namespace");
+    // NEVER call dlsym(RTLD_DEFAULT, "android_get_exported_namespace"): libmain.so statically
+    // links adrenotools/linkernsbypass, which defines a global RW data symbol of the same name.
+    // Jumping to it faults with SIGSEGV code 2 (SEGV_ACCERR) at android_get_exported_namespace+0.
+    void *h = dlopen("libdl_android.so", RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) h = dlopen("/system/lib64/libdl_android.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        F4_LOGW("libdl_android.so unavailable for sphal lookup: %s", dlerror());
+        return NULL;
+    }
+    pfn_get_exported_ns fn = (pfn_get_exported_ns)dlsym(h, "android_get_exported_namespace");
     if (!fn) {
-        void *h = dlopen("libdl_android.so", RTLD_NOW | RTLD_LOCAL);
-        if (!h) h = dlopen("/system/lib64/libdl_android.so", RTLD_NOW | RTLD_LOCAL);
-        if (h) fn = (pfn_get_exported_ns)dlsym(h, "android_get_exported_namespace");
+        F4_LOGW("libdl_android.so missing android_get_exported_namespace: %s", dlerror());
+        return NULL;
     }
-    if (fn) {
-        ns = fn("sphal");
-        if (ns) F4_LOGI("Acquired Android 'sphal' linker namespace for Hexagon FastRPC/QNN");
+    Dl_info info;
+    memset(&info, 0, sizeof info);
+    if (!dladdr((const void *)fn, &info) || !is_system_dl_android_path(info.dli_fname)) {
+        F4_LOGE("refusing unverified android_get_exported_namespace=%p (file=%s sym=%s)",
+                (void *)fn,
+                info.dli_fname ? info.dli_fname : "null",
+                info.dli_sname ? info.dli_sname : "null");
+        return NULL;
     }
+    ns = fn("sphal");
+    F4_LOGW("sphal namespace=%p via %s (%s)", (void *)ns,
+            info.dli_fname ? info.dli_fname : "null",
+            info.dli_sname ? info.dli_sname : "null");
     return ns;
 }
 
@@ -246,18 +271,41 @@ static int resolve_qnn_lib_path(const char *fsr4_dir, const char *soname, char *
 static void *dlopen_qnn_lib_flags(const char *fsr4_dir, const char *soname, int flags) {
     char full[640];
     if (resolve_qnn_lib_path(fsr4_dir, soname, full, sizeof full)) {
-        // Prefer loading QNN libs in 'sphal' so libQnnHtpV75Stub.so resolves vendor libcdsprpc.so
-        void *h = dlopen_in_sphal(full, flags);
-        if (h) return h;
-        const char *e1 = dlerror();
-        h = dlopen(full, flags);
-        if (h) return h;
-        const char *e2 = dlerror();
-        F4_LOGW("dlopen(%s) failed: sphal=[%s] default=[%s]", full, e1 ? e1 : "null", e2 ? e2 : "null");
+        // Android 16 (API 36) loader fix: try plain dlopen(full_path) FIRST since QNN libs
+        // live in the app's own nativeLibraryDir / fsr4 dir. Only fall back to the verified
+        // 'sphal' namespace if default namespace resolution fails (e.g. vendor libcdsprpc.so).
+        void *h = dlopen(full, flags);
+        if (h) {
+            F4_LOGW("dlopen(%s) ok via default", soname);
+            return h;
+        }
+        const char *e_def = dlerror();
+        char e_def_buf[256];
+        snprintf(e_def_buf, sizeof e_def_buf, "%s", e_def ? e_def : "null");
+        h = dlopen_in_sphal(full, flags);
+        if (h) {
+            F4_LOGW("dlopen(%s) ok via sphal (default failed: %s)", soname, e_def_buf);
+            return h;
+        }
+        const char *e_sph = dlerror();
+        F4_LOGW("dlopen(%s) failed: default=[%s] sphal=[%s]", full, e_def_buf, e_sph ? e_sph : "null");
     }
-    void *h = dlopen_in_sphal(soname, flags);
-    if (h) return h;
-    return dlopen(soname, flags);
+    void *h = dlopen(soname, flags);
+    if (h) {
+        F4_LOGW("dlopen(%s) ok via default (soname)", soname);
+        return h;
+    }
+    const char *e_def = dlerror();
+    char e_def_buf[256];
+    snprintf(e_def_buf, sizeof e_def_buf, "%s", e_def ? e_def : "null");
+    h = dlopen_in_sphal(soname, flags);
+    if (h) {
+        F4_LOGW("dlopen(%s) ok via sphal (soname)", soname);
+        return h;
+    }
+    const char *e_sph = dlerror();
+    F4_LOGW("dlopen(%s) soname failed: default=[%s] sphal=[%s]", soname, e_def_buf, e_sph ? e_sph : "null");
+    return NULL;
 }
 
 static void *dlopen_qnn_lib(const char *fsr4_dir, const char *soname) {
@@ -265,12 +313,27 @@ static void *dlopen_qnn_lib(const char *fsr4_dir, const char *soname) {
 }
 
 static void *dlopen_cdsprpc(void) {
-    void *h = dlopen_in_sphal("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) h = dlopen_in_sphal("/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) h = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) h = dlopen("/system/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!h) h = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
-    return h;
+    static const char *const k_paths[] = {
+        "libcdsprpc.so",
+        "/vendor/lib64/libcdsprpc.so",
+        "/system/vendor/lib64/libcdsprpc.so",
+    };
+    for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+        void *h = dlopen(k_paths[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h) {
+            F4_LOGW("dlopen(%s) ok via default", k_paths[i]);
+            return h;
+        }
+    }
+    for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+        void *h = dlopen_in_sphal(k_paths[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h) {
+            F4_LOGW("dlopen(%s) ok via sphal", k_paths[i]);
+            return h;
+        }
+    }
+    F4_LOGW("libcdsprpc.so not loaded via default or sphal: %s", dlerror());
+    return NULL;
 }
 
 static void request_unsigned_pd(qnn_rt *rt) {
@@ -814,7 +877,8 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
         rt_teardown_locked();
         return 0;
     }
-    // Preload V75 stub in the same namespace before libQnnHtp.so so HTP resolves it cleanly on Android 16
+    // Preload optional QNN HTP Prepare + required V75 stub before libQnnHtp.so so HTP resolves cleanly on Android 16
+    g_rt.lib_prep = dlopen_qnn_lib_flags(fsr4_dir, "libQnnHtpPrepare.so", RTLD_NOW | RTLD_GLOBAL);
     (void)dlopen_qnn_lib_flags(fsr4_dir, "libQnnHtpV75Stub.so", RTLD_NOW | RTLD_GLOBAL);
     g_rt.lib_htp = dlopen_qnn_lib(fsr4_dir, "libQnnHtp.so");
     if (!g_rt.lib_htp) {
@@ -1634,7 +1698,7 @@ static int compile_wpack_attempt_locked(const char *fsr4_dir, const uint8_t *wpk
             F4_LOGE("QnnGraph_finalize failed rc=0x%llx", (unsigned long long)rc);
             ok = 0;
         } else {
-            F4_LOGI("QnnGraph_finalize succeeded in %.1f ms!", mono_ms() - t0);
+            F4_LOGW("QnnGraph_finalize(%s) succeeded in %.1f ms!", graph_name, mono_ms() - t0);
             Qnn_ContextBinarySize_t bsz = 0, written = 0;
             rc = g_rt.Q->contextGetBinarySize(ctx, &bsz);
             if (rc == QNN_SUCCESS_CODE && bsz > 0) {
@@ -1755,7 +1819,7 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const char *wpa
         wl_fsr4_qnn_free(q);
         return NULL;
     }
-    F4_LOGI("On-device QNN HTP graph '%s' ready (ahb=%zu B, dmabuf=%d, in=[%llu,%llu], out=[%llu,%llu])",
+    F4_LOGW("On-device QNN HTP graph '%s' ready (ahb=%zu B, dmabuf=%d, in=[%llu,%llu], out=[%llu,%llu])",
             graph_name ? graph_name : cache_rel, total_ahb_bytes, q->buf.dmabuf_fd,
             (unsigned long long)in_offs[0], (unsigned long long)in_offs[1],
             (unsigned long long)out_offs[0], (unsigned long long)out_offs[1]);
