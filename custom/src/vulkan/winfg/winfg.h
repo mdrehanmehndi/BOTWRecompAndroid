@@ -223,6 +223,8 @@ static inline void winfg_compute_midpoint_schedule(uint64_t now_ns, uint64_t las
     if (out_real_ns) *out_real_ns = gen_at + half_dt;
 }
 
+void winfg_get_hud_info(WinFgHudInfo *out);
+
 #ifdef WINFG_VULKAN
 #include <vulkan/vulkan.h>
 
@@ -268,7 +270,6 @@ void winfg_on_reset(void);
 void winfg_on_resize(void);
 void winfg_on_pause(const char *reason);
 void winfg_note_present_fps(double real_fps, double pres_fps, int eff_mult, float display_hz);
-void winfg_get_hud_info(WinFgHudInfo *out);
 
 #endif // WINFG_VULKAN
 
