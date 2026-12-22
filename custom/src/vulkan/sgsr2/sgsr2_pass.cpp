@@ -675,7 +675,10 @@ static void mem_barrier(VkCommandBuffer cb,
 }
 
 static void free_tex(TexBackend *d) {
-    if (d->image) vmaDestroyImage(g_vk.vma, d->image, d->mem);
+    if (d->image) {
+        vk_views_forget(d);
+        vk_defer_image(d->image, d->mem);
+    }
     memset(d, 0, sizeof *d);
 }
 

@@ -6049,14 +6049,30 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     }
     if (stage == 0 && idx >= 0 && idx < 5 && size >= 64 && st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] &&
         vk_texture_scale_group(st.rt.color[0]) == RS_SCENE && fsr4_bridge_is_enabled()) {
-        float patched_16[16];
-        uint32_t p_off = 0;
-        if (fsr4_bridge_maybe_patch_gbuf_ubo(idx, (const float *)(uintptr_t)r.addr, size,
-                                             renderer_present_count(), true, patched_16, &p_off) &&
-            (uint64_t)p_off + 64 <= size) {
-            VkSpan c = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
-            memcpy((uint8_t *)c.ptr + p_off, patched_16, sizeof patched_16);
-            return ubo_span(c, size);
+        // Per-frame 16-entry cache keyed by (guest addr, size, pending_seq) so shared scene UBOs
+        // are scanned and transient-copied at most ONCE per frame instead of per draw call.
+        typedef struct { uint64_t seq, addr, size; bool matched; VkDescriptorBufferInfo info; } Fsr4JitCache;
+        static Fsr4JitCache jc[16];
+        uint64_t cur_seq = vk_pending_seq();
+        uint32_t slot = (uint32_t)(((r.addr >> 6) ^ (size >> 4) ^ ((uint64_t)idx * 0x9e3779b9u)) & 15u);
+        if (jc[slot].seq == cur_seq && jc[slot].addr == r.addr && jc[slot].size == size) {
+            if (jc[slot].matched) return jc[slot].info;
+        } else {
+            float patched_16[16];
+            uint32_t p_off = 0;
+            bool hit = fsr4_bridge_maybe_patch_gbuf_ubo(idx, (const float *)(uintptr_t)r.addr, size,
+                                                        renderer_present_count(), true, patched_16, &p_off) &&
+                       (uint64_t)p_off + 64 <= size;
+            jc[slot].seq = cur_seq;
+            jc[slot].addr = r.addr;
+            jc[slot].size = size;
+            jc[slot].matched = hit;
+            if (hit) {
+                VkSpan c = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
+                memcpy((uint8_t *)c.ptr + p_off, patched_16, sizeof patched_16);
+                jc[slot].info = ubo_span(c, size);
+                return jc[slot].info;
+            }
         }
     }
 #ifdef __ANDROID__

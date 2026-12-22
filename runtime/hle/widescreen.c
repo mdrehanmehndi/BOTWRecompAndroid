@@ -294,7 +294,7 @@ void rt_persp_update(uint64_t proj) {
             isfinite(p[5]) && p[5] > 0.05f && isfinite(p[6]) && p[6] > 0.40f) {
             cam_pov_190_record_proj(p[5], p[6]);
             extern uint64_t vk_scene_frame(void);
-            fsr4_bridge_push_cpu_proj(vk_scene_frame(), p[0], p[1], p[5], p[6]);
+            fsr4_bridge_push_cpu_proj_ex(vk_scene_frame(), proj, p[0], p[1], p[5], p[6]);
         }
         return;
     }
@@ -428,7 +428,7 @@ void rt_persp_update(uint64_t proj) {
         if (snap_proj) {
             cam_pov_190_record_proj(snap_tan, snap_asp);
             extern uint64_t vk_scene_frame(void);
-            fsr4_bridge_push_cpu_proj(vk_scene_frame(), nz, fz, snap_tan, snap_asp);
+            fsr4_bridge_push_cpu_proj_ex(vk_scene_frame(), proj, nz, fz, snap_tan, snap_asp);
         }
         if (do_log)
             LOG("[widescreen] projection %llx: aspect %.4f fovy %.1f -> %.1f deg (mAngle preserved)\n",

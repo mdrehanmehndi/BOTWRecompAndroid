@@ -24,9 +24,23 @@
 #include <unistd.h>
 
 #define F4_TAG "WinlatorFSR4NPU"
-#define F4_LOGI(...) __android_log_print(ANDROID_LOG_INFO, F4_TAG, __VA_ARGS__)
-#define F4_LOGW(...) __android_log_print(ANDROID_LOG_WARN, F4_TAG, __VA_ARGS__)
-#define F4_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, F4_TAG, __VA_ARGS__)
+static void f4_log_emit(int prio, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    __android_log_vprint(prio, F4_TAG, fmt, ap);
+    if (prio >= ANDROID_LOG_WARN) {
+        fprintf(stderr, "[fsr4-qnn] ");
+        vfprintf(stderr, fmt, ap2);
+        fputc('\n', stderr);
+        fflush(stderr);
+    }
+    va_end(ap2);
+    va_end(ap);
+}
+#define F4_LOGI(...) f4_log_emit(ANDROID_LOG_INFO,  __VA_ARGS__)
+#define F4_LOGW(...) f4_log_emit(ANDROID_LOG_WARN,  __VA_ARGS__)
+#define F4_LOGE(...) f4_log_emit(ANDROID_LOG_ERROR, __VA_ARGS__)
 
 typedef struct {
     int version;
@@ -232,11 +246,14 @@ static int resolve_qnn_lib_path(const char *fsr4_dir, const char *soname, char *
 static void *dlopen_qnn_lib_flags(const char *fsr4_dir, const char *soname, int flags) {
     char full[640];
     if (resolve_qnn_lib_path(fsr4_dir, soname, full, sizeof full)) {
-        // Prefer loading QNN libs in 'sphal' so libQnnHtpV81Stub.so resolves vendor libcdsprpc.so
+        // Prefer loading QNN libs in 'sphal' so libQnnHtpV75Stub.so resolves vendor libcdsprpc.so
         void *h = dlopen_in_sphal(full, flags);
         if (h) return h;
+        const char *e1 = dlerror();
         h = dlopen(full, flags);
         if (h) return h;
+        const char *e2 = dlerror();
+        F4_LOGW("dlopen(%s) failed: sphal=[%s] default=[%s]", full, e1 ? e1 : "null", e2 ? e2 : "null");
     }
     void *h = dlopen_in_sphal(soname, flags);
     if (h) return h;
@@ -778,15 +795,14 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
         snprintf(p_v75d, sizeof p_v75d, "%s/adsp/libQnnHtpV75.so", fsr4_dir);
         int has_stub = resolve_qnn_lib_path(fsr4_dir, "libQnnHtpV75Stub.so", p_stub, sizeof p_stub);
         int has_prep = resolve_qnn_lib_path(fsr4_dir, "libQnnHtpPrepare.so", p_prep, sizeof p_prep);
-        if (qnn_log_verbose() || access(p_v75s, R_OK) == 0) {
-            F4_LOGI("npu init: ADSP_LIBRARY_PATH=%s; v75_skel=%s v75_dsp=%s v75_stub=%s prep=%s uid=%d",
-                    getenv("ADSP_LIBRARY_PATH") ? getenv("ADSP_LIBRARY_PATH") : "(unset)",
-                    access(p_v75s, R_OK) == 0 ? "ok" : "missing",
-                    access(p_v75d, R_OK) == 0 ? "ok" : "missing",
-                    has_stub ? "ok" : "missing",
-                    has_prep ? "ok" : "missing",
-                    (int)getuid());
-        }
+        F4_LOGW("npu init: ADSP_LIBRARY_PATH=%s nld=%s v75_skel=%s v75_stub=%s prep=%s uid=%d",
+                getenv("ADSP_LIBRARY_PATH") ? getenv("ADSP_LIBRARY_PATH") : "(unset)",
+                getenv("LARECOMP_NATIVE_LIB_DIR") ? getenv("LARECOMP_NATIVE_LIB_DIR") : "(unset)",
+                access(p_v75s, R_OK) == 0 ? "ok" : "missing",
+                has_stub ? "ok" : "missing",
+                has_prep ? "ok" : "missing",
+                (int)getuid());
+        (void)p_v75d;
     }
     usr1_save_wine();
     request_unsigned_pd(&g_rt);
@@ -798,6 +814,8 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
         rt_teardown_locked();
         return 0;
     }
+    // Preload V75 stub in the same namespace before libQnnHtp.so so HTP resolves it cleanly on Android 16
+    (void)dlopen_qnn_lib_flags(fsr4_dir, "libQnnHtpV75Stub.so", RTLD_NOW | RTLD_GLOBAL);
     g_rt.lib_htp = dlopen_qnn_lib(fsr4_dir, "libQnnHtp.so");
     if (!g_rt.lib_htp) {
         set_qnn_err("qnn_dlopen_htp");
@@ -869,9 +887,9 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
     }
 
     if (apply_power_profile(&g_rt, g_rt.power_mode) == 0)
-        F4_LOGI("HTP runtime initialized (power=%s)", g_rt.power_mode);
+        F4_LOGW("HTP runtime initialized (power=%s)", g_rt.power_mode);
     else
-        F4_LOGI("HTP runtime initialized without perf vote");
+        F4_LOGW("HTP runtime initialized without perf vote");
 
     g_rt.refs = 1;
     return 1;
@@ -1704,11 +1722,14 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const char *wpa
     q->dline = query_dcache_line();
     snprintf(q->dir, sizeof q->dir, "%s", fsr4_dir);
 
+    F4_LOGW("qnn_ahb_alloc start (%zu B)", total_ahb_bytes);
     if (!qnn_ahb_alloc(&q->buf, total_ahb_bytes, q->dline)) {
+        F4_LOGE("qnn_ahb_alloc failed err=%s", g_qnn_last_err);
         free(wpk);
         wl_fsr4_qnn_free(q);
         return NULL;
     }
+    F4_LOGW("qnn_ahb_alloc ok (fd=%d ahb=%p rpc=%p heap=%d)", q->buf.dmabuf_fd, (void *)q->buf.ahb, q->buf.rpc_ptr, q->buf.is_heap);
 
     pthread_mutex_lock(&g_rt_mu);
     int acq_ok = rt_acquire_locked(fsr4_dir, power_mode);

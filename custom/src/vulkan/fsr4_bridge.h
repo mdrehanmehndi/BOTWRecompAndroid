@@ -68,6 +68,8 @@ bool  fsr4_depth_pass_better(uint32_t cur_vw, uint32_t cur_vh, uint32_t cur_aw, 
 void  fsr4_bridge_mat4_mul_d(const double a[16], const double b[16], double out[16]);
 bool  fsr4_bridge_mat4_inv_d(const double m[16], double inv[16]);
 void  fsr4_bridge_view34_to_col44(const float v34[12], double out[16]);
+void  fsr4_bridge_build_proj(float near_z, float far_z, float tan_half_y, float aspect,
+                             bool flip_y, bool depth_reversed, double out[16]);
 void  fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, float aspect,
                                   bool flip_y, double out[16]);
 const char *fsr4_bridge_detect_cut_reason(const double view_prev[16], const double view_curr[16],
@@ -103,6 +105,15 @@ uint64_t fsr4_bridge_render_guest_seq(void);
 void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]);
 void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z,
                                float tan_half_y, float aspect);
+void fsr4_bridge_push_cpu_proj_ex(uint64_t scene_frame, uint64_t proj_ptr, float near_z,
+                                  float far_z, float tan_half_y, float aspect);
+// Pure helper: returns true if a candidate world projection should replace the current frame's locked proj.
+bool fsr4_bridge_accept_proj(bool have_cur_in_frame, float cur_near, float cur_far, float cur_tany, float cur_asp,
+                             bool have_prev_locked, float lock_near, float lock_far, float lock_tany, float lock_asp,
+                             float cand_near, float cand_far, float cand_tany, float cand_asp);
+// Pure helper: compute exact 1.00x UV framing scale (ov_sx, ov_sy) for an upscaled image.
+void fsr4_bridge_compute_override_scale(uint32_t out_w, uint32_t out_h, uint32_t color_w, uint32_t color_h,
+                                        float *out_sx, float *out_sy);
 
 // Vulkan render-thread hooks (guarded so pure-C callers without vk.h stay clean)
 #ifdef FSR4_BRIDGE_VULKAN

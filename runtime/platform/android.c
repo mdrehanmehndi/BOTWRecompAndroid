@@ -786,6 +786,13 @@ void plat_init(void) {
     }
     const char *hf_log = getenv("LARECOMP_HOTFIX_LOG");
     if (hf_log && *hf_log) fprintf(stderr, "%s\n", hf_log);
+    // Force-retain custom/src/shell/bridge_impl.o from libbotw_custom.a so JNI
+    // nativeVerifyHotfixAbi() is always exported in libmain.so for hotfix preflight.
+    {
+        extern const void *botw_shell_get_abi_stamp(void);
+        const uint32_t *stamp = (const uint32_t *)botw_shell_get_abi_stamp();
+        if (stamp) fprintf(stderr, "[hotfix] abi_stamp=0x%08x v%u.%u\n", stamp[0], stamp[1], stamp[2]);
+    }
     pthread_mutex_lock(&g_logf_lock);
     open_hotfix_mirror_locked();
     pthread_mutex_unlock(&g_logf_lock);

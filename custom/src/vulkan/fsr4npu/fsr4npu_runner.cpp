@@ -103,7 +103,10 @@ static void img_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags asp,
 }
 
 static void free_tex(TexBackend *d) {
-    if (d->image) vmaDestroyImage(g_vk.vma, d->image, d->mem);
+    if (d->image) {
+        vk_views_forget(d);
+        vk_defer_image(d->image, d->mem);
+    }
     memset(d, 0, sizeof *d);
 }
 
@@ -493,9 +496,11 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
 
     if (!g_r.logged_active || (used_npu && g_r.logged_fallback)) {
         g_r.logged_active = true;
-        LOG("[fsr4-npu] active: %ux%u -> %ux%u backend=%s hdr=%d color_fmt=%d htp_us=%u gpu_us=%u direct_out=1 layout=SHADER_READ_ONLY_OPTIMAL\n",
+        LOG("[fsr4-npu] active: %ux%u -> %ux%u backend=%s hdr=%d color_fmt=%d htp_us=%u gpu_us=%u npu_state=%s direct_out=1 layout=SHADER_READ_ONLY_OPTIMAL\n",
             rw, rh, F4_OUT_W, F4_OUT_H, used_npu ? "NPU_v75" : "GPU_DP4a",
-            is_hdr ? 1 : 0, (int)p->color_img->format, htp_us, gpu_us);
+            is_hdr ? 1 : 0, (int)p->color_img->format, htp_us, gpu_us,
+            wl_fsr412_lite_npu_state(g_r.lite));
+        fflush(stderr);
     }
 
     if (out_tex) *out_tex = &g_r.out_img;

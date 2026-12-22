@@ -21,10 +21,25 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <stdarg.h>
 #define L4_TAG "WinlatorFSR412Lite"
-#define L4_LOGI(...) __android_log_print(ANDROID_LOG_INFO, L4_TAG, __VA_ARGS__)
-#define L4_LOGW(...) __android_log_print(ANDROID_LOG_WARN, L4_TAG, __VA_ARGS__)
-#define L4_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, L4_TAG, __VA_ARGS__)
+static void l4_log_emit(int prio, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    __android_log_vprint(prio, L4_TAG, fmt, ap);
+    if (prio >= ANDROID_LOG_WARN) {
+        fprintf(stderr, "[fsr4-qnn] ");
+        vfprintf(stderr, fmt, ap2);
+        fputc('\n', stderr);
+        fflush(stderr);
+    }
+    va_end(ap2);
+    va_end(ap);
+}
+#define L4_LOGI(...) l4_log_emit(ANDROID_LOG_INFO,  __VA_ARGS__)
+#define L4_LOGW(...) l4_log_emit(ANDROID_LOG_WARN,  __VA_ARGS__)
+#define L4_LOGE(...) l4_log_emit(ANDROID_LOG_ERROR, __VA_ARGS__)
 
 enum {
     L4_OUT_W         = 1920u,
@@ -1192,11 +1207,11 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         return 0;
     }
 
-    // Lazily start background HTP v81 compilation if NPU mode was requested
+    // Avoid calling SIGUSR1/dlopen race before frame 1 finishes; start NPU init after first clean GPU frame.
     int active_npu = 0;
     if (use_npu) {
         int st = __atomic_load_n(&c->npu_init_state, __ATOMIC_ACQUIRE);
-        if (st == 0 && !c->npu_init_started) {
+        if (st == 0 && !c->npu_init_started && c->dispatches >= 1u) {
             c->npu_init_started = 1;
             __atomic_store_n(&c->npu_init_state, 1, __ATOMIC_RELEASE);
             if (pthread_create(&c->npu_init_thr, NULL, l4_npu_init_worker, c) != 0) {

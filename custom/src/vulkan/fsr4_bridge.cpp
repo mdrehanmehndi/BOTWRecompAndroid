@@ -189,10 +189,10 @@ void fsr4_bridge_view34_to_col44(const float v34[12], double out[16]) {
     out[3] = 0.0;     out[7] = 0.0;     out[11] = 0.0;     out[15] = 1.0;
 }
 
-void fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, float aspect,
-                                 bool flip_y, double out[16]) {
+void fsr4_bridge_build_proj(float near_z, float far_z, float tan_half_y, float aspect,
+                            bool flip_y, bool depth_reversed, double out[16]) {
     memset(out, 0, 16 * sizeof(double));
-    double n = (near_z > 1e-4f) ? (double)near_z : 1.0;
+    double n = (near_z > 1e-4f) ? (double)near_z : 0.1;
     double f = (far_z > n + 1.0) ? (double)far_z : 25000.0;
     double ty = (tan_half_y > 1e-3f) ? (double)tan_half_y : 0.4663;
     double a = (aspect > 0.2f) ? (double)aspect : (16.0 / 9.0);
@@ -200,9 +200,49 @@ void fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, fl
     double fx = fy / a;
     out[0]  = fx;
     out[5]  = flip_y ? -fy : fy;
-    out[10] = n / (f - n);   // reversed-Z [1..0]: near->1, far->0
     out[11] = -1.0;
-    out[14] = (f * n) / (f - n);
+    if (depth_reversed) {
+        out[10] = n / (f - n);          // reversed-Z [1..0]: -n -> 1, -f -> 0
+        out[14] = (f * n) / (f - n);
+    } else {
+        out[10] = -f / (f - n);         // standard-Z [0..1]: -n -> 0, -f -> 1
+        out[14] = -(f * n) / (f - n);
+    }
+}
+
+void fsr4_bridge_build_proj_revz(float near_z, float far_z, float tan_half_y, float aspect,
+                                 bool flip_y, double out[16]) {
+    fsr4_bridge_build_proj(near_z, far_z, tan_half_y, aspect, flip_y, true, out);
+}
+
+bool fsr4_bridge_accept_proj(bool have_cur_in_frame, float cur_near, float cur_far, float cur_tany, float cur_asp,
+                             bool have_prev_locked, float lock_near, float lock_far, float lock_tany, float lock_asp,
+                             float cand_near, float cand_far, float cand_tany, float cand_asp) {
+    (void)cur_tany; (void)cur_asp;
+    if (!isfinite(cand_near) || !isfinite(cand_far) || !isfinite(cand_tany) || !isfinite(cand_asp)) return false;
+    if (cand_near <= 1e-4f || cand_far <= 1000.0f || cand_tany <= 0.05f || cand_tany >= 2.0f ||
+        cand_asp <= 0.40f || cand_asp >= 4.0f) return false;
+    // Within a single frame, keep the primary world camera with the smaller near plane (e.g. n=0.10 beats n=0.98).
+    if (have_cur_in_frame) {
+        if (cand_far >= 5000.0f && cur_far >= 5000.0f) {
+            if (cand_near > cur_near * 1.5f) return false;
+        } else if (cand_far < cur_far * 0.5f) {
+            return false;
+        }
+    }
+    // Across frames, reject secondary projection objects that jump near plane (e.g. 0.10 -> 0.98)
+    // while far plane, FOV, and aspect match the locked main world camera.
+    if (have_prev_locked && fabsf(cand_far - lock_far) < 2.0f &&
+        fabsf(cand_tany - lock_tany) < 2e-3f && fabsf(cand_asp - lock_asp) < 2e-3f) {
+        if (cand_near > lock_near * 1.5f) return false;
+    }
+    return true;
+}
+
+void fsr4_bridge_compute_override_scale(uint32_t out_w, uint32_t out_h, uint32_t color_w, uint32_t color_h,
+                                        float *out_sx, float *out_sy) {
+    if (out_sx) *out_sx = (float)out_w / fmaxf((float)color_w, 1.0f);
+    if (out_sy) *out_sy = (float)out_h / fmaxf((float)color_h, 1.0f);
 }
 
 const char *fsr4_bridge_detect_cut_reason(const double view_prev[16], const double view_curr[16],
@@ -475,25 +515,49 @@ void fsr4_bridge_push_cpu_view(uint64_t scene_frame, const float view_3x4[12]) {
     pthread_mutex_unlock(&g_ring_mu);
 }
 
-void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z,
-                               float tan_half_y, float aspect) {
+static bool     g_proj_in_frame = false;
+static uint64_t g_proj_in_frame_seq = 0;
+static uint64_t g_lock_proj_ptr = 0;
+
+void fsr4_bridge_push_cpu_proj_ex(uint64_t scene_frame, uint64_t proj_ptr, float near_z,
+                                  float far_z, float tan_half_y, float aspect) {
     (void)scene_frame;
     if (!fsr4_bridge_is_enabled()) return;
-    if (!isfinite(near_z) || !isfinite(far_z) || !isfinite(tan_half_y) || !isfinite(aspect)) return;
-    if (far_z <= 1000.0f || tan_half_y <= 0.05f || tan_half_y >= 2.0f || aspect <= 0.40f || aspect >= 4.0f) return;
     pthread_mutex_lock(&g_ring_mu);
+    bool same_seq = g_proj_in_frame && (g_proj_in_frame_seq == g_guest_frame_seq);
+    CamRingEntry *e = ring_slot_locked(g_guest_frame_seq);
+    bool have_cur = same_seq && e->has_proj;
+    // Prefer the locked proj_ptr when it fires every frame; otherwise apply near-plane lock filter.
+    bool ptr_match = (proj_ptr != 0 && g_lock_proj_ptr != 0 && proj_ptr == g_lock_proj_ptr);
+    if (!ptr_match && !fsr4_bridge_accept_proj(have_cur, e->near_z, e->far_z, e->tan_half_y, e->aspect,
+                                               g_latest_proj_valid, g_latest_near, g_latest_far, g_latest_tany, g_latest_asp,
+                                               near_z, far_z, tan_half_y, aspect)) {
+        pthread_mutex_unlock(&g_ring_mu);
+        return;
+    }
+    if (g_lock_proj_ptr == 0 && proj_ptr != 0 && far_z > 5000.0f && near_z <= 0.50f) {
+        g_lock_proj_ptr = proj_ptr;
+    } else if (proj_ptr != 0 && far_z > 5000.0f && near_z < g_latest_near * 0.5f) {
+        g_lock_proj_ptr = proj_ptr;
+    }
+    g_proj_in_frame = true;
+    g_proj_in_frame_seq = g_guest_frame_seq;
     g_latest_near = near_z;
     g_latest_far = far_z;
     g_latest_tany = tan_half_y;
     g_latest_asp = aspect;
     g_latest_proj_valid = true;
-    CamRingEntry *e = ring_slot_locked(g_guest_frame_seq);
     e->near_z = near_z;
     e->far_z = far_z;
     e->tan_half_y = tan_half_y;
     e->aspect = aspect;
     e->has_proj = true;
     pthread_mutex_unlock(&g_ring_mu);
+}
+
+void fsr4_bridge_push_cpu_proj(uint64_t scene_frame, float near_z, float far_z,
+                               float tan_half_y, float aspect) {
+    fsr4_bridge_push_cpu_proj_ex(scene_frame, 0, near_z, far_z, tan_half_y, aspect);
 }
 
 static bool ring_fetch_locked_seq(uint64_t guest_seq, float out_v34[12],
@@ -643,16 +707,16 @@ void main() {
 
     vec3 outCol = vec3(0.0);
     if (dp.mode == 1u) {
-        // Motion Vectors: static = pure black; soft smooth directional gradient for 1..20 px/frame
+        // Motion Vectors: static = pure black; smooth non-neon directional gradient for 0..24 px/frame
         vec2 mv = texelFetch(uMotion, gid, 0).xy;
-        if ((dp.flags & 4u) == 0u && length(mv) >= 0.03) {
-            float sx = clamp(mv.x / 20.0, -1.0, 1.0);
-            float sy = clamp(mv.y / 20.0, -1.0, 1.0);
-            // Smooth non-neon directional palette: +X warm red, -X soft green, +Y soft blue, -Y soft cyan
-            outCol.r = max(sx, 0.0) * 0.78 + max(-sy, 0.0) * 0.12;
-            outCol.g = max(-sx, 0.0) * 0.72 + max(-sy, 0.0) * 0.52;
-            outCol.b = max(sy, 0.0) * 0.78 + max(-sy, 0.0) * 0.52;
-            outCol = pow(clamp(outCol, 0.0, 1.0), vec3(0.85)) * 0.85;
+        float mag = length(mv);
+        if ((dp.flags & 4u) == 0u && mag >= 0.05) {
+            float m = clamp(mag / 24.0, 0.0, 1.0);
+            vec2 dir = mv / max(mag, 1e-4);
+            // Smooth pastel directional ramp (no neon clipping)
+            vec3 cPos = vec3(max(dir.x, 0.0), max(-dir.x, 0.0) * 0.85, max(dir.y, 0.0));
+            vec3 cNeg = vec3(0.10, 0.60, 0.65) * max(-dir.y, 0.0);
+            outCol = (cPos + cNeg) * smoothstep(0.0, 0.35, m) * (0.25 + 0.60 * m);
         }
     } else if (dp.mode == 2u) {
         // Strictly monotonic Linear Depth: near = bright, far = dark, sky = pure black
@@ -775,6 +839,14 @@ struct BridgeState {
     // Output read-only layout flag for exec.c descriptor update
     bool        out_is_readonly = false;
 
+    // Jitter fast-path hint (avoids scanning slots 1..4 on every draw call)
+    bool        jitter_hint_valid = false;
+    int         jitter_hint_slot = -1;
+    uint32_t    jitter_hint_off = 0;
+    uint64_t    jitter_hint_size = 0;
+    bool        prev_depth_reversed = true;
+    bool        has_prev_depth_rev = false;
+
     // One-shot boot log counter
     int         boot_log_lines = 0;
     bool        fxaa_warn_logged = false;
@@ -883,10 +955,16 @@ RT_ON_RESET(fsr4_bridge_reset) {
     g_br.boot_log_lines = 0;
     g_br.fxaa_warn_logged = false;
     g_br.last_enabled = false;
+    g_br.jitter_hint_valid = false;
+    g_br.jitter_hint_slot = -1;
+    g_br.has_prev_depth_rev = false;
     pthread_mutex_lock(&g_ring_mu);
     g_guest_frame_seq = 1;
     g_latest_view_valid = false;
     g_latest_proj_valid = false;
+    g_proj_in_frame = false;
+    g_proj_in_frame_seq = 0;
+    g_lock_proj_ptr = 0;
     memset(g_cam_ring, 0, sizeof g_cam_ring);
     pthread_mutex_unlock(&g_ring_mu);
     g_render_guest_seq.store(1, std::memory_order_release);
@@ -1049,8 +1127,13 @@ static void lock_frame_cam_from_ring(uint64_t render_frame) {
     uint64_t gseq = g_render_guest_seq.load(std::memory_order_acquire);
     float v34[12], nz, fz, ty, asp;
     if (ring_fetch_locked_seq(gseq, v34, &nz, &fz, &ty, &asp)) {
+        if (g_br.has_prev_depth_rev && g_br.prev_depth_reversed != g_br.depth_reversed) {
+            g_br.has_prev_cam = false; // never mix revZ vp_prev with stdZ vp_curr
+        }
+        g_br.prev_depth_reversed = g_br.depth_reversed;
+        g_br.has_prev_depth_rev = true;
         fsr4_bridge_view34_to_col44(v34, g_br.view_curr);
-        fsr4_bridge_build_proj_revz(nz, fz, ty, asp, false, g_br.proj_curr);
+        fsr4_bridge_build_proj(nz, fz, ty, asp, false, g_br.depth_reversed, g_br.proj_curr);
         fsr4_bridge_mat4_mul_d(g_br.proj_curr, g_br.view_curr, g_br.vp_curr);
         g_br.near_z = nz;
         g_br.far_z = fz;
@@ -1188,6 +1271,24 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
     }
     if (!g_br.jitter_applied_this_frame) return false;
 
+    // Fast-path: once canonical (slot, off, size) is known, skip unrelated slots & linear scan.
+    if (g_br.jitter_hint_valid) {
+        if (slot_idx != g_br.jitter_hint_slot) return false;
+        if (size_bytes == g_br.jitter_hint_size && (uint64_t)g_br.jitter_hint_off + 64u <= size_bytes) {
+            int kind = FSR4_JITTER_MATCH_NONE;
+            bool col_major = true;
+            if (fsr4_bridge_match_and_jitter_mat4(ubo_f + (g_br.jitter_hint_off / 4u),
+                                                  g_br.proj_curr, g_br.vp_curr,
+                                                  g_br.jitter_ndc_x, g_br.jitter_ndc_y,
+                                                  true, out_patched_16, &kind, &col_major)) {
+                *out_byte_off = g_br.jitter_hint_off;
+                return true;
+            }
+            // Hint stopped matching (camera/mode switch): invalidate once and re-discover below.
+            g_br.jitter_hint_valid = false;
+        }
+    }
+
     uint64_t nfloats = (size_bytes > 0x1000 ? 0x1000 : size_bytes) / 4;
     // Surgical numerical match ONLY (never blind heuristic patching!)
     for (uint64_t k = 0; k + 16 <= nfloats && k <= 256; k += 4) {
@@ -1198,6 +1299,10 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
                                               true /* BOTWRecompAndroid negative-height viewport: NDC +Y UP */,
                                               out_patched_16, &kind, &col_major)) {
             *out_byte_off = (uint32_t)(k * 4);
+            g_br.jitter_hint_valid = true;
+            g_br.jitter_hint_slot = slot_idx;
+            g_br.jitter_hint_off = *out_byte_off;
+            g_br.jitter_hint_size = size_bytes;
             if (!g_br.jitter_diag_done && settled_gameplay_now() && g_br.jitter_diag_lines < 6) {
                 LOG("[fsr4-jitter-diag] MATCH slot=%d size=0x%llx off=+0x%x kind=%s layout=%s\n",
                     slot_idx, (unsigned long long)size_bytes, *out_byte_off,
@@ -1311,7 +1416,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                     double e = fabs(curr_to_prev[i] - want);
                     if (e > vp_delta) vp_delta = e;
                 }
-                if (vp_delta < 1e-6) {
+                if (vp_delta < 1e-4) {
                     memset(curr_to_prev, 0, sizeof curr_to_prev);
                     curr_to_prev[0] = curr_to_prev[5] = curr_to_prev[10] = curr_to_prev[15] = 1.0;
                 }
@@ -1324,9 +1429,10 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
             double cx = -(g_br.view_curr[0]*g_br.view_curr[12] + g_br.view_curr[1]*g_br.view_curr[13] + g_br.view_curr[2]*g_br.view_curr[14]);
             double cy = -(g_br.view_curr[4]*g_br.view_curr[12] + g_br.view_curr[5]*g_br.view_curr[13] + g_br.view_curr[6]*g_br.view_curr[14]);
             double cz = -(g_br.view_curr[8]*g_br.view_curr[12] + g_br.view_curr[9]*g_br.view_curr[13] + g_br.view_curr[10]*g_br.view_curr[14]);
-            LOG("[fsr4-cam-diag] guest_seq=%llu sync=CPU_RING pos=(%.2f,%.2f,%.2f) n=%.2f f=%.0f tanY=%.4f asp=%.4f vp_d=%.5f reset=%s\n",
+            LOG("[fsr4-cam-diag] guest_seq=%llu sync=CPU_RING pos=(%.2f,%.2f,%.2f) n=%.2f f=%.0f tanY=%.4f asp=%.4f revZ=%d vp_d=%.5f reset=%s\n",
                 (unsigned long long)g_render_guest_seq.load(std::memory_order_relaxed),
-                cx, cy, cz, g_br.near_z, g_br.far_z, g_br.tan_y, g_br.aspect, vp_delta, cut_reason);
+                cx, cy, cz, g_br.near_z, g_br.far_z, g_br.tan_y, g_br.aspect,
+                g_br.depth_reversed ? 1 : 0, vp_delta, cut_reason);
             g_br.cam_diag_frames++;
         }
         memcpy(g_br.view_prev, g_br.view_curr, sizeof g_br.view_prev);
@@ -1404,8 +1510,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                 g_br.out_is_readonly = true;
                 if (out_override_img) *out_override_img = n_tex;
                 if (out_override_view) *out_override_view = n_view;
-                if (out_sx) *out_sx = (float)nw / fmaxf((float)color_tex->width, 1.0f);
-                if (out_sy) *out_sy = (float)nh / fmaxf((float)color_tex->height, 1.0f);
+                fsr4_bridge_compute_override_scale(nw, nh, color_tex->width, color_tex->height, out_sx, out_sy);
                 return true;
             }
             // Safe fallback to SGSR 2 (GPU) if FSR 4.1.2 Lite NPU is unavailable or warming up
@@ -1457,8 +1562,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                 g_br.out_is_readonly = true;
                 if (out_override_img) *out_override_img = s2_tex;
                 if (out_override_view) *out_override_view = s2_view;
-                if (out_sx) *out_sx = (float)tw / fmaxf((float)color_tex->width, 1.0f);
-                if (out_sy) *out_sy = (float)th / fmaxf((float)color_tex->height, 1.0f);
+                fsr4_bridge_compute_override_scale(tw, th, color_tex->width, color_tex->height, out_sx, out_sy);
                 return true;
             }
         }

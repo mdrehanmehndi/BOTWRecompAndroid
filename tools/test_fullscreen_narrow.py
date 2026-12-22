@@ -1321,7 +1321,53 @@ int main(void) {
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 2.00f) - 0.0f) < 1e-5f);
     assert(fabsf(fsr4_bridge_mip_lod_bias_value(FSR4_MIP_BIAS_AUTO, 0.25f) - (-1.5f)) < 1e-5f);
 
-    printf("PASS: fsr4_bridge Phase 1.1 host unit tests (depth priority, Halton32, J*VP/Proj jitter, Y-up MV, cuts, mipLodBias)\n");
+    /* 7. revZ=0 standard-Z [0..1] projection, unprojection, and yaw/pitch MV polarity */
+    double proj_std[16], vp_sp[16], vp_sc[16], inv_sc[16], c2p_s[16];
+    fsr4_bridge_build_proj(0.10f, 25000.0f, 0.5204f, 1.4151f, false, false, proj_std);
+    double near_pt[4] = {0.0, 0.0, -(double)0.10f, 1.0}, far_pt[4] = {0.0, 0.0, -(double)25000.0f, 1.0}, pclip[4];
+    mul_mat4_vec4_d(proj_std, near_pt, pclip);
+    assert(fabs(pclip[2] / pclip[3] - 0.0) < 1e-9);   /* near -> 0.0 */
+    mul_mat4_vec4_d(proj_std, far_pt, pclip);
+    assert(fabs(pclip[2] / pclip[3] - 1.0) < 1e-9);   /* far -> 1.0 */
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_prev);
+    make_yaw_view(0.0, 0.0, 0.0, 0.0, v_curr);
+    fsr4_bridge_mat4_mul_d(proj_std, v_prev, vp_sp);
+    fsr4_bridge_mat4_mul_d(proj_std, v_curr, vp_sc);
+    assert(fsr4_bridge_mat4_inv_d(vp_sc, inv_sc));
+    fsr4_bridge_mat4_mul_d(vp_sp, inv_sc, c2p_s);
+    fsr4_bridge_reproject_uv_y(c2p_s, 0.5f, 0.5f, 0.99f, 1274, 900, true, &mvx, &mvy);
+    assert(fabsf(mvx) < 1e-4f && fabsf(mvy) < 1e-4f);
+    make_yaw_view(0.02, 0.0, 0.0, 0.0, v_curr);
+    fsr4_bridge_mat4_mul_d(proj_std, v_curr, vp_sc);
+    assert(fsr4_bridge_mat4_inv_d(vp_sc, inv_sc));
+    fsr4_bridge_mat4_mul_d(vp_sp, inv_sc, c2p_s);
+    fsr4_bridge_reproject_uv_y(c2p_s, 0.5f, 0.5f, 0.99f, 1274, 900, true, &mvx_r, &mvy_r);
+    assert(mvx_r > 5.0f && fabsf(mvy_r) < 0.25f);
+    make_pitch_view(0.02, v_curr);
+    fsr4_bridge_mat4_mul_d(proj_std, v_curr, vp_sc);
+    assert(fsr4_bridge_mat4_inv_d(vp_sc, inv_sc));
+    fsr4_bridge_mat4_mul_d(vp_sp, inv_sc, c2p_s);
+    fsr4_bridge_reproject_uv_y(c2p_s, 0.5f, 0.5f, 0.99f, 1274, 900, true, &mvx_u, &mvy_u);
+    assert(fabsf(mvx_u) < 0.25f && mvy_u < -5.0f);
+
+    /* 8. Secondary near-plane rejection (n=0.10 beats n=0.98 both intra-frame and cross-frame) */
+    assert(fsr4_bridge_accept_proj(false, 0, 0, 0, 0, false, 0, 0, 0, 0, 0.10f, 25000.0f, 0.5204f, 1.4151f));
+    assert(!fsr4_bridge_accept_proj(true, 0.10f, 25000.0f, 0.5204f, 1.4151f, true, 0.10f, 25000.0f, 0.5204f, 1.4151f, 0.98f, 25000.0f, 0.5204f, 1.4151f));
+    assert(!fsr4_bridge_accept_proj(false, 0, 0, 0, 0, true, 0.10f, 25000.0f, 0.5204f, 1.4151f, 0.98f, 25000.0f, 0.5204f, 1.4151f));
+    assert(fsr4_bridge_accept_proj(true, 0.98f, 25000.0f, 0.5204f, 1.4151f, false, 0, 0, 0, 0, 0.10f, 25000.0f, 0.5204f, 1.4151f));
+
+    /* 9. Exact 1.00x UV override scale across SGSR 2 (1.5x/2.0x/Match Window) & FSR 4 (1920x1080) */
+    float os_x, os_y;
+    fsr4_bridge_compute_override_scale(1912, 1350, 1274, 900, &os_x, &os_y);
+    assert(fabsf(os_x * 1274.0f - 1912.0f) < 1e-3f && fabsf(os_y * 900.0f - 1350.0f) < 1e-3f);
+    fsr4_bridge_compute_override_scale(2548, 1800, 1274, 900, &os_x, &os_y);
+    assert(fabsf(os_x * 1274.0f - 2548.0f) < 1e-3f && fabsf(os_y * 900.0f - 1800.0f) < 1e-3f);
+    fsr4_bridge_compute_override_scale(3000, 2120, 1274, 900, &os_x, &os_y);
+    assert(fabsf(os_x * 1274.0f - 3000.0f) < 1e-3f && fabsf(os_y * 900.0f - 2120.0f) < 1e-3f);
+    fsr4_bridge_compute_override_scale(1920, 1080, 1274, 900, &os_x, &os_y);
+    assert(fabsf(os_x * 1274.0f - 1920.0f) < 1e-3f && fabsf(os_y * 900.0f - 1080.0f) < 1e-3f);
+
+    printf("PASS: fsr4_bridge Phase 2.1 host unit tests (depth priority, Halton32, J*VP/Proj jitter, revZ=0/1 MV, near lock, 1.00x scale, cuts, mipLodBias)\n");
     return 0;
 }
 '''
