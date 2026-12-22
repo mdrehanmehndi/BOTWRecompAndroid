@@ -42,7 +42,7 @@
 #include "../platform.h"
 #include "../settings.h"
 #include "../framepace.h"
-#include "../framepace_policy.h"
+#include "framepace_policy.h"
 #include "../touch_cam.h"
 
 #ifdef LARECOMP_NO_FFMPEG
