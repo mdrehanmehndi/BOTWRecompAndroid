@@ -263,6 +263,8 @@ struct WlFsr412Lite {
     int npu_slot_done[2];
     uint32_t npu_frame_idx;
     uint32_t last_htp_us;
+    uint32_t last_cpu_wait_us;
+    uint64_t npu_exec_errs;
 
     L4ViewEnt vcache[L4_VIEW_CACHE];
     int vcache_n;
@@ -633,6 +635,8 @@ static void *l4_npu_exec_worker(void *arg) {
                         clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
                     }
                 }
+            } else {
+                c->npu_exec_errs++;
             }
         } else if (c->npu_retire_buf.mapped) {
             // Async mode: 1 ms initial sleep + 250 us adaptive poll (~99% fewer CPU timer wakeups!)
@@ -643,7 +647,8 @@ static void *l4_npu_exec_worker(void *arg) {
                     gpu_ready = 1;
                     break;
                 }
-                struct timespec ts = { 0, (iter == 0) ? 1000000L : 250000L };
+                struct timespec ts = { 0, is_burst_override ? ((iter == 0) ? 150000L : 100000L)
+                                                            : ((iter == 0) ? 1000000L : 250000L) };
                 clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
             }
         }
@@ -707,6 +712,8 @@ static void *l4_npu_exec_worker(void *arg) {
                         low_pressure_frames = 0;
                     }
                 }
+            } else {
+                c->npu_exec_errs++;
             }
         }
 
@@ -1542,6 +1549,7 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         clock_gettime(CLOCK_MONOTONIC, &cw1);
         uint64_t cw_us = (uint64_t)(((int64_t)cw1.tv_sec - (int64_t)cw0.tv_sec) * 1000000LL +
                                     ((int64_t)cw1.tv_nsec - (int64_t)cw0.tv_nsec) / 1000LL);
+        c->last_cpu_wait_us = (uint32_t)cw_us;
         c->diag_cpu_wait_us += cw_us;
 
         // 1. Run K1/K2 on prev slot's HTP output (GPU waits on ev_async_done[prev] — ZERO CPU freeze!)
@@ -1812,4 +1820,17 @@ void wl_fsr412_lite_destroy(WlFsr412Lite *c) {
     pthread_cond_destroy(&c->npu_cv);
     pthread_cond_destroy(&c->npu_done_cv);
     free(c);
+}
+
+const char *wl_fsr412_lite_power_mode(const WlFsr412Lite *c) {
+    return wl_fsr4_qnn_get_power_mode();
+    (void)c;
+}
+
+uint32_t wl_fsr412_lite_last_wait_us(const WlFsr412Lite *c) {
+    return c ? c->last_cpu_wait_us : 0u;
+}
+
+uint64_t wl_fsr412_lite_exec_errs(const WlFsr412Lite *c) {
+    return c ? c->npu_exec_errs : 0ull;
 }

@@ -159,7 +159,9 @@ static int qnn_log_verbose(void) {
 static void qnn_log_cb(const char *fmt, uint32_t level, uint64_t ts, va_list args) {
     (void)ts;
     if (!fmt) return;
-    if (level > QNN_LOG_LEVEL_WARN && !qnn_log_verbose()) return;
+    // Silence noisy QNN[2] compiler warnings (concat_opts/memory_format_convert/tiling) on stderr
+    // unless verbose logging is explicitly requested; keep all QNN[1] errors.
+    if (level > QNN_LOG_LEVEL_ERROR && !qnn_log_verbose()) return;
     char msg[512];
     vsnprintf(msg, sizeof msg, fmt, args);
     size_t n = strlen(msg);
@@ -578,8 +580,7 @@ static int qnn_ahb_alloc(qnn_ahb *b, size_t bytes, size_t dline) {
     return 1;
 }
 
-static int apply_power_profile(qnn_rt *rt, const char *mode) {
-    const char *eff_mode = (mode && *mode) ? mode : "balanced";
+static int apply_power_profile_once(qnn_rt *rt, const char *eff_mode) {
     if (!rt->has_power_id) {
         const QnnHtpDevice_Infrastructure_t *infra = NULL;
         if (!rt->Q || !rt->Q->deviceGetInfrastructure ||
@@ -669,6 +670,30 @@ static int apply_power_profile(qnn_rt *rt, const char *mode) {
         hmx_tgt        = QNN_HTP_EXP_VCORNER_MAX;
         hmx_max        = QNN_HTP_EXP_VCORNER_MAX;
         hmx_timeout_us = 0u;
+    } else if (!strcmp(eff_mode, "sustained_high_performance")) {
+        dcvs_mode      = QNN_HTP_POWERMODE_PERF;
+        sleep_disable  = 0u;
+        sleep_lat_us   = 100u;
+        rpc_poll_us    = 2000u;
+        min_corner     = QNN_HTP_VCORNER_TURBO;
+        tgt_corner     = QNN_HTP_VCORNER_TURBO;
+        max_corner     = QNN_HTP_VCORNER_MAX;
+        hmx_min        = QNN_HTP_EXP_VCORNER_TUR;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_TUR;
+        hmx_max        = QNN_HTP_EXP_VCORNER_MAX;
+        hmx_timeout_us = 2000u;
+    } else if (!strcmp(eff_mode, "high_performance")) {
+        dcvs_mode      = QNN_HTP_POWERMODE_PERF;
+        sleep_disable  = 0u;
+        sleep_lat_us   = 100u;
+        rpc_poll_us    = 1000u;
+        min_corner     = QNN_HTP_VCORNER_NOM;
+        tgt_corner     = QNN_HTP_VCORNER_TURBO;
+        max_corner     = QNN_HTP_VCORNER_MAX;
+        hmx_min        = QNN_HTP_EXP_VCORNER_NOM;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_TUR;
+        hmx_max        = QNN_HTP_EXP_VCORNER_MAX;
+        hmx_timeout_us = 2000u;
     } else if (!strcmp(eff_mode, "turbo")) {
         dcvs_mode      = QNN_HTP_POWERMODE_PERF;
         sleep_disable  = 0u;
@@ -757,6 +782,28 @@ static int apply_power_profile(qnn_rt *rt, const char *mode) {
             eff_mode, sleep_disable, sleep_lat_us, rpc_poll_us, hmx_timeout_us, applied_hmx_to,
             min_corner, tgt_corner, max_corner, hmx_min, hmx_tgt, hmx_max);
     return 0;
+}
+
+static int apply_power_profile(qnn_rt *rt, const char *mode) {
+    const char *want = (mode && *mode) ? mode : "burst";
+    if (!strcmp(want, "burst")) {
+        static const char *const k_chain[] = {
+            "burst", "sustained_high_performance", "high_performance", "balanced"
+        };
+        static int logged_active = 0;
+        for (size_t i = 0; i < sizeof(k_chain) / sizeof(k_chain[0]); i++) {
+            if (apply_power_profile_once(rt, k_chain[i]) == 0) {
+                if (!logged_active) {
+                    logged_active = 1;
+                    F4_LOGW("HTP power profile active='%s' (requested='%s')", k_chain[i], want);
+                }
+                return 0;
+            }
+            F4_LOGW("HTP power profile '%s' rejected; trying fallback", k_chain[i]);
+        }
+        return -1;
+    }
+    return apply_power_profile_once(rt, want);
 }
 
 int wl_fsr4_qnn_set_power_mode(const char *power_mode) {
@@ -933,7 +980,7 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
     }
     memset(&g_rt, 0, sizeof g_rt);
     g_rt.dline = query_dcache_line();
-    snprintf(g_rt.power_mode, sizeof g_rt.power_mode, "%s", (power_mode && *power_mode) ? power_mode : "balanced");
+    snprintf(g_rt.power_mode, sizeof g_rt.power_mode, "%s", (power_mode && *power_mode) ? power_mode : "burst");
 
     ensure_adsp_path(fsr4_dir);
     {

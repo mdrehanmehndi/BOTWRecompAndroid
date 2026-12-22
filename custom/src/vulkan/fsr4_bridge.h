@@ -98,6 +98,7 @@ float fsr4_bridge_color_box_reactive(const float curr_3x3[9][3], const float pre
 
 // Runtime queries (cheap, zero-overhead when disabled)
 bool  fsr4_bridge_is_enabled(void);
+bool  fsr4_bridge_temporal_upscaler_active(void);
 bool  fsr4_bridge_jitter_active(void);
 bool  fsr4_bridge_bypass_fxaa(void);
 float fsr4_bridge_active_mip_lod_bias(void);

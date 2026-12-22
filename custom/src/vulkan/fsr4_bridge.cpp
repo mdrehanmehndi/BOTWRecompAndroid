@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define FSR4_BRIDGE_VULKAN 1
 
@@ -538,6 +539,11 @@ bool fsr4_bridge_match_and_jitter_mat4(const float mat[16], const double canon_p
 
 bool fsr4_bridge_is_enabled(void) {
     return custom_settings_get()->fsr4_bridge_enable;
+}
+
+bool fsr4_bridge_temporal_upscaler_active(void) {
+    const CustomSettings *cs = custom_settings_get();
+    return cs->fsr4_bridge_enable && cs->fsr4_upscaler_mode != FSR4_UPSCALER_OFF;
 }
 
 bool fsr4_bridge_jitter_active(void) {
@@ -1431,6 +1437,28 @@ static void lock_frame_cam_from_ring(uint64_t render_frame) {
     }
 }
 
+static uint64_t bridge_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static void br_img_bar(VkCommandBuffer cb, VkImage img, VkImageAspectFlags asp,
+                       VkPipelineStageFlags src_s, VkPipelineStageFlags dst_s,
+                       VkAccessFlags src_a, VkAccessFlags dst_a) {
+    VkImageMemoryBarrier b = {};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask = src_a;
+    b.dstAccessMask = dst_a;
+    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {asp, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cb, src_s, dst_s, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
 void fsr4_bridge_on_depth_clear(VkCommandBuffer cb, NvnTexture *depth) {
     if (!fsr4_bridge_is_enabled() || !depth || !g_br.has_canonical_pass) return;
     if (depth != g_br.canonical_depth) return;
@@ -1439,14 +1467,22 @@ void fsr4_bridge_on_depth_clear(VkCommandBuffer cb, NvnTexture *depth) {
     if (!db || !db->image || !(db->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
     if (!ensure_depth_snap(db->width, db->height, db->format, db->aspect, cb)) return;
 
-    vk_full_barrier(cb);
+    br_img_bar(cb, db->image, VK_IMAGE_ASPECT_DEPTH_BIT,
+               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+               VK_ACCESS_TRANSFER_READ_BIT);
     VkImageCopy region = {};
     region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     region.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
     region.extent = {db->width, db->height, 1};
     vkCmdCopyImage(cb, db->image, VK_IMAGE_LAYOUT_GENERAL,
                    g_br.depth_snap_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-    vk_full_barrier(cb);
+    br_img_bar(cb, g_br.depth_snap_img.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+               VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_ACCESS_SHADER_READ_BIT);
     g_br.depth_snap_valid = true;
     g_br.depth_snap_frame = g_br.pass_frame;
 }
@@ -1844,8 +1880,32 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                               : ccol_v;
     if (!depth_v || !mv_v || !react_v || !ccol_v || !pcol_v) return false;
 
+    uint64_t t_br0_us = bridge_now_us();
     bool has_prev_col = pcol_ok && g_br.prev_color_valid && !do_reset;
-    vk_full_barrier(cb);
+    {
+        VkImageMemoryBarrier bs[3] = {};
+        bs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bs[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        bs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[0].image = color_b->image;
+        bs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        bs[1] = bs[0];
+        bs[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        bs[1].image = depth_b->image;
+        bs[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        bs[2] = bs[0];
+        bs[2].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        bs[2].image = pcol_ok ? g_br.prev_color_img.image : color_b->image;
+        uint32_t nb = (pcol_ok && has_prev_col) ? 3u : 2u;
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, nb, bs);
+    }
 
     BridgeUboData ubo = {};
     for (int i = 0; i < 16; i++) ubo.curr_to_prev[i] = (float)curr_to_prev[i];
@@ -1887,7 +1947,9 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
 
     // Snapshot active pre-HUD RS_SCENE color into prev_color_img for next frame's 3x3 color-box reactive check.
     if (pcol_ok) {
-        vk_full_barrier(cb);
+        br_img_bar(cb, g_br.prev_color_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         VkImageCopy creg = {};
         creg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         creg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1926,6 +1988,7 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                 if (out_override_img) *out_override_img = n_tex;
                 if (out_override_view) *out_override_view = n_view;
                 fsr4_bridge_compute_override_scale(nw, nh, color_tex->width, color_tex->height, out_sx, out_sy);
+                fsr4npu_runner_note_bridge_cpu_us(bridge_now_us() - t_br0_us, true);
                 return true;
             }
             // Safe fallback to SGSR 2 (GPU) if FSR 4.1.2 Lite NPU is unavailable or warming up
@@ -1954,7 +2017,22 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
             if (tw < 16u) tw = rw;
             if (th < 16u) th = rh;
 
-            vk_full_barrier(cb);
+            {
+                VkImageMemoryBarrier mvs[2] = {};
+                mvs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                mvs[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                mvs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                mvs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                mvs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                mvs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                mvs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                mvs[0].image = g_br.mv_img.image;
+                mvs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                mvs[1] = mvs[0];
+                mvs[1].image = g_br.reactive_img.image;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, mvs);
+            }
             Sgsr2FrameParams sp = {};
             sp.cb = cb;
             sp.color_img = color_b;
@@ -1981,11 +2059,25 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
                 return true;
             }
         }
-        vk_full_barrier(cb);
         return false;
     }
 
-    vk_full_barrier(cb);
+    {
+        VkImageMemoryBarrier mvs[2] = {};
+        mvs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        mvs[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mvs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        mvs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        mvs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        mvs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        mvs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        mvs[0].image = g_br.mv_img.image;
+        mvs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        mvs[1] = mvs[0];
+        mvs[1].image = g_br.reactive_img.image;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, mvs);
+    }
     VkImageView col_v = get_view_2d(color_b, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageView out_v = get_view_2d(&g_br.debug_img, VK_IMAGE_ASPECT_COLOR_BIT);
     if (!col_v || !out_v) return false;
@@ -2024,7 +2116,9 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_br.dbg_pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_br.dbg_pl, 0, 1, &dbg_ds, 0, nullptr);
     vkCmdDispatch(cb, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
-    vk_full_barrier(cb);
+    br_img_bar(cb, g_br.debug_img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
     if (out_override_img) *out_override_img = &g_br.debug_img;
     if (out_override_view) *out_override_view = out_v;

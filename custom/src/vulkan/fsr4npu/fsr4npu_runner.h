@@ -39,6 +39,7 @@ bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
 
 void fsr4npu_runner_on_reset(void);
 void fsr4npu_runner_on_resize(void);
+void fsr4npu_runner_note_bridge_cpu_us(uint64_t bridge_cpu_us, bool sgsr1_bypass);
 
 #ifdef __cplusplus
 }

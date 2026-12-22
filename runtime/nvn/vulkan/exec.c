@@ -11774,9 +11774,12 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                 scene_up.sx = ov_sx;
                 scene_up.sy = ov_sy;
                 scene_up.read_only = fsr4_bridge_output_is_readonly();
+                return; // auto-bypasses stock SGSR 1 / FSR 1 when FSR 4 or SGSR 2 is active
+            }
+            if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1) ||
+                fsr4_bridge_temporal_upscaler_active()) {
                 return;
             }
-            if (!on || (mode != UPSCALE_FSR1 && mode != UPSCALE_SGSR1)) return;
         }
         if (ow <= b->width + 1 && oh <= b->height + 1) return;  // (at its size in the final image already)
         VkFormatProperties fp;

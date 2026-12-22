@@ -59,12 +59,25 @@ struct RunnerState {
     VkImageLayout out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     bool logged_init = false;
-    bool logged_active = false;
+    bool logged_active_gpu = false;
+    bool logged_active_npu = false;
     bool logged_fallback = false;
     bool logged_npu_ready = false;
     uint64_t t_init_start_ns = 0;
     uint32_t init_ms = 0;
     char last_fallback[160] = {};
+
+    // One-shot microsecond profiler (logs once after 60 frames on NPU_v75, or 60 frames stuck on GPU_DP4a)
+    bool perf_logged_npu = false;
+    bool perf_logged_gpu = false;
+    uint32_t perf_frames = 0;
+    int perf_last_backend = -1; // 0=GPU_DP4a, 1=NPU_v75
+    uint64_t perf_htp_us = 0;
+    uint64_t perf_gpu_us = 0;
+    uint64_t perf_disp_cpu_us = 0;
+    uint64_t perf_bridge_cpu_us = 0;
+    uint64_t perf_npu_wait_us = 0;
+    bool perf_sgsr1_bypass = false;
 };
 
 static RunnerState g_r;
@@ -309,7 +322,7 @@ static bool ensure_ready(void) {
     fill_dispatch(&g_r.disp);
     uint64_t t0 = now_ns();
     g_r.t_init_start_ns = t0;
-    g_r.lite = wl_fsr412_lite_create(&g_r.disp, g_r.asset_dir, "balanced");
+    g_r.lite = wl_fsr412_lite_create(&g_r.disp, g_r.asset_dir, "burst");
     g_r.init_ms = (uint32_t)((now_ns() - t0) / 1000000ull);
     if (!g_r.lite || !wl_fsr412_lite_is_gpu_ready(g_r.lite)) {
         const char *why = g_r.lite ? wl_fsr412_lite_fail_reason(g_r.lite) : "create_failed";
@@ -347,9 +360,16 @@ static void destroy_all(void) {
     g_r.smp_nearest = VK_NULL_HANDLE;
     g_r.state = 0;
     g_r.logged_init = false;
-    g_r.logged_active = false;
+    g_r.logged_active_gpu = false;
+    g_r.logged_active_npu = false;
     g_r.logged_fallback = false;
     g_r.logged_npu_ready = false;
+    g_r.perf_logged_npu = false;
+    g_r.perf_logged_gpu = false;
+    g_r.perf_frames = 0;
+    g_r.perf_last_backend = -1;
+    g_r.perf_htp_us = g_r.perf_gpu_us = g_r.perf_disp_cpu_us = g_r.perf_bridge_cpu_us = g_r.perf_npu_wait_us = 0;
+    g_r.perf_sgsr1_bypass = false;
 }
 
 } // namespace
@@ -360,6 +380,11 @@ extern "C" void fsr4npu_runner_on_reset(void) {
 
 extern "C" void fsr4npu_runner_on_resize(void) {
     if (g_r.lite) wl_fsr412_lite_reset(g_r.lite);
+}
+
+extern "C" void fsr4npu_runner_note_bridge_cpu_us(uint64_t bridge_cpu_us, bool sgsr1_bypass) {
+    g_r.perf_bridge_cpu_us += bridge_cpu_us;
+    g_r.perf_sgsr1_bypass = sgsr1_bypass;
 }
 
 extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
@@ -416,6 +441,7 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
         return false;
     }
 
+    uint64_t t_disp0 = now_ns();
     // Convert RS_SCENE color (e.g. A2B10G10R10_UNORM_PACK32, color_fmt=64) -> RGBA16F
     VkDescriptorSet ds_in = vk_alloc_set(g_r.in_dsl);
     VkDescriptorImageInfo ii_s = {g_r.smp_nearest, v_src, VK_IMAGE_LAYOUT_GENERAL};
@@ -425,13 +451,45 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
     ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_in, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &ii_d, nullptr, nullptr};
     vkUpdateDescriptorSets(g_vk.dev, 2, ws, 0, nullptr);
 
+    // Targeted image barriers (zero vk_full_barrier stalls)
+    {
+        VkImageMemoryBarrier bs[2] = {};
+        bs[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bs[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        bs[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[0].image = p->color_img->image;
+        bs[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        bs[1] = bs[0];
+        bs[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bs[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        bs[1].image = g_r.in_img.image;
+        vkCmdPipelineBarrier(cb,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, bs);
+    }
     uint32_t pc[3] = {rw, rh, 0u};
-    vk_full_barrier(cb);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_r.in_pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_r.in_pl, 0, 1, &ds_in, 0, nullptr);
     vkCmdPushConstants(cb, g_r.in_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
     vkCmdDispatch(cb, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
-    vk_full_barrier(cb);
+    {
+        VkImageMemoryBarrier b = {};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = g_r.in_img.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
 
     const bool is_hdr = is_hdr_float_fmt(p->color_img->format);
     WlFsr4FrameDesc fd = {};
@@ -494,13 +552,45 @@ extern "C" bool fsr4npu_runner_dispatch(const Fsr4NpuFrameParams *p,
                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     g_r.out_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    if (!g_r.logged_active || (used_npu && g_r.logged_fallback)) {
-        g_r.logged_active = true;
-        LOG("[fsr4-npu] active: %ux%u -> %ux%u backend=%s hdr=%d color_fmt=%d htp_us=%u gpu_us=%u npu_state=%s direct_out=1 layout=SHADER_READ_ONLY_OPTIMAL\n",
+    if (used_npu ? !g_r.logged_active_npu : !g_r.logged_active_gpu) {
+        if (used_npu) g_r.logged_active_npu = true;
+        else g_r.logged_active_gpu = true;
+        LOG("[fsr4-npu] active: %ux%u -> %ux%u backend=%s power=%s hdr=%d color_fmt=%d htp_us=%u gpu_us=%u npu_state=%s direct_out=1 layout=SHADER_READ_ONLY_OPTIMAL\n",
             rw, rh, F4_OUT_W, F4_OUT_H, used_npu ? "NPU_v75" : "GPU_DP4a",
+            wl_fsr412_lite_power_mode(g_r.lite),
             is_hdr ? 1 : 0, (int)p->color_img->format, htp_us, gpu_us,
             wl_fsr412_lite_npu_state(g_r.lite));
         fflush(stderr);
+    }
+
+    uint64_t disp_cpu_us = (now_ns() - t_disp0) / 1000ull;
+    int cur_be = used_npu ? 1 : 0;
+    if (cur_be != g_r.perf_last_backend) {
+        g_r.perf_last_backend = cur_be;
+        g_r.perf_frames = 0;
+        g_r.perf_htp_us = g_r.perf_gpu_us = g_r.perf_disp_cpu_us = g_r.perf_bridge_cpu_us = g_r.perf_npu_wait_us = 0;
+    }
+    if ((used_npu && !g_r.perf_logged_npu) || (!used_npu && !g_r.perf_logged_gpu)) {
+        g_r.perf_frames++;
+        g_r.perf_htp_us += htp_us;
+        g_r.perf_gpu_us += gpu_us;
+        g_r.perf_disp_cpu_us += disp_cpu_us;
+        g_r.perf_npu_wait_us += wl_fsr412_lite_last_wait_us(g_r.lite);
+        if (g_r.perf_frames >= 60u) {
+            if (used_npu) g_r.perf_logged_npu = true;
+            else g_r.perf_logged_gpu = true;
+            LOG("[fsr4-npu-perf] backend=%s power=%s frames=60 avg_htp_us=%llu avg_gpu_us=%llu avg_dispatch_cpu_us=%llu avg_bridge_cpu_us=%llu avg_npu_wait_us=%llu avg_fence_wait_us=0 exec_errs=%llu sgsr1_bypass=%d\n",
+                used_npu ? "NPU_v75" : "GPU_DP4a",
+                wl_fsr412_lite_power_mode(g_r.lite),
+                (unsigned long long)(g_r.perf_htp_us / 60u),
+                (unsigned long long)(g_r.perf_gpu_us / 60u),
+                (unsigned long long)(g_r.perf_disp_cpu_us / 60u),
+                (unsigned long long)(g_r.perf_bridge_cpu_us / 60u),
+                (unsigned long long)(g_r.perf_npu_wait_us / 60u),
+                (unsigned long long)wl_fsr412_lite_exec_errs(g_r.lite),
+                g_r.perf_sgsr1_bypass ? 1 : 0);
+            fflush(stderr);
+        }
     }
 
     if (out_tex) *out_tex = &g_r.out_img;
