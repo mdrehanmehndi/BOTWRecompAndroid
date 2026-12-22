@@ -307,6 +307,47 @@ bool fsr4_bridge_extract_gpu_proj_zf(const float mat[16], int kind, bool col_maj
     return true;
 }
 
+static float smoothstep_f(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void compress_rgb_reinhard_max(const float in_rgb[3], float out_rgb[3]) {
+    float r = fmaxf(0.0f, fminf(64000.0f, in_rgb[0]));
+    float g = fmaxf(0.0f, fminf(64000.0f, in_rgb[1]));
+    float b = fmaxf(0.0f, fminf(64000.0f, in_rgb[2]));
+    float m = fmaxf(r, fmaxf(g, b));
+    float inv = 1.0f / (1.0f + m);
+    out_rgb[0] = r * inv;
+    out_rgb[1] = g * inv;
+    out_rgb[2] = b * inv;
+}
+
+float fsr4_bridge_color_box_reactive(const float curr_3x3[9][3], const float prev_rgb[3]) {
+    float min3[3] = {1e9f, 1e9f, 1e9f};
+    float max3[3] = {-1e9f, -1e9f, -1e9f};
+    for (int i = 0; i < 9; i++) {
+        float c[3];
+        compress_rgb_reinhard_max(curr_3x3[i], c);
+        for (int ch = 0; ch < 3; ch++) {
+            if (c[ch] < min3[ch]) min3[ch] = c[ch];
+            if (c[ch] > max3[ch]) max3[ch] = c[ch];
+        }
+    }
+    float p[3];
+    compress_rgb_reinhard_max(prev_rgb, p);
+    float d2 = 0.0f;
+    for (int ch = 0; ch < 3; ch++) {
+        float lo = min3[ch] - p[ch];
+        float hi = p[ch] - max3[ch];
+        float o = fmaxf(fmaxf(lo, hi), 0.0f);
+        d2 += o * o;
+    }
+    return smoothstep_f(0.04f, 0.16f, sqrtf(d2));
+}
+
 bool fsr4_bridge_compose_curr_to_prev(const double view_prev[16], const double proj_prev[16],
                                       const double view_curr[16], const double proj_curr[16],
                                       double out_curr_to_prev[16]) {
@@ -721,11 +762,22 @@ layout(std140, set = 0, binding = 3) uniform BridgeParams {
     vec2  depthAllocSize;
     vec2  uvScale;
     vec2  invRenderSize;
+    vec2  colorAllocSize;
+    vec2  pad1;
     float nearZ;
     float farZ;
-    uint  flags;      // bit0: reset, bit1: reversed_z, bit2: upside_down, bit3: ndc_y_up
+    uint  flags;      // bit0: reset, bit1: reversed_z, bit2: upside_down, bit3: ndc_y_up, bit4: has_prev_color
     uint  pad0;
 } p;
+
+layout(set = 0, binding = 4) uniform sampler2D uCurrColor;
+layout(set = 0, binding = 5) uniform sampler2D uPrevColor;
+
+vec3 compressColor(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(64000.0));
+    float m = max(c.r, max(c.g, c.b));
+    return c / (1.0 + m);
+}
 
 float sampleRawDepth(ivec2 px, ivec2 maxPx) {
     return texelFetch(uDepth, clamp(px, ivec2(0), maxPx), 0).r;
@@ -781,6 +833,41 @@ void main() {
             if (!any(isnan(velUv)) && !any(isinf(velUv)) && all(lessThan(abs(velUv), vec2(4.0)))) {
                 mvPx = velUv * p.renderSize;
             }
+        }
+    }
+
+    if ((p.flags & 1u) == 0u && (p.flags & 16u) != 0u && !isSky) {
+        vec2 currUv = (vec2(gid) + 0.5) * p.invRenderSize;
+        vec2 prevUv = currUv + mvPx * p.invRenderSize;
+        if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
+            ivec2 cMax = max(ivec2(p.colorAllocSize) - ivec2(1), ivec2(0));
+            ivec2 rMax = max(ivec2(rw - 1, rh - 1), ivec2(0));
+            ivec2 cLim = min(cMax, rMax);
+            vec3 min3 = vec3(1e9);
+            vec3 max3 = vec3(-1e9);
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    ivec2 sp = clamp(gid + ivec2(dx, dy), ivec2(0), cLim);
+                    vec3 cc = compressColor(texelFetch(uCurrColor, sp, 0).rgb);
+                    min3 = min(min3, cc);
+                    max3 = max(max3, cc);
+                }
+            }
+            vec3 prevC = compressColor(textureLod(uPrevColor, prevUv, 0.0).rgb);
+            vec3 outV = max(max(min3 - prevC, prevC - max3), vec3(0.0));
+            float boxDist = length(outV);
+            vec2 du = vec2(p.invRenderSize.x, 0.0);
+            vec2 dv = vec2(0.0, p.invRenderSize.y);
+            vec3 pL = compressColor(textureLod(uPrevColor, clamp(prevUv - du, vec2(0.0), vec2(1.0)), 0.0).rgb);
+            vec3 pR = compressColor(textureLod(uPrevColor, clamp(prevUv + du, vec2(0.0), vec2(1.0)), 0.0).rgb);
+            vec3 pU = compressColor(textureLod(uPrevColor, clamp(prevUv - dv, vec2(0.0), vec2(1.0)), 0.0).rgb);
+            vec3 pD = compressColor(textureLod(uPrevColor, clamp(prevUv + dv, vec2(0.0), vec2(1.0)), 0.0).rgb);
+            float dN = max(max(length(max(max(min3 - pL, pL - max3), vec3(0.0))),
+                               length(max(max(min3 - pR, pR - max3), vec3(0.0)))),
+                           max(length(max(max(min3 - pU, pU - max3), vec3(0.0))),
+                               length(max(max(min3 - pD, pD - max3), vec3(0.0)))));
+            float dynReact = max(smoothstep(0.04, 0.16, boxDist), 0.75 * smoothstep(0.08, 0.20, dN));
+            reactive = max(reactive, dynReact);
         }
     }
 
@@ -889,6 +976,8 @@ struct BridgeUboData {
     float depth_alloc_size[2];
     float uv_scale[2];
     float inv_render_size[2];
+    float color_alloc_size[2];
+    float pad1[2];
     float near_z;
     float far_z;
     uint32_t flags;
@@ -978,6 +1067,9 @@ struct BridgeState {
     };
     JitterHint  jitter_hints[4];
     uint64_t    jitter_hint_clock = 0;
+    uint64_t    last_hint_match_frame = ~0ull;
+    bool        jit_perf_logged = false;
+    uint32_t    jit_perf_frames = 0;
     bool        prev_depth_reversed = false;
     bool        has_prev_depth_rev = false;
 
@@ -991,6 +1083,10 @@ struct BridgeState {
     TexBackend  reactive_img;
     TexBackend  debug_img;
     TexBackend  depth_snap_img;
+    TexBackend  prev_color_img;
+    bool        prev_color_valid = false;
+    uint32_t    pcol_w = 0, pcol_h = 0;
+    VkFormat    pcol_fmt = VK_FORMAT_UNDEFINED;
     uint32_t    res_w = 0, res_h = 0;
     uint32_t    dsnap_w = 0, dsnap_h = 0;
     VkFormat    dsnap_fmt = VK_FORMAT_UNDEFINED;
@@ -1022,6 +1118,10 @@ static void drop_images(void) {
     drop_tex(&g_br.reactive_img);
     drop_tex(&g_br.debug_img);
     drop_tex(&g_br.depth_snap_img);
+    drop_tex(&g_br.prev_color_img);
+    g_br.prev_color_valid = false;
+    g_br.pcol_w = g_br.pcol_h = 0;
+    g_br.pcol_fmt = VK_FORMAT_UNDEFINED;
     g_br.res_w = g_br.res_h = 0;
     g_br.dsnap_w = g_br.dsnap_h = 0;
     g_br.dsnap_fmt = VK_FORMAT_UNDEFINED;
@@ -1096,6 +1196,9 @@ RT_ON_RESET(fsr4_bridge_reset) {
     g_br.last_enabled = false;
     for (int i = 0; i < 4; i++) g_br.jitter_hints[i] = {};
     g_br.jitter_hint_clock = 0;
+    g_br.last_hint_match_frame = ~0ull;
+    g_br.jit_perf_logged = false;
+    g_br.jit_perf_frames = 0;
     g_br.has_prev_depth_rev = false;
     pthread_mutex_lock(&g_ring_mu);
     g_guest_frame_seq = 1;
@@ -1165,6 +1268,40 @@ static bool ensure_depth_snap(uint32_t w, uint32_t h, VkFormat fmt, VkImageAspec
     return true;
 }
 
+static bool ensure_prev_color(uint32_t w, uint32_t h, VkFormat fmt, VkCommandBuffer cb) {
+    if (g_br.prev_color_img.image && g_br.pcol_w == w && g_br.pcol_h == h && g_br.pcol_fmt == fmt) {
+        return true;
+    }
+    drop_tex(&g_br.prev_color_img);
+    g_br.prev_color_valid = false;
+    VkImageCreateInfo ci = {};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ai = {};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &g_br.prev_color_img.image, &g_br.prev_color_img.mem, nullptr) != VK_SUCCESS) {
+        memset(&g_br.prev_color_img, 0, sizeof g_br.prev_color_img);
+        g_br.pcol_w = g_br.pcol_h = 0;
+        g_br.pcol_fmt = VK_FORMAT_UNDEFINED;
+        return false;
+    }
+    g_br.prev_color_img.format = fmt;
+    g_br.prev_color_img.width = w; g_br.prev_color_img.height = h;
+    g_br.prev_color_img.depth = 1; g_br.prev_color_img.layers = 1; g_br.prev_color_img.levels = 1;
+    g_br.prev_color_img.samples = 1; g_br.prev_color_img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    g_br.prev_color_img.base_type = VK_IMAGE_VIEW_TYPE_2D;
+    vk_image_init_layout(cb, g_br.prev_color_img.image, VK_IMAGE_ASPECT_COLOR_BIT);
+    g_br.pcol_w = w; g_br.pcol_h = h; g_br.pcol_fmt = fmt;
+    return true;
+}
+
 static bool ensure_images(uint32_t w, uint32_t h, VkCommandBuffer cb) {
     if (g_br.mv_img.image && g_br.reactive_img.image && g_br.debug_img.image &&
         g_br.res_w == w && g_br.res_h == h) {
@@ -1229,11 +1366,13 @@ static bool make_compute_pipe(const char *glsl, const char *name,
 static bool ensure_pipelines(void) {
     if (g_br.mv_pipe && g_br.dbg_pipe) return true;
     if (g_br.pipes_failed) return false;
-    static const VkDescriptorSetLayoutBinding mv_b[4] = {
+    static const VkDescriptorSetLayoutBinding mv_b[6] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     static const VkDescriptorSetLayoutBinding dbg_b[6] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1243,7 +1382,7 @@ static bool ensure_pipelines(void) {
         {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
-    if (!make_compute_pipe(k_mv_reconstruct_glsl, "fsr4_mv_reconstruct.comp", mv_b, 4,
+    if (!make_compute_pipe(k_mv_reconstruct_glsl, "fsr4_mv_reconstruct.comp", mv_b, 6,
                            &g_br.mv_dsl, &g_br.mv_pl, &g_br.mv_pipe) ||
         !make_compute_pipe(k_debug_view_glsl, "fsr4_debug_view.comp", dbg_b, 6,
                            &g_br.dbg_dsl, &g_br.dbg_pl, &g_br.dbg_pipe)) {
@@ -1314,6 +1453,21 @@ void fsr4_bridge_on_depth_clear(VkCommandBuffer cb, NvnTexture *depth) {
 
 void fsr4_bridge_set_depth_mode(bool depth_minus_one) {
     g_br.depth_minus_one = depth_minus_one;
+}
+
+bool fsr4_bridge_is_canonical_depth(const NvnTexture *depth) {
+    return g_br.has_canonical_pass && depth != nullptr && depth == g_br.canonical_depth;
+}
+
+void fsr4_bridge_log_jit_perf(uint64_t ubo_calls, uint64_t ubo_matches, uint64_t transient_copies,
+                              uint64_t bytes_copied, uint64_t misses, uint64_t distinct_matched) {
+    if (g_br.jit_perf_logged || !settled_gameplay_now() || !fsr4_bridge_jitter_active()) return;
+    if (++g_br.jit_perf_frames < 60) return;
+    g_br.jit_perf_logged = true;
+    LOG("[fsr4-jit-perf] method=ubo_idx0_canon_dedupe ubo_calls=%llu ubo_matches=%llu transient_copies=%llu bytes_copied=%llu misses=%llu distinct_matched=%llu\n",
+        (unsigned long long)ubo_calls, (unsigned long long)ubo_matches,
+        (unsigned long long)transient_copies, (unsigned long long)bytes_copied,
+        (unsigned long long)misses, (unsigned long long)distinct_matched);
 }
 
 void fsr4_bridge_note_scene_pass(NvnTexture *color0, int ncolor, NvnTexture *depth,
@@ -1502,6 +1656,7 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
             if (fsr4_bridge_match_and_jitter_mat4(m, g_br.proj_curr, g_br.vp_curr,
                                                   jx_ndc, jy_ndc, true, dst_patched, &kind, &col_major)) {
                 h.last_hit = ++g_br.jitter_hint_clock;
+                g_br.last_hint_match_frame = render_frame;
                 note_matched_gpu_matrix(slot_idx, h.off, size_bytes, m, kind, col_major, render_frame);
                 if (!do_jitter) return false;
                 *out_byte_off = h.off;
@@ -1512,6 +1667,14 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
     }
     // Once slot=0 (or any canonical slot) is known, immediately skip unrelated slots (idx >= 1).
     if (any_hint_valid && !slot_matches_any) return false;
+    // Also skip the expensive 256-float linear scan on unrelated actor UBO sizes when a verified
+    // camera block size matched recently (re-enables automatically if >1 frame passes without a hit).
+    if (any_hint_valid && g_br.last_hint_match_frame != ~0ull &&
+        render_frame >= g_br.last_hint_match_frame &&
+        (render_frame - g_br.last_hint_match_frame) <= 1u &&
+        size_bytes != 0x100u && size_bytes != 0x200u) {
+        return false;
+    }
 
     uint64_t nfloats = (size_bytes > 0x1000 ? 0x1000 : size_bytes) / 4;
     // Surgical numerical match ONLY (never blind heuristic patching!)
@@ -1525,6 +1688,7 @@ bool fsr4_bridge_maybe_patch_gbuf_ubo(int slot_idx, const float *ubo_f, uint64_t
                                               dst_patched, &kind, &col_major)) {
             uint32_t byte_off = (uint32_t)(k * 4);
             record_jitter_hint(slot_idx, byte_off, size_bytes);
+            g_br.last_hint_match_frame = render_frame;
             note_matched_gpu_matrix(slot_idx, byte_off, size_bytes, m, kind, col_major, render_frame);
             if (!g_br.jitter_diag_done && settled_gameplay_now() && g_br.jitter_diag_lines < 6) {
                 LOG("[fsr4-jitter-diag] MATCH slot=%d size=0x%llx off=+0x%x kind=%s layout=%s\n",
@@ -1669,12 +1833,18 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     }
 
     if (!ensure_pipelines() || !ensure_images(rw, rh, cb)) return false;
+    bool pcol_ok = ensure_prev_color(rw, rh, color_b->format, cb);
 
     VkImageView depth_v = get_view_2d(depth_b, VK_IMAGE_ASPECT_DEPTH_BIT);
     VkImageView mv_v    = get_view_2d(&g_br.mv_img, VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageView react_v = get_view_2d(&g_br.reactive_img, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (!depth_v || !mv_v || !react_v) return false;
+    VkImageView ccol_v  = get_view_2d(color_b, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView pcol_v  = (pcol_ok && g_br.prev_color_valid && g_br.prev_color_img.image)
+                              ? get_view_2d(&g_br.prev_color_img, VK_IMAGE_ASPECT_COLOR_BIT)
+                              : ccol_v;
+    if (!depth_v || !mv_v || !react_v || !ccol_v || !pcol_v) return false;
 
+    bool has_prev_col = pcol_ok && g_br.prev_color_valid && !do_reset;
     vk_full_barrier(cb);
 
     BridgeUboData ubo = {};
@@ -1687,26 +1857,45 @@ bool fsr4_bridge_on_scene_composite(VkCommandBuffer cb, NvnTexture *color_tex,
     ubo.uv_scale[1] = (float)depth_b->height / fmaxf((float)color_b->height, 1.0f);
     ubo.inv_render_size[0] = 1.0f / (float)rw;
     ubo.inv_render_size[1] = 1.0f / (float)rh;
+    ubo.color_alloc_size[0] = (float)color_b->width;
+    ubo.color_alloc_size[1] = (float)color_b->height;
     ubo.near_z = g_br.near_z;
     ubo.far_z = g_br.far_z;
-    ubo.flags = (do_reset ? 1u : 0u) | (g_br.depth_reversed ? 2u : 0u) | 8u;  // bit3: ndc_y_up
+    ubo.flags = (do_reset ? 1u : 0u) | (g_br.depth_reversed ? 2u : 0u) | 8u |
+                (has_prev_col ? 16u : 0u);  // bit3: ndc_y_up, bit4: has_prev_color
 
     VkSpan us = vk_transient_copy(&ubo, sizeof ubo, 256);
     VkDescriptorSet mv_ds = vk_alloc_set(g_br.mv_dsl);
     VkDescriptorImageInfo ii_d = {vk_default_sampler(false), depth_v, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo ii_m = {VK_NULL_HANDLE, mv_v, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo ii_r = {VK_NULL_HANDLE, react_v, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo ii_cc = {vk_default_sampler(false), ccol_v, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo ii_pc = {vk_default_sampler(true), pcol_v, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorBufferInfo bi_u = {us.buf, us.off, sizeof ubo};
-    VkWriteDescriptorSet ws[4] = {};
+    VkWriteDescriptorSet ws[6] = {};
     ws[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii_d, nullptr, nullptr};
     ws[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii_m, nullptr, nullptr};
     ws[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii_r, nullptr, nullptr};
     ws[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_ds, 3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi_u, nullptr};
-    vkUpdateDescriptorSets(g_vk.dev, 4, ws, 0, nullptr);
+    ws[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii_cc, nullptr, nullptr};
+    ws[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, mv_ds, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii_pc, nullptr, nullptr};
+    vkUpdateDescriptorSets(g_vk.dev, 6, ws, 0, nullptr);
 
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_br.mv_pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_br.mv_pl, 0, 1, &mv_ds, 0, nullptr);
     vkCmdDispatch(cb, (rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
+
+    // Snapshot active pre-HUD RS_SCENE color into prev_color_img for next frame's 3x3 color-box reactive check.
+    if (pcol_ok) {
+        vk_full_barrier(cb);
+        VkImageCopy creg = {};
+        creg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        creg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        creg.extent = {rw, rh, 1};
+        vkCmdCopyImage(cb, color_b->image, VK_IMAGE_LAYOUT_GENERAL,
+                       g_br.prev_color_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &creg);
+        g_br.prev_color_valid = true;
+    }
 
     g_br.out_is_readonly = false;
     int dbg_mode = custom_settings_get()->fsr4_debug_view;

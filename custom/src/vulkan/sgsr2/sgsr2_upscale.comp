@@ -269,7 +269,8 @@ void main() {
     float basealpha = baseupdate;
 
     const float EPSILON = 1.192e-07;
-    float boxscale = max(depthfactor, clamp(motion_viewport_len * 0.05, 0.0, 1.0));
+    float react_tight = smoothstep(0.35, 0.85, alphamask);
+    float boxscale = max(max(depthfactor, clamp(motion_viewport_len * 0.05, 0.0, 1.0)), react_tight);
     float boxsize = mix(scalefactor, 1.0, boxscale);
     vec3 sboxvar = rectboxvar * boxsize;
     vec3 boxmin = rectboxcenter - sboxvar;
@@ -285,7 +286,8 @@ void main() {
     basealpha = mix(basemin, basealpha, clamp(lerpcontribution, 0.0, 1.0));
 
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
-    float alpha = clamp(Upsampledcw.w / alphasum + resetF + (offscreen ? 1.0 : 0.0), 0.0, 1.0);
+    float dyn_reject = smoothstep(0.50, 0.90, alphamask);
+    float alpha = clamp(max(Upsampledcw.w / alphasum, dyn_reject) + resetF + (offscreen ? 1.0 : 0.0), 0.0, 1.0);
     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
 
     imageStore(HistoryOutput, gid, vec4(Upsampledcw.xyz, Wfactor));

@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,59 +178,121 @@ static void ensure_adsp_path(const char *fsr4_dir) {
     setenv("ADSP_LIBRARY_PATH", next, 1);
 }
 
-typedef struct android_namespace_t *(*pfn_get_exported_ns)(const char *name);
+// Reuse the repo's already-linked adrenotools/liblinkernsbypass.a (proven on this Android 16 tablet
+// for Turnip v27) to bypass clns-9 and load libcdsprpc.so + libQnnHtpV75Stub.so + libQnnHtp.so
+// in one namespace with permitted paths covering /vendor/lib64, nativeLibraryDir, and fsr4_dir.
+enum {
+    LNB_NS_TYPE_REGULAR  = 0,
+    LNB_NS_TYPE_ISOLATED = 1,
+    LNB_NS_TYPE_SHARED   = 2,
+};
+typedef struct android_namespace_t *(*lnb_get_exported_ns_t)(const char *);
+typedef bool (*lnb_link_ns_all_t)(struct android_namespace_t *, struct android_namespace_t *);
+typedef bool (*lnb_link_ns_t)(struct android_namespace_t *, struct android_namespace_t *, const char *);
 
-static int is_system_dl_android_path(const char *fname) {
-    if (!fname || !*fname) return 0;
-    if (strstr(fname, "libmain") || strstr(fname, "hook_impl") || strstr(fname, "adreno")) return 0;
-    return strstr(fname, "libdl_android") != NULL ||
-           strstr(fname, "linker64") != NULL ||
-           strstr(fname, "ld-android") != NULL;
+extern bool linkernsbypass_load_status(void);
+extern struct android_namespace_t *android_create_namespace_escape(
+    const char *name, const char *ld_library_path, const char *default_library_path,
+    uint64_t type, const char *permitted_when_isolated_path,
+    struct android_namespace_t *parent_namespace);
+extern lnb_get_exported_ns_t android_get_exported_namespace;
+extern lnb_link_ns_all_t android_link_namespaces_all_libs;
+extern lnb_link_ns_t android_link_namespaces;
+extern bool linkernsbypass_link_namespace_to_default_all_libs(struct android_namespace_t *to);
+extern void *linkernsbypass_namespace_dlopen(const char *filename, int flags, struct android_namespace_t *ns);
+
+static struct android_namespace_t *g_sphal_ns = NULL;
+static struct android_namespace_t *g_qnn_ns = NULL;
+static int g_qnn_ns_probed = 0;
+
+static void append_path(char *buf, size_t sz, const char *p) {
+    if (!p || !*p) return;
+    size_t cur = strlen(buf);
+    if (cur > 0) {
+        if (cur + 1 >= sz) return;
+        // Skip duplicates
+        const char *hit = strstr(buf, p);
+        if (hit && (hit == buf || hit[-1] == ':') &&
+            (hit[strlen(p)] == 0 || hit[strlen(p)] == ':')) return;
+        buf[cur++] = ':';
+        buf[cur] = 0;
+    }
+    snprintf(buf + cur, sz - cur, "%s", p);
 }
 
-static struct android_namespace_t *get_sphal_ns(void) {
-    static int probed = 0;
-    static struct android_namespace_t *ns = NULL;
-    if (probed) return ns;
-    probed = 1;
-    // NEVER call dlsym(RTLD_DEFAULT, "android_get_exported_namespace"): libmain.so statically
-    // links adrenotools/linkernsbypass, which defines a global RW data symbol of the same name.
-    // Jumping to it faults with SIGSEGV code 2 (SEGV_ACCERR) at android_get_exported_namespace+0.
-    void *h = dlopen("libdl_android.so", RTLD_LAZY | RTLD_NOLOAD);
-    if (!h) h = dlopen("/system/lib64/libdl_android.so", RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        F4_LOGW("libdl_android.so unavailable for sphal lookup: %s", dlerror());
-        return NULL;
+static struct android_namespace_t *get_qnn_ns(const char *fsr4_dir) {
+    if (g_qnn_ns_probed) return g_qnn_ns;
+    g_qnn_ns_probed = 1;
+
+    bool lns_ok = linkernsbypass_load_status();
+    F4_LOGW("linkernsbypass_load_status=%d", lns_ok ? 1 : 0);
+    if (!lns_ok) return NULL;
+
+    // Directly invoke linkernsbypass's own function pointer (NEVER dlsym(RTLD_DEFAULT, ...))
+    if (android_get_exported_namespace) {
+        g_sphal_ns = android_get_exported_namespace("sphal");
     }
-    pfn_get_exported_ns fn = (pfn_get_exported_ns)dlsym(h, "android_get_exported_namespace");
-    if (!fn) {
-        F4_LOGW("libdl_android.so missing android_get_exported_namespace: %s", dlerror());
-        return NULL;
+
+    char search[2048] = {0};
+    char permitted[2560] = {0};
+    char sub_jni[640] = {0}, sub_adsp[640] = {0};
+    if (fsr4_dir && *fsr4_dir) {
+        snprintf(sub_jni, sizeof sub_jni, "%s/jni/arm64-v8a", fsr4_dir);
+        snprintf(sub_adsp, sizeof sub_adsp, "%s/adsp", fsr4_dir);
+        append_path(search, sizeof search, sub_jni);
+        append_path(search, sizeof search, fsr4_dir);
+        append_path(permitted, sizeof permitted, fsr4_dir);
+        append_path(permitted, sizeof permitted, sub_jni);
+        append_path(permitted, sizeof permitted, sub_adsp);
     }
-    Dl_info info;
-    memset(&info, 0, sizeof info);
-    if (!dladdr((const void *)fn, &info) || !is_system_dl_android_path(info.dli_fname)) {
-        F4_LOGE("refusing unverified android_get_exported_namespace=%p (file=%s sym=%s)",
-                (void *)fn,
-                info.dli_fname ? info.dli_fname : "null",
-                info.dli_sname ? info.dli_sname : "null");
-        return NULL;
+    const char *nld = getenv("LARECOMP_NATIVE_LIB_DIR");
+    if (nld && *nld) {
+        append_path(search, sizeof search, nld);
+        append_path(permitted, sizeof permitted, nld);
     }
-    ns = fn("sphal");
-    F4_LOGW("sphal namespace=%p via %s (%s)", (void *)ns,
-            info.dli_fname ? info.dli_fname : "null",
-            info.dli_sname ? info.dli_sname : "null");
-    return ns;
+    const char *wnld = getenv("WINLATOR_FSR4_NATIVELIB_DIR");
+    if (wnld && *wnld) {
+        append_path(search, sizeof search, wnld);
+        append_path(permitted, sizeof permitted, wnld);
+    }
+    append_path(search, sizeof search, "/vendor/lib64");
+    append_path(search, sizeof search, "/system/vendor/lib64");
+    append_path(search, sizeof search, "/odm/lib64");
+    append_path(search, sizeof search, "/system/lib64");
+
+    append_path(permitted, sizeof permitted, "/vendor/lib64");
+    append_path(permitted, sizeof permitted, "/system/vendor/lib64");
+    append_path(permitted, sizeof permitted, "/odm/lib64");
+    append_path(permitted, sizeof permitted, "/vendor/dsp");
+    append_path(permitted, sizeof permitted, "/system/lib64");
+    append_path(permitted, sizeof permitted, "/apex");
+
+    g_qnn_ns = android_create_namespace_escape(
+        "fsr4_qnn_htp",
+        search[0] ? search : NULL,
+        search[0] ? search : NULL,
+        (uint64_t)LNB_NS_TYPE_SHARED,
+        permitted[0] ? permitted : NULL,
+        NULL);
+    if (!g_qnn_ns) {
+        F4_LOGW("android_create_namespace_escape(fsr4_qnn_htp) returned NULL; falling back to sphal=%p",
+                (void *)g_sphal_ns);
+        g_qnn_ns = g_sphal_ns;
+        return g_qnn_ns;
+    }
+
+    bool link_def = linkernsbypass_link_namespace_to_default_all_libs(g_qnn_ns);
+    bool link_sph = (g_sphal_ns && android_link_namespaces_all_libs)
+                        ? android_link_namespaces_all_libs(g_qnn_ns, g_sphal_ns)
+                        : false;
+    F4_LOGW("qnn_ns=%p sphal=%p link_def=%d link_sphal=%d",
+            (void *)g_qnn_ns, (void *)g_sphal_ns, link_def ? 1 : 0, link_sph ? 1 : 0);
+    return g_qnn_ns;
 }
 
-static void *dlopen_in_sphal(const char *path, int flags) {
-    struct android_namespace_t *ns = get_sphal_ns();
+static void *dlopen_in_ns(struct android_namespace_t *ns, const char *path, int flags) {
     if (!ns) return NULL;
-    android_dlextinfo ext;
-    memset(&ext, 0, sizeof ext);
-    ext.flags = ANDROID_DLEXT_USE_NAMESPACE;
-    ext.library_namespace = ns;
-    return android_dlopen_ext(path, flags, &ext);
+    return linkernsbypass_namespace_dlopen(path, flags, ns);
 }
 
 static int resolve_qnn_lib_path(const char *fsr4_dir, const char *soname, char *out, size_t out_sz) {
@@ -269,42 +332,49 @@ static int resolve_qnn_lib_path(const char *fsr4_dir, const char *soname, char *
 }
 
 static void *dlopen_qnn_lib_flags(const char *fsr4_dir, const char *soname, int flags) {
+    struct android_namespace_t *qns = get_qnn_ns(fsr4_dir);
     char full[640];
     if (resolve_qnn_lib_path(fsr4_dir, soname, full, sizeof full)) {
-        // Android 16 (API 36) loader fix: try plain dlopen(full_path) FIRST since QNN libs
-        // live in the app's own nativeLibraryDir / fsr4 dir. Only fall back to the verified
-        // 'sphal' namespace if default namespace resolution fails (e.g. vendor libcdsprpc.so).
+        // Load QNN libs inside the linkernsbypass-created namespace FIRST so libQnnHtpV75Stub.so
+        // and libQnnHtp.so both resolve /vendor/lib64/libcdsprpc.so without hitting clns-9.
+        if (qns) {
+            void *h = dlopen_in_ns(qns, full, flags);
+            if (h) {
+                F4_LOGW("dlopen(%s) ok via qnn_ns", soname);
+                return h;
+            }
+            const char *eq = dlerror();
+            F4_LOGW("dlopen(%s) via qnn_ns failed: %s", soname, eq ? eq : "null");
+        }
+        if (g_sphal_ns && g_sphal_ns != qns) {
+            void *h = dlopen_in_ns(g_sphal_ns, full, flags);
+            if (h) {
+                F4_LOGW("dlopen(%s) ok via sphal", soname);
+                return h;
+            }
+        }
         void *h = dlopen(full, flags);
         if (h) {
             F4_LOGW("dlopen(%s) ok via default", soname);
             return h;
         }
-        const char *e_def = dlerror();
-        char e_def_buf[256];
-        snprintf(e_def_buf, sizeof e_def_buf, "%s", e_def ? e_def : "null");
-        h = dlopen_in_sphal(full, flags);
+        const char *ed = dlerror();
+        F4_LOGW("dlopen(%s) failed: default=[%s]", full, ed ? ed : "null");
+    }
+    if (qns) {
+        void *h = dlopen_in_ns(qns, soname, flags);
         if (h) {
-            F4_LOGW("dlopen(%s) ok via sphal (default failed: %s)", soname, e_def_buf);
+            F4_LOGW("dlopen(%s) ok via qnn_ns (soname)", soname);
             return h;
         }
-        const char *e_sph = dlerror();
-        F4_LOGW("dlopen(%s) failed: default=[%s] sphal=[%s]", full, e_def_buf, e_sph ? e_sph : "null");
     }
     void *h = dlopen(soname, flags);
     if (h) {
         F4_LOGW("dlopen(%s) ok via default (soname)", soname);
         return h;
     }
-    const char *e_def = dlerror();
-    char e_def_buf[256];
-    snprintf(e_def_buf, sizeof e_def_buf, "%s", e_def ? e_def : "null");
-    h = dlopen_in_sphal(soname, flags);
-    if (h) {
-        F4_LOGW("dlopen(%s) ok via sphal (soname)", soname);
-        return h;
-    }
-    const char *e_sph = dlerror();
-    F4_LOGW("dlopen(%s) soname failed: default=[%s] sphal=[%s]", soname, e_def_buf, e_sph ? e_sph : "null");
+    const char *ed = dlerror();
+    F4_LOGW("dlopen(%s) soname failed: [%s]", soname, ed ? ed : "null");
     return NULL;
 }
 
@@ -312,12 +382,31 @@ static void *dlopen_qnn_lib(const char *fsr4_dir, const char *soname) {
     return dlopen_qnn_lib_flags(fsr4_dir, soname, RTLD_NOW | RTLD_LOCAL);
 }
 
-static void *dlopen_cdsprpc(void) {
+static void *dlopen_cdsprpc(const char *fsr4_dir) {
     static const char *const k_paths[] = {
         "libcdsprpc.so",
         "/vendor/lib64/libcdsprpc.so",
         "/system/vendor/lib64/libcdsprpc.so",
     };
+    struct android_namespace_t *qns = get_qnn_ns(fsr4_dir);
+    if (qns) {
+        for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+            void *h = dlopen_in_ns(qns, k_paths[i], RTLD_NOW | RTLD_GLOBAL);
+            if (h) {
+                F4_LOGW("dlopen(%s) ok via qnn_ns", k_paths[i]);
+                return h;
+            }
+        }
+    }
+    if (g_sphal_ns && g_sphal_ns != qns) {
+        for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+            void *h = dlopen_in_ns(g_sphal_ns, k_paths[i], RTLD_NOW | RTLD_GLOBAL);
+            if (h) {
+                F4_LOGW("dlopen(%s) ok via sphal", k_paths[i]);
+                return h;
+            }
+        }
+    }
     for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
         void *h = dlopen(k_paths[i], RTLD_NOW | RTLD_GLOBAL);
         if (h) {
@@ -325,25 +414,19 @@ static void *dlopen_cdsprpc(void) {
             return h;
         }
     }
-    for (size_t i = 0; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
-        void *h = dlopen_in_sphal(k_paths[i], RTLD_NOW | RTLD_GLOBAL);
-        if (h) {
-            F4_LOGW("dlopen(%s) ok via sphal", k_paths[i]);
-            return h;
-        }
-    }
-    F4_LOGW("libcdsprpc.so not loaded via default or sphal: %s", dlerror());
+    F4_LOGW("libcdsprpc.so not loaded via qnn_ns/sphal/default: %s", dlerror());
     return NULL;
 }
 
-static void request_unsigned_pd(qnn_rt *rt) {
-    rt->lib_cdsp = dlopen_cdsprpc();
+static void request_unsigned_pd(qnn_rt *rt, const char *fsr4_dir) {
+    rt->lib_cdsp = dlopen_cdsprpc(fsr4_dir);
     if (!rt->lib_cdsp) return;
     pfn_remote_handle_control ctl = (pfn_remote_handle_control)dlsym(rt->lib_cdsp, "remote_handle_control");
     if (!ctl) return;
     struct { uint32_t domain; uint32_t enable; } req = {3u, 1u};
     int rc = ctl(4u, &req, (uint32_t)sizeof req);
     if (rc != 0) F4_LOGW("remote_handle_control unsigned PD returned %d (continuing)", rc);
+    else F4_LOGW("remote_handle_control unsigned PD enabled ok");
 }
 
 static int extract_ahb_dmabuf(qnn_ahb *b, uint64_t min_bytes) {
@@ -868,7 +951,7 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
         (void)p_v75d;
     }
     usr1_save_wine();
-    request_unsigned_pd(&g_rt);
+    request_unsigned_pd(&g_rt, fsr4_dir);
 
     g_rt.lib_sys = dlopen_qnn_lib(fsr4_dir, "libQnnSystem.so");
     if (!g_rt.lib_sys) {

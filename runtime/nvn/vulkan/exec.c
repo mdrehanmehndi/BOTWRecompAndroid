@@ -6048,61 +6048,132 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
         if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
     }
-    if (stage == 0 && idx >= 0 && idx < 5 && size >= 64 && st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] &&
-        vk_texture_scale_group(st.rt.color[0]) == RS_SCENE && fsr4_bridge_is_enabled()) {
-        // Two-level 64-entry cache:
-        //   - Match decision (frame, addr, size) -> (matched, p_off, orig_16, patched_16) persists
-        //     across all ~14 flushes (vk_pending_seq) within the same presented frame (zero float re-scan).
-        //   - Transient GPU copy (seq) runs at most ONCE per vk_pending_seq() per matched UBO.
+    if (stage == 0 && idx == 0 && size >= 64 && st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] &&
+        vk_texture_scale_group(st.rt.color[0]) == RS_SCENE && fsr4_bridge_is_enabled() &&
+        fsr4_bridge_is_canonical_depth(st.rt.depth)) {
+        // Strict slot=0 + canonical-depth-only jitter cache:
+        //   - match_cache[32]: ONLY matched UBOs (unmatched actor UBOs can NEVER evict matches).
+        //   - miss_cache[256]: per-frame negative cache (zero repeated float scans).
+        //   - raw_dedupe[8]:   per-flush content dedupe so identical camera blocks at distinct
+        //                      guest addresses share ONE vk_transient_copy() per submission.
         typedef struct {
             uint64_t frame, seq, addr, size;
-            int idx;
-            bool matched;
             uint32_t p_off;
             float orig_16[16], patched_16[16];
             VkDescriptorBufferInfo info;
-        } Fsr4JitCache;
-        static Fsr4JitCache jc[64];
+        } Fsr4MatchCache;
+        typedef struct { uint64_t frame, addr, size; } Fsr4MissCache;
+        typedef struct { uint64_t seq, size; uint8_t raw[0x200]; VkDescriptorBufferInfo info; } Fsr4RawDedupe;
+        static Fsr4MatchCache mc[32];
+        static Fsr4MissCache ms[256];
+        static Fsr4RawDedupe rd[8];
+        static uint32_t rd_next;
+        static uint64_t pf_frame = ~0ull;
+        static uint64_t pf_calls, pf_matches, pf_copies, pf_bytes, pf_misses, pf_distinct;
+
         uint64_t cur_frame = renderer_present_count();
         uint64_t cur_seq = vk_pending_seq();
         bool jit_on = fsr4_bridge_jitter_active();
-        uint32_t slot = (uint32_t)(((r.addr >> 6) ^ (size >> 4) ^ ((uint64_t)idx * 0x9e3779b9u)) & 63u);
-        Fsr4JitCache *e = &jc[slot];
-        if (e->frame == cur_frame && e->addr == r.addr && e->size == size && e->idx == idx && !e->matched && !jit_on) {
-            /* fast miss when jitter is OFF and GPU Z-row was already checked */
-        } else if (e->frame == cur_frame && e->addr == r.addr && e->size == size && e->idx == idx) {
-            if (e->matched) {
-                if (e->seq == cur_seq) return e->info;
-                if (jit_on && memcmp((const uint8_t *)(uintptr_t)r.addr + e->p_off, e->orig_16, 64) == 0) {
-                    VkSpan c = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
-                    memcpy((uint8_t *)c.ptr + e->p_off, e->patched_16, sizeof e->patched_16);
-                    e->seq = cur_seq;
-                    e->info = ubo_span(c, size);
-                    return e->info;
-                }
-                e->frame = ~0ull; // guest rewrote UBO in-place between flushes; re-match below
+        if (pf_frame != cur_frame) {
+            if (pf_frame != ~0ull && jit_on) {
+                fsr4_bridge_log_jit_perf(pf_calls, pf_matches, pf_copies, pf_bytes, pf_misses, pf_distinct);
             }
+            pf_frame = cur_frame;
+            pf_calls = pf_matches = pf_copies = pf_bytes = pf_misses = pf_distinct = 0;
         }
-        if (!(e->frame == cur_frame && e->addr == r.addr && e->size == size && e->idx == idx)) {
-            float patched_16[16];
-            uint32_t p_off = 0;
-            bool hit = fsr4_bridge_maybe_patch_gbuf_ubo(idx, (const float *)(uintptr_t)r.addr, size,
-                                                        cur_frame, jit_on, patched_16, &p_off) &&
-                       (uint64_t)p_off + 64 <= size;
-            e->frame = cur_frame;
-            e->seq = cur_seq;
-            e->addr = r.addr;
-            e->size = size;
-            e->idx = idx;
-            e->matched = hit;
-            if (hit) {
-                e->p_off = p_off;
-                memcpy(e->orig_16, (const uint8_t *)(uintptr_t)r.addr + p_off, 64);
-                memcpy(e->patched_16, patched_16, sizeof patched_16);
+        pf_calls++;
+
+        // 1. Check matched cache first (never evicted by unmatched actor UBOs)
+        uint32_t mh = (uint32_t)(((r.addr >> 6) ^ (size >> 4)) & 31u);
+        Fsr4MatchCache *me = NULL;
+        for (uint32_t p = 0; p < 4u; p++) {
+            Fsr4MatchCache *cand = &mc[(mh + p) & 31u];
+            if (cand->frame == cur_frame && cand->addr == r.addr && cand->size == size) { me = cand; break; }
+        }
+        if (me) {
+            pf_matches++;
+            if (me->seq == cur_seq) return me->info;
+            if (jit_on && memcmp((const uint8_t *)(uintptr_t)r.addr + me->p_off, me->orig_16, 64) == 0) {
+                if (size <= sizeof rd[0].raw) {
+                    for (int i = 0; i < 8; i++) {
+                        if (rd[i].seq == cur_seq && rd[i].size == size &&
+                            memcmp(rd[i].raw, (const void *)(uintptr_t)r.addr, size) == 0) {
+                            me->seq = cur_seq;
+                            me->info = rd[i].info;
+                            return me->info;
+                        }
+                    }
+                }
                 VkSpan c = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
-                memcpy((uint8_t *)c.ptr + p_off, patched_16, sizeof patched_16);
-                e->info = ubo_span(c, size);
-                return e->info;
+                memcpy((uint8_t *)c.ptr + me->p_off, me->patched_16, sizeof me->patched_16);
+                me->seq = cur_seq;
+                me->info = ubo_span(c, size);
+                pf_copies++;
+                pf_bytes += size;
+                if (size <= sizeof rd[0].raw) {
+                    rd[rd_next].seq = cur_seq;
+                    rd[rd_next].size = size;
+                    memcpy(rd[rd_next].raw, (const void *)(uintptr_t)r.addr, size);
+                    rd[rd_next].info = me->info;
+                    rd_next = (rd_next + 1u) & 7u;
+                }
+                return me->info;
+            }
+            me->frame = ~0ull; // guest rewrote UBO in-place between flushes; re-match below
+        } else {
+            // 2. Check negative cache
+            uint32_t sh = (uint32_t)(((r.addr >> 6) ^ (size >> 4) ^ (r.addr >> 13)) & 255u);
+            if (ms[sh].frame == cur_frame && ms[sh].addr == r.addr && ms[sh].size == size) {
+                pf_misses++;
+            } else {
+                float patched_16[16];
+                uint32_t p_off = 0;
+                bool hit = fsr4_bridge_maybe_patch_gbuf_ubo(0, (const float *)(uintptr_t)r.addr, size,
+                                                            cur_frame, jit_on, patched_16, &p_off) &&
+                           (uint64_t)p_off + 64 <= size;
+                if (hit) {
+                    pf_matches++;
+                    pf_distinct++;
+                    // Pick free or oldest slot in 4-way match_cache bucket
+                    Fsr4MatchCache *dst = &mc[mh];
+                    for (uint32_t p = 0; p < 4u; p++) {
+                        Fsr4MatchCache *cand = &mc[(mh + p) & 31u];
+                        if (cand->frame != cur_frame) { dst = cand; break; }
+                    }
+                    dst->frame = cur_frame;
+                    dst->seq = cur_seq;
+                    dst->addr = r.addr;
+                    dst->size = size;
+                    dst->p_off = p_off;
+                    memcpy(dst->orig_16, (const uint8_t *)(uintptr_t)r.addr + p_off, 64);
+                    memcpy(dst->patched_16, patched_16, sizeof patched_16);
+                    if (size <= sizeof rd[0].raw) {
+                        for (int i = 0; i < 8; i++) {
+                            if (rd[i].seq == cur_seq && rd[i].size == size &&
+                                memcmp(rd[i].raw, (const void *)(uintptr_t)r.addr, size) == 0) {
+                                dst->info = rd[i].info;
+                                return dst->info;
+                            }
+                        }
+                    }
+                    VkSpan c = vk_transient_copy((const void *)(uintptr_t)r.addr, size, 256);
+                    memcpy((uint8_t *)c.ptr + p_off, patched_16, sizeof patched_16);
+                    dst->info = ubo_span(c, size);
+                    pf_copies++;
+                    pf_bytes += size;
+                    if (size <= sizeof rd[0].raw) {
+                        rd[rd_next].seq = cur_seq;
+                        rd[rd_next].size = size;
+                        memcpy(rd[rd_next].raw, (const void *)(uintptr_t)r.addr, size);
+                        rd[rd_next].info = dst->info;
+                        rd_next = (rd_next + 1u) & 7u;
+                    }
+                    return dst->info;
+                }
+                ms[sh].frame = cur_frame;
+                ms[sh].addr = r.addr;
+                ms[sh].size = size;
+                pf_misses++;
             }
         }
     }

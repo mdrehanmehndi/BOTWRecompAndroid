@@ -148,7 +148,7 @@ void main() {
         }
     }
     float mv_diff_px = length((vel_dilated - vel_center) * vec2(params.displaySize));
-    float alpha_mask = clamp(max(react_m * 0.85, clamp((mv_diff_px - 1.5) * 0.12, 0.0, 0.5)), 0.0, 1.0) * 1000.0;
+    float alpha_mask = clamp(max(react_m, clamp((mv_diff_px - 1.5) * 0.12, 0.0, 0.5)), 0.0, 1.0) * 1000.0;
 
     imageStore(MotionDepthAlphaBuffer, p, vec4(motion, NearestZ, alpha_mask));
 }
@@ -551,7 +551,8 @@ void main() {
     float basealpha = baseupdate;
 
     const float EPSILON = 1.192e-07;
-    float boxscale = max(depthfactor, clamp(motion_viewport_len * 0.05, 0.0, 1.0));
+    float react_tight = smoothstep(0.35, 0.85, alphamask);
+    float boxscale = max(max(depthfactor, clamp(motion_viewport_len * 0.05, 0.0, 1.0)), react_tight);
     float boxsize = mix(scalefactor, 1.0, boxscale);
     vec3 sboxvar = rectboxvar * boxsize;
     vec3 boxmin = rectboxcenter - sboxvar;
@@ -567,7 +568,8 @@ void main() {
     basealpha = mix(basemin, basealpha, clamp(lerpcontribution, 0.0, 1.0));
 
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
-    float alpha = clamp(Upsampledcw.w / alphasum + resetF + (offscreen ? 1.0 : 0.0), 0.0, 1.0);
+    float dyn_reject = smoothstep(0.50, 0.90, alphamask);
+    float alpha = clamp(max(Upsampledcw.w / alphasum, dyn_reject) + resetF + (offscreen ? 1.0 : 0.0), 0.0, 1.0);
     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
 
     imageStore(HistoryOutput, gid, vec4(Upsampledcw.xyz, Wfactor));

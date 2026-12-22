@@ -132,7 +132,7 @@ void main() {
     }
     // Also react mildly on sharp silhouette MV jumps to prevent trailing behind fast-moving characters
     float mv_diff_px = length((vel_dilated - vel_center) * vec2(params.displaySize));
-    float alpha_mask = clamp(max(react_m * 0.85, clamp((mv_diff_px - 1.5) * 0.12, 0.0, 0.5)), 0.0, 1.0) * 1000.0;
+    float alpha_mask = clamp(max(react_m, clamp((mv_diff_px - 1.5) * 0.12, 0.0, 0.5)), 0.0, 1.0) * 1000.0;
 
     imageStore(MotionDepthAlphaBuffer, p, vec4(motion, NearestZ, alpha_mask));
 }

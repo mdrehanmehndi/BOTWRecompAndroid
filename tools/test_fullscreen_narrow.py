@@ -1475,7 +1475,37 @@ int main(void) {
         }
     }
 
-    printf("PASS: fsr4_bridge Phase 2.2 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 1.00x scale, cuts, mipLodBias)\n");
+    /* 11. 3x3 color-box disocclusion reactive mask (dynamic Link eyes/face vs static jittered edge) */
+    {
+        /* 11a. Static jittered edge (colors blend between dark hair and bright skin inside 3x3 box): reactive == 0 */
+        const float edge_3x3[9][3] = {
+            {0.20f, 0.15f, 0.10f}, {0.20f, 0.15f, 0.10f}, {0.85f, 0.70f, 0.55f},
+            {0.20f, 0.15f, 0.10f}, {0.50f, 0.40f, 0.30f}, {0.85f, 0.70f, 0.55f},
+            {0.20f, 0.15f, 0.10f}, {0.50f, 0.40f, 0.30f}, {0.85f, 0.70f, 0.55f},
+        };
+        const float prev_jittered[3] = {0.52f, 0.42f, 0.32f};
+        assert(fsr4_bridge_color_box_reactive(edge_3x3, prev_jittered) < 1e-4f);
+
+        /* 11b. Moving Link dark eye onto bright cheek (curr = dark eye, prev = bright skin): reactive >= 0.85 */
+        const float eye_3x3[9][3] = {
+            {0.08f, 0.06f, 0.05f}, {0.09f, 0.07f, 0.06f}, {0.08f, 0.06f, 0.05f},
+            {0.07f, 0.05f, 0.04f}, {0.06f, 0.05f, 0.04f}, {0.08f, 0.06f, 0.05f},
+            {0.10f, 0.08f, 0.07f}, {0.09f, 0.07f, 0.06f}, {0.10f, 0.08f, 0.07f},
+        };
+        const float prev_cheek[3] = {0.88f, 0.70f, 0.54f};
+        assert(fsr4_bridge_color_box_reactive(eye_3x3, prev_cheek) >= 0.85f);
+
+        /* 11c. Vacated pixel where dark eye used to be (curr = bright cheek, prev = dark eye): reactive >= 0.85 */
+        const float cheek_3x3[9][3] = {
+            {0.86f, 0.68f, 0.52f}, {0.88f, 0.70f, 0.54f}, {0.87f, 0.69f, 0.53f},
+            {0.88f, 0.70f, 0.54f}, {0.89f, 0.71f, 0.55f}, {0.87f, 0.69f, 0.53f},
+            {0.86f, 0.68f, 0.52f}, {0.88f, 0.70f, 0.54f}, {0.87f, 0.69f, 0.53f},
+        };
+        const float prev_eye[3] = {0.06f, 0.05f, 0.04f};
+        assert(fsr4_bridge_color_box_reactive(cheek_3x3, prev_eye) >= 0.85f);
+    }
+
+    printf("PASS: fsr4_bridge Phase 2.3 host unit tests (depth priority, Halton32, J*VP/Proj jitter, GPU Z-row, revZ=0/1 sky-vs-terrain MV sign, orbit fix, 3x3 color-box reactive, 1.00x scale, cuts, mipLodBias)\n");
     return 0;
 }
 '''

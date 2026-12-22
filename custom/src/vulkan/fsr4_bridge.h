@@ -94,6 +94,7 @@ bool  fsr4_bridge_extract_gpu_proj_zf(const float mat[16], int kind, bool col_ma
 bool  fsr4_bridge_compose_curr_to_prev(const double view_prev[16], const double proj_prev[16],
                                        const double view_curr[16], const double proj_curr[16],
                                        double out_curr_to_prev[16]);
+float fsr4_bridge_color_box_reactive(const float curr_3x3[9][3], const float prev_rgb[3]);
 
 // Runtime queries (cheap, zero-overhead when disabled)
 bool  fsr4_bridge_is_enabled(void);
@@ -127,6 +128,9 @@ struct NvnTexture;
 struct TexBackend;
 
 void fsr4_bridge_set_depth_mode(bool depth_minus_one);
+bool fsr4_bridge_is_canonical_depth(const struct NvnTexture *depth);
+void fsr4_bridge_log_jit_perf(uint64_t ubo_calls, uint64_t ubo_matches, uint64_t transient_copies,
+                              uint64_t bytes_copied, uint64_t misses, uint64_t distinct_matched);
 void fsr4_bridge_note_scene_pass(struct NvnTexture *color0, int ncolor, struct NvnTexture *depth,
                                  float vp_w, float vp_h, uint64_t render_frame, bool clearing_depth,
                                  float depth_clear_val);
