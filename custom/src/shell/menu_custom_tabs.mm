@@ -224,6 +224,18 @@ void custom_menu_draw_fsr4_section(void) {
                 ? "Win-FG is completely bypassed (0 passes, 0 GPU ms). FSR 4 outputs directly to post_process / upstream FG."
                 : "No frame generator active (0 extra passes).";
         opt_info("Active FG Backend", fg_label, fg_desc);
+        int active_npu = winfg_select_npu_upscaler(cs->fsr4_bridge_enable, g_settings.upscaler);
+        const char *npu_label =
+            active_npu == NPU_UP_FSR4  ? "FSR 4.1.2 Lite (NPU)" :
+            active_npu == NPU_UP_S2NSR ? "Upstream S2NSR (NPU)" :
+                                         "None (GPU upscaler)";
+        const char *npu_desc =
+            (active_npu == NPU_UP_FSR4 && g_settings.upscaler == UPSCALE_S2NSR)
+                ? "Mutual exclusion active: FSR 4 NPU is running and upstream S2NSR is bypassed on HTP."
+            : (active_npu == NPU_UP_S2NSR)
+                ? "Upstream S2NSR is selected (isolated :npu process). FSR 4 Bridge is off."
+                : "At most one NPU upscaler runs on Hexagon HTP at a time.";
+        opt_info("Active NPU Upscaler", npu_label, npu_desc);
     }
     static const char *const wfg_opts[WINFG_MODE_COUNT] = {
         "Off", "Fast (Standard)", "BOTW Hybrid Link-Shield (Exp)"

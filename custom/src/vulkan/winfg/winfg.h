@@ -245,6 +245,20 @@ static inline bool fsr4_routes_direct_present(bool fsr4_active, int active_fg_ba
     return fsr4_active && out_readonly && active_fg_backend != FG_BACKEND_WINFG;
 }
 
+enum {
+    NPU_UP_NONE  = 0,
+    NPU_UP_FSR4  = 1,
+    NPU_UP_S2NSR = 2
+};
+
+// Mutual-exclusion policy for Hexagon HTP upscalers: FSR 4.1.2 Lite NPU and upstream S2NSR
+// must never be active simultaneously on HTP. (6 == UPSCALE_S2NSR in runtime/settings.h.)
+static inline int winfg_select_npu_upscaler(bool fsr4_enabled, int upstream_upscaler) {
+    if (fsr4_enabled) return NPU_UP_FSR4;
+    if (upstream_upscaler == 6) return NPU_UP_S2NSR;
+    return NPU_UP_NONE;
+}
+
 void winfg_get_hud_info(WinFgHudInfo *out);
 
 #ifdef WINFG_VULKAN

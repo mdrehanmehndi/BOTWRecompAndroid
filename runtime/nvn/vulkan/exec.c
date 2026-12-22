@@ -12995,7 +12995,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
         static const VkComponentMapping id = {0};
         VkImageView in[3] = {vk_image_view(b, VK_IMAGE_VIEW_TYPE_2D, b->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT)};
         TexBackend *o = NULL;
-        if (mode == UPSCALE_S2NSR && !(o = vk_nsr_upscale(b, ow, oh))) mode = UPSCALE_SGSR1;  // (being built, or no NPU: SGSR 1)
+        if (mode == UPSCALE_S2NSR && (fsr4_on || !(o = vk_nsr_upscale(b, ow, oh)))) mode = UPSCALE_SGSR1;  // (FSR 4 active, being built, or no NPU: SGSR 1)
         const char *name = mode == UPSCALE_S2NSR ? "s2nsr" : mode == UPSCALE_SGSR1 ? "sgsr1" : mode == UPSCALE_BICUBIC ? "bicubic" : cubic ? "bicubic + rcas" : "fsr1";
         if (o) goto done;
         o = post_image(6, ow, oh, b->format);

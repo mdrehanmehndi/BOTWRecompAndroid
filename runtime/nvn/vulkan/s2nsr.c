@@ -84,6 +84,11 @@ bool vk_nsr_offered(const char **why) {
     return ok;
 }
 int vk_nsr_status(const char **why) {
+    extern bool fsr4_bridge_is_enabled(void);
+    if (fsr4_bridge_is_enabled()) {
+        if (why) *why = "bypassed (FSR 4 active)";
+        return 0;
+    }
     pthread_mutex_lock(&N.mu);
     int st = N.state;
     bool big = N.toobig;
@@ -342,6 +347,8 @@ static bool network_fits(uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh) {
 }
 
 TexBackend *vk_nsr_upscale(TexBackend *in, uint32_t ow, uint32_t oh) {
+    extern bool fsr4_bridge_is_enabled(void);
+    if (fsr4_bridge_is_enabled()) return NULL;  // Mutual exclusion: never share Hexagon HTP with FSR 4 NPU
     const char *no;
     if (!vk_nsr_offered(&no)) return NULL;
     uint32_t iw = in->width, ih = in->height, dw = 0, dh = 0;

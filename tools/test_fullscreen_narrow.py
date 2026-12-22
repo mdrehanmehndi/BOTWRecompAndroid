@@ -1779,9 +1779,15 @@ int main(void) {
         assert(fsr4_routes_direct_present(true, FG_BACKEND_WINFG, true) == false);
         assert(fsr4_routes_direct_present(false, FG_BACKEND_LSFG, true) == false);
         assert(fsr4_routes_direct_present(true, FG_BACKEND_LSFG, false) == false);
+
+        /* NPU upscaler mutual exclusion (FSR 4.1.2 Lite NPU vs Upstream S2NSR on Hexagon HTP) */
+        assert(winfg_select_npu_upscaler(false, 3 /* SGSR1 */) == NPU_UP_NONE);
+        assert(winfg_select_npu_upscaler(false, 6 /* S2NSR */) == NPU_UP_S2NSR);
+        assert(winfg_select_npu_upscaler(true, 3 /* SGSR1 */) == NPU_UP_FSR4);
+        assert(winfg_select_npu_upscaler(true, 6 /* S2NSR */) == NPU_UP_FSR4);
     }
 
-    printf("PASS: winfg Phase 3.3 + v0.9.0 dual-FG mutual exclusion & FSR 4 direct-present host unit tests\n");
+    printf("PASS: winfg Phase 3.3 + v0.9.0 dual-FG (LSFG/S2NFG/Win-FG) & NPU upscaler (FSR4/S2NSR) mutual exclusion tests\n");
     return 0;
 }
 '''
