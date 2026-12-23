@@ -26,6 +26,7 @@
 #include "../runtime/nvn/vulkan/cbuf_dedup.h"
 #include "../runtime/nvn/vulkan/flush_policy.h"
 #include "../runtime/nvn/vulkan/cpu_split.h"
+#include "../runtime/nvn/vulkan/draw_opt.h"
 #include "../runtime/nvn/vulkan/vfx_snap_guard.h"
 #include "../runtime/nvn/tegra.h"
 
@@ -405,6 +406,45 @@ static void test_cpu_split(void) {
     }
 }
 
+// ---- 8. Pass 2 draw-path opts (env guard, scissor memo invalidation, k=0 drv hot memo) ----
+static void test_draw_opt(void) {
+    assert(draw_opt_env_enabled(NULL) == true);
+    assert(draw_opt_env_enabled("") == true);
+    assert(draw_opt_env_enabled("1") == true);
+    assert(draw_opt_env_enabled("0") == false);
+
+    DrawScissorCache sc;
+    memset(&sc, 0, sizeof sc);
+    int32_t ox = 0, oy = 0;
+    uint32_t ow = 0, oh = 0;
+    assert(!draw_scissor_cache_lookup(&sc, 0, 0, 1280, 720, 1280, 720, 1.0f, 1.0f, 0.0f, 0.0f, 1, &ox, &oy, &ow, &oh));
+    draw_scissor_cache_store(&sc, 0, 0, 1280, 720, 1280, 720, 1.0f, 1.0f, 0.0f, 0.0f, 1, 0, 0, 1280, 720);
+    assert(draw_scissor_cache_lookup(&sc, 0, 0, 1280, 720, 1280, 720, 1.0f, 1.0f, 0.0f, 0.0f, 1, &ox, &oy, &ow, &oh));
+    assert(ox == 0 && oy == 0 && ow == 1280 && oh == 720);
+    // Any key mutation misses
+    assert(!draw_scissor_cache_lookup(&sc, 1, 0, 1280, 720, 1280, 720, 1.0f, 1.0f, 0.0f, 0.0f, 1, &ox, &oy, &ow, &oh));
+    assert(!draw_scissor_cache_lookup(&sc, 0, 0, 1280, 720, 1920, 1080, 1.0f, 1.0f, 0.0f, 0.0f, 1, &ox, &oy, &ow, &oh));
+    assert(!draw_scissor_cache_lookup(&sc, 0, 0, 1280, 720, 1280, 720, 1.5f, 1.0f, 0.0f, 0.0f, 1, &ox, &oy, &ow, &oh));
+    assert(!draw_scissor_cache_lookup(&sc, 0, 0, 1280, 720, 1280, 720, 1.0f, 1.0f, 0.0f, 0.0f, 2, &ox, &oy, &ow, &oh));
+    draw_scissor_cache_invalidate(&sc);
+    assert(!draw_scissor_cache_lookup(&sc, 0, 0, 1280, 720, 1280, 720, 1.0f, 1.0f, 0.0f, 0.0f, 1, &ox, &oy, &ow, &oh));
+
+    CbufDrvHotMemo hm;
+    cbuf_drv_hot_reset(&hm);
+    uint64_t seq = 0, buf = 0, off = 0;
+    assert(!cbuf_drv_hot_lookup(&hm, 0, 10, 1, 0x800, &seq, &buf, &off));
+    cbuf_drv_hot_store(&hm, 0, 10, 1, 0x800, 42, 0xDEAD, 0x200);
+    assert(cbuf_drv_hot_lookup(&hm, 0, 10, 1, 0x800, &seq, &buf, &off));
+    assert(seq == 42 && buf == 0xDEAD && off == 0x200);
+    // Mutation of frame, sbuf_gen, size, or stage misses cleanly
+    assert(!cbuf_drv_hot_lookup(&hm, 0, 11, 1, 0x800, &seq, &buf, &off));
+    assert(!cbuf_drv_hot_lookup(&hm, 0, 10, 2, 0x800, &seq, &buf, &off));
+    assert(!cbuf_drv_hot_lookup(&hm, 0, 10, 1, 0x400, &seq, &buf, &off));
+    assert(!cbuf_drv_hot_lookup(&hm, 1, 10, 1, 0x800, &seq, &buf, &off));
+    cbuf_drv_hot_reset(&hm);
+    assert(!cbuf_drv_hot_lookup(&hm, 0, 10, 1, 0x800, &seq, &buf, &off));
+}
+
 int main(void) {
     test_thread_names();
     test_audio_recovery();
@@ -414,6 +454,7 @@ int main(void) {
     test_vfx_guard();
     test_tegra_gob_bands();
     test_cpu_split();
-    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands, cpu_split)");
+    test_draw_opt();
+    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands, cpu_split, draw_opt)");
     return 0;
 }

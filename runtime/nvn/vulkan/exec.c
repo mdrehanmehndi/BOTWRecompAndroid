@@ -75,6 +75,7 @@ typedef VkSpan CbwinSpan;
 #include "cbuf_dedup.h"
 #include "flush_policy.h"
 #include "cpu_split.h"
+#include "draw_opt.h"
 #include "push_desc_cache.h"
 #ifdef __ANDROID__
 #include "device_compat.h"
@@ -113,6 +114,30 @@ static VkFlushPolicy g_flush_policy;
 static bool g_flush_policy_inited;
 static VkFlushCause g_next_flush_cause = VK_FL_OTHER;
 static bool g_list_has_sync;
+
+static int draw_opt_flag = -1;
+static inline bool draw_opt_on(void) {
+    if (draw_opt_flag < 0) {
+        draw_opt_flag = draw_opt_env_enabled(getenv("LARECOMP_VK_DRAW_OPT")) ? 1 : 0;
+        LOG("[vk] Pass 2 draw-path opts (dyn dirty mask, scissor RS_OUT guard/cache, k=0 drv memo): %s (LARECOMP_VK_DRAW_OPT)\n",
+            draw_opt_flag ? "ON" : "OFF");
+    }
+    return draw_opt_flag != 0;
+}
+static uint32_t st_dyn_dirty = DYN_ALL;
+static uint64_t st_sbuf_gen[6];
+static DrawScissorCache g_sc_cache;
+static CbufDrvHotMemo g_cbuf_drv_hot;
+static uint8_t pass_rt0_grp;
+static bool pass_rt0_valid;
+static bool st_dyn_last_pd, st_dyn_last_ps, st_dyn_last_fy, st_dyn_last_fx, st_dyn_last_sten;
+static VkBool32 st_dyn_last_pre;
+static VkPrimitiveTopology st_dyn_last_tp;
+static NvnTexture *st_dyn_last_depth;
+static bool st_vp_valid;
+static float st_vp_lx, st_vp_ly, st_vp_lw, st_vp_lh, st_vp_lzn, st_vp_lzf;
+static bool st_vp_lscale_ok;
+static float st_vp_lsx, st_vp_lsy, st_vp_lox, st_vp_loy;
 
 static VkCpuSplit g_csplit;
 static bool g_csplit_inited;
@@ -3061,6 +3086,13 @@ static void st_defaults(void) {
     pipeline_dirty = true;
     vi_gen++;
     memset(&st, 0, sizeof st);
+    st_dyn_dirty = DYN_ALL;
+    draw_scissor_cache_invalidate(&g_sc_cache);
+    cbuf_drv_hot_reset(&g_cbuf_drv_hot);
+    pass_rt0_grp = 0;
+    pass_rt0_valid = false;
+    st_vp_valid = false;
+    for (int i = 0; i < 6; i++) st_sbuf_gen[i]++;
     for (int i = 0; i < 16; i++) {
         st.viewport[i][2] = 1280; st.viewport[i][3] = 720;
         st.scissor[i][2] = 16384; st.scissor[i][3] = 16384;
@@ -3186,6 +3218,9 @@ static void ss_forget(void) {
     ss.known = 0;
     ss.vb_known = 0;
     ss.set_valid_mask = 0;
+    st_dyn_dirty = DYN_ALL;
+    draw_scissor_cache_invalidate(&g_sc_cache);
+    st_vp_valid = false;
     push_desc_cache_invalidate(&ss.push_cache);
     vtx_bind_cache_reset(&ss.vtx_cache);
 }
@@ -3551,6 +3586,8 @@ static void vk_end_pass_at(int line) {
     gp_current = NULL;
     vk_end_rendering(vk_cmd());
     in_pass = false;
+    pass_rt0_grp = 0;
+    pass_rt0_valid = false;
     if (cs_ep_t0_) g_csplit.pass_ticks += vk_cpu_split_ticks() - cs_ep_t0_;
     if (nfg_composite == 2) nfg_composite = 0, vk_nfg_scene(nfg_final);
     {   extern TexBackend *g_dump_sampled;
@@ -3773,6 +3810,8 @@ static void begin_pass_inner(void) {
             break;
         }
     }
+    pass_rt0_grp = (st.rt.ncolor && st.rt.color[0]) ? vk_texture_scale_group(st.rt.color[0]) : 0;
+    pass_rt0_valid = true;
     VkRenderingAttachmentInfo ca[8], da = {0}, sa = {0};
     uint32_t w = 0, minw = UINT32_MAX, minh = UINT32_MAX;  // w: first attachment seen
     pass_ncolor = (uint32_t)st.rt.ncolor;
@@ -4041,38 +4080,51 @@ extern bool widescreen_map_open(float wide);
 extern bool widescreen_map_centred(float wide);
 extern bool widescreen_center_map(void);
 
+static inline uint8_t rt0_scale_group(NvnTexture *rt) {
+    if (!rt) return 0;
+    if (draw_opt_on() && in_pass && !st.rt_dirty && pass_rt0_valid) return pass_rt0_grp;
+    return vk_texture_scale_group(rt);
+}
+
 static VkRect2D scissor_rect(void) {
     int w, h;
     pass_size(&w, &h);
     if (!w) return (VkRect2D){{0, 0}, {pass_w, pass_h}};
     int x = st.scissor[0][0], y = st.scissor[0][1], sw = st.scissor[0][2], sh = st.scissor[0][3];
     float sx = vp_sx, sy = vp_sy, ox = vp_ox, oy = vp_oy;
+    NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+    uint8_t t0_grp = rt0_scale_group(t0);
+    bool full_sc = !t0 || (x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height);
+    // RS_OUT (HUD/pause/map/inventory/album/shortcut) NEVER hits the scissor cache.
+    bool use_cache = draw_opt_on() && (t0_grp != RS_OUT);
+    if (use_cache) {
+        int32_t cx, cy;
+        uint32_t cw, ch;
+        if (draw_scissor_cache_lookup(&g_sc_cache, x, y, sw, sh, w, h, sx, sy, ox, oy, t0_grp, &cx, &cy, &cw, &ch))
+            return (VkRect2D){{cx, cy}, {cw, ch}};
+    }
     bool has_orig_l = false;
     float orig_lx = 0.0f, orig_ly = 0.0f;
-    {   // The minimap group up top (widescreen.c widescreen_hud_top) and narrow world HUD edge anchors
+    if (t0 && t0_grp == RS_OUT && !full_sc && sw < 16384 && sh < 16384) {
+        // The minimap group up top (widescreen.c widescreen_hud_top) and narrow world HUD edge anchors
         // (widescreen_hud_anchor): move scissors alongside their panes in guest target coordinates before scaling.
         extern float widescreen_hud_top(float x, float y);
         extern float widescreen_hud_top_dx(float x, float y);
         extern float widescreen_hud_anchor(float x, float y);
-        NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
-        if (t0 && vk_texture_scale_group(t0) == RS_OUT && sw < 16384 && sh < 16384 &&
-            !(x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height)) {
-            float k = t0->height / 720.0f;  // (target pixels a layout unit)
-            float lx = (x + sw * 0.5f - t0->width * 0.5f) / k, ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;
-            has_orig_l = true; orig_lx = lx; orig_ly = ly;
-            float dy = widescreen_hud_top(lx, ly) + widescreen_hud_anchor(lx, ly);
-            float dx = widescreen_hud_top_dx(lx, ly);
-            if (dy != 0) y -= (int)lroundf(dy * k);
-            if (dx != 0) x += (int)lroundf(dx * k);
-        }
+        float k = t0->height / 720.0f;  // (target pixels a layout unit)
+        float lx = (x + sw * 0.5f - t0->width * 0.5f) / k, ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;
+        has_orig_l = true; orig_lx = lx; orig_ly = ly;
+        float dy = widescreen_hud_top(lx, ly) + widescreen_hud_anchor(lx, ly);
+        float dx = widescreen_hud_top_dx(lx, ly);
+        if (dy != 0) y -= (int)lroundf(dy * k);
+        if (dx != 0) x += (int)lroundf(dx * k);
     }
-    {   // Widescreen (1.8.2): the HUD's camera widens with the scene's (widescreen.c rt_persp_update), which puts the 16:9
+    if (t0 && t0_grp == RS_OUT && !full_sc && !ox && !oy && fabsf(sx - sy) > 0.01f * sy) {
+        // Widescreen (1.8.2): the HUD's camera widens with the scene's (widescreen.c rt_persp_update), which puts the 16:9
         // layout in the centred 16:9 part of the wide final image - a scissor of part of that image (the minimap's) goes
         // there too: scaled straight across, it cut the minimap's left half off
         extern bool widescreen_ui_centred(void);
-        NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
-        if (t0 && !ox && !oy && fabsf(sx - sy) > 0.01f * sy && !(x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height) &&
-            widescreen_ui_centred() && vk_texture_scale_group(t0) == RS_OUT) {
+        if (widescreen_ui_centred()) {
             // (and moves with the HUD's panes out to the edge: widescreen_hud_shift, in 1280-wide layout units)
             extern float widescreen_hud_shift(float x, float y);
             extern float widescreen_factor(void);
@@ -4110,74 +4162,70 @@ static VkRect2D scissor_rect(void) {
     if (y < 0) { sh += y; y = 0; }
     if (w > (int)pass_w) w = (int)pass_w;
     if (h > (int)pass_h) h = (int)pass_h;
-    {   // ... and in the menus (pause, map) their layouts' panes and text stay in the 16:9 screen's part: pieces it
-        // never shows (a black box right of the inventory's item description, the pages sliding in and out). The panes
-        // as wide as the layout (the bars across the top and bottom) and the pictures of the world reach past it
-        // (g_off_layout, draw_)
-        extern bool widescreen_ui_centred(void), widescreen_in_menu(void), widescreen_cropped(void);
-        extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void), widescreen_is_inventory_tab(void);
-        extern bool framepace_paused(void), framepace_screen_visible_190(int), framepace_screen_active_190(int), native_pause_tab_settled(void);
-        extern int dt_native_get_pause_tab(void);
-        extern bool dt_native_album_detail_open(void);
-        extern float widescreen_factor(void);
-        NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
-        float g = widescreen_factor();
-        bool shortcut_open = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(45) &&
-                             !framepace_screen_active_190(46) && !framepace_screen_active_190(44);
-        bool comp_arrow_unclip = false;
-        bool comp_clip_554 = false;
-        bool comp_grid_on = (g_game_version >= 190) && framepace_screen_active_190(33);
-        bool album_grid_on = (g_game_version >= 190) && framepace_screen_active_190(32) && !dt_native_album_detail_open();
-        if ((comp_grid_on || album_grid_on) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x80) {
-            const float *uf = (const float *)(uintptr_t)st.ubuf[0][0].addr;
-            float ay = comp_grid_on ? -16.0f : 0.0f;
-            if (st.ubuf[0][0].size >= 0x230 && uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0) {
-                bool is_arrow_quad =
-                    ((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
-                     (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
-                    fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] - ay) < 6.0f;
-                if (is_arrow_quad)
-                    comp_arrow_unclip = true;
-                else if (uf[132] < 750.0f && uf[23] >= -265.0f && uf[23] <= 255.0f)
-                    comp_clip_554 = true;
-            } else if (uf[15] > 1.0f && uf[0] > 0.0f) {
-                float ly_t = uf[7] / uf[15] * 360.0f;
-                if (isfinite(ly_t) && ly_t >= -265.0f && ly_t <= 255.0f)
-                    comp_clip_554 = true;
+    if (t0 && t0_grp == RS_OUT) {   // ... and in the menus (pause, map) their layouts' panes and text stay in the 16:9 screen's part
+        extern bool widescreen_ui_centred(void), widescreen_in_menu(void);
+        if (widescreen_ui_centred() && widescreen_in_menu()) {
+            extern bool widescreen_cropped(void);
+            extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void), widescreen_is_inventory_tab(void);
+            extern bool framepace_paused(void), framepace_screen_visible_190(int), framepace_screen_active_190(int), native_pause_tab_settled(void);
+            extern int dt_native_get_pause_tab(void);
+            extern bool dt_native_album_detail_open(void);
+            extern float widescreen_factor(void);
+            float g = widescreen_factor();
+            bool shortcut_open = (g_game_version >= 190) && framepace_paused() && framepace_screen_active_190(45) &&
+                                 !framepace_screen_active_190(46) && !framepace_screen_active_190(44);
+            bool comp_arrow_unclip = false;
+            bool comp_clip_554 = false;
+            bool comp_grid_on = (g_game_version >= 190) && framepace_screen_active_190(33);
+            bool album_grid_on = (g_game_version >= 190) && framepace_screen_active_190(32) && !dt_native_album_detail_open();
+            if ((comp_grid_on || album_grid_on) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 0x80) {
+                const float *uf = (const float *)(uintptr_t)st.ubuf[0][0].addr;
+                float ay = comp_grid_on ? -16.0f : 0.0f;
+                if (st.ubuf[0][0].size >= 0x230 && uf[12] == 0 && uf[13] == 0 && uf[14] == -1.0f && uf[15] == 0) {
+                    bool is_arrow_quad =
+                        ((fabsf(uf[132] - 60.0f) < 1.5f && fabsf(uf[133] - 84.0f) < 1.5f) ||
+                         (fabsf(uf[132] - 40.0f) < 1.5f && fabsf(uf[133] - 64.0f) < 1.5f)) &&
+                        fabsf(fabsf(uf[19]) - 595.0f) < 12.0f && fabsf(uf[23] - ay) < 6.0f;
+                    if (is_arrow_quad)
+                        comp_arrow_unclip = true;
+                    else if (uf[132] < 750.0f && uf[23] >= -265.0f && uf[23] <= 255.0f)
+                        comp_clip_554 = true;
+                } else if (uf[15] > 1.0f && uf[0] > 0.0f) {
+                    float ly_t = uf[7] / uf[15] * 360.0f;
+                    if (isfinite(ly_t) && ly_t >= -265.0f && ly_t <= 255.0f)
+                        comp_clip_554 = true;
+                }
             }
-        }
-        bool unclip_sheikah_ui = (g_game_version >= 190) &&
-                                 !framepace_screen_active_190(32) && !framepace_screen_active_190(33) &&
-                                 (framepace_screen_active_190(31) ||
-                                  (framepace_paused() && framepace_screen_active_190(34) && framepace_screen_active_190(44)) ||
-                                  (framepace_paused() && framepace_screen_active_190(46) && !widescreen_is_inventory_tab() &&
-                                   dt_native_get_pause_tab() != 1 && native_pause_tab_settled()) ||
-                                  framepace_screen_active_190(52) || framepace_screen_active_190(53) ||
-                                  framepace_screen_active_190(55) || framepace_screen_active_190(56) ||
-                                  framepace_screen_active_190(23));
-        bool unclip_wide = widescreen_is_title_active() || widescreen_is_real_loading() || unclip_sheikah_ui ||
-                           shortcut_open || comp_arrow_unclip ||
-                           (g_game_version >= 190 && framepace_screen_visible_190(4));
-        if (t0 && g_off_layout && !unclip_wide && g > 1.001f && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
-            vk_texture_scale_group(t0) == RS_OUT) {
-            int b0 = (int)floorf(w * (1 - 1 / g) * 0.5f), b1 = w - b0;
-            if (x < b0) { sw -= b0 - x; x = b0; }
-            if (x + sw > b1) sw = b1 - x;
-        } else if (t0 && sw > 0 && sh > 0 && g < 0.999f && !widescreen_cropped() && widescreen_ui_centred() && widescreen_in_menu() &&
-                   vk_texture_scale_group(t0) == RS_OUT) {
-            int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
-            int pad = widescreen_map_open(g) ? 8 : 28;
-            if (y <= b0 + pad) { sh += y; y = 0; }
-            if (y + sh >= b1 - pad) { sh = h - y; }
-        }
-        if (t0 && comp_clip_554 && widescreen_ui_centred() && widescreen_in_menu() && !widescreen_map_open(g) &&
-            vk_texture_scale_group(t0) == RS_OUT) {
-            float ui_w_px = (g > 1.001f) ? ((float)w / g) : (float)w;
-            int half_px = (int)ceilf((554.0f / 640.0f) * ui_w_px * 0.5f);
-            int c0 = w / 2 - half_px, c1 = w / 2 + half_px;
-            if (x < c0) { sw -= c0 - x; x = c0; }
-            if (x + sw > c1) sw = c1 - x;
-            if (sw < 0) sw = 0;
+            bool unclip_sheikah_ui = (g_game_version >= 190) &&
+                                     !framepace_screen_active_190(32) && !framepace_screen_active_190(33) &&
+                                     (framepace_screen_active_190(31) ||
+                                      (framepace_paused() && framepace_screen_active_190(34) && framepace_screen_active_190(44)) ||
+                                      (framepace_paused() && framepace_screen_active_190(46) && !widescreen_is_inventory_tab() &&
+                                       dt_native_get_pause_tab() != 1 && native_pause_tab_settled()) ||
+                                      framepace_screen_active_190(52) || framepace_screen_active_190(53) ||
+                                      framepace_screen_active_190(55) || framepace_screen_active_190(56) ||
+                                      framepace_screen_active_190(23));
+            bool unclip_wide = widescreen_is_title_active() || widescreen_is_real_loading() || unclip_sheikah_ui ||
+                               shortcut_open || comp_arrow_unclip ||
+                               (g_game_version >= 190 && framepace_screen_visible_190(4));
+            if (g_off_layout && !unclip_wide && g > 1.001f && !widescreen_map_open(g)) {
+                int b0 = (int)floorf(w * (1 - 1 / g) * 0.5f), b1 = w - b0;
+                if (x < b0) { sw -= b0 - x; x = b0; }
+                if (x + sw > b1) sw = b1 - x;
+            } else if (sw > 0 && sh > 0 && g < 0.999f && !widescreen_cropped()) {
+                int b0 = (int)floorf(h * (1.0f - g) * 0.5f), b1 = h - b0;
+                int pad = widescreen_map_open(g) ? 8 : 28;
+                if (y <= b0 + pad) { sh += y; y = 0; }
+                if (y + sh >= b1 - pad) { sh = h - y; }
+            }
+            if (comp_clip_554 && !widescreen_map_open(g)) {
+                float ui_w_px = (g > 1.001f) ? ((float)w / g) : (float)w;
+                int half_px = (int)ceilf((554.0f / 640.0f) * ui_w_px * 0.5f);
+                int c0 = w / 2 - half_px, c1 = w / 2 + half_px;
+                if (x < c0) { sw -= c0 - x; x = c0; }
+                if (x + sw > c1) sw = c1 - x;
+                if (sw < 0) sw = 0;
+            }
         }
     }
     if (x >= w || y >= h) { x = y = 0; sw = sh = 0; }
@@ -4185,6 +4233,9 @@ static VkRect2D scissor_rect(void) {
     if (y + sh > h) sh = h - y;
     if (sw < 0) sw = 0;
     if (sh < 0) sh = 0;
+    if (use_cache)
+        draw_scissor_cache_store(&g_sc_cache, st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3],
+                                 w, h, vp_sx, vp_sy, vp_ox, vp_oy, t0_grp, x, y, (uint32_t)sw, (uint32_t)sh);
     return (VkRect2D){{x, y}, {(uint32_t)sw, (uint32_t)sh}};
 }
 
@@ -6820,6 +6871,30 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
 static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
     static const uint8_t zeros[0x10000];
     if (k == 0) {
+        uint64_t size = si->cbuf_size[0] > 0x800u ? 0x800u : (si->cbuf_size[0] ? si->cbuf_size[0] : 256);
+        if (size < 0x500 && stage == 5) size = 0x500;
+        int ds = (stage == 5) ? 2 : (stage == 1) ? 1 : 0;
+        uint64_t frame = renderer_present_count();
+        if (g_cbuf_drv_frame != frame) {
+            g_cbuf_drv_frame = frame;
+            cbuf_drv_reset(&g_cbuf_drv_ring);
+            cbuf_drv_hot_reset(&g_cbuf_drv_hot);
+        }
+        bool dedup_on = cbuf_dedup_on();
+        // Graphics VS (0) and FS (1) map 1-to-1 to hot slots 0/1 and pack ONLY st.sbuf[stage].
+        bool hot_on = draw_opt_on() && dedup_on && (stage == 0 || stage == 1);
+        uint64_t pending = vk_pending_seq(), done = ~0ull;
+        if (hot_on) {
+            uint64_t hit_seq = 0, hit_buf = 0, hit_off = 0;
+            if (cbuf_drv_hot_lookup(&g_cbuf_drv_hot, ds, frame, st_sbuf_gen[stage], size, &hit_seq, &hit_buf, &hit_off)) {
+                VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
+                if (hit_seq == pending || vk_transient_pin(vb, &done, pending)) {
+                    stat_cbuf_checks++;
+                    stat_cbuf_hits++;
+                    return ubo_span((VkSpan){vb, hit_off, NULL}, size);
+                }
+            }
+        }
         uint32_t drv[0x800 / 4] = {0};
         if (stage == 5) {
             drv[0x200 / 4] = gx; drv[0x204 / 4] = gy; drv[0x208 / 4] = gz;
@@ -6838,14 +6913,8 @@ static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, 
                 e[2] = (uint32_t)st.sbuf[stage][i].size;
             }
         }
-        uint64_t size = si->cbuf_size[0] > sizeof drv ? sizeof drv : (si->cbuf_size[0] ? si->cbuf_size[0] : 256);
-        if (size < 0x500 && stage == 5) size = 0x500;
-        if (!cbuf_dedup_on())
+        if (!dedup_on)
             return ubo_span(copy_dedupe(stage == 5 ? DEDUPE_DRV_C : stage == 1 ? DEDUPE_DRV_F : DEDUPE_DRV_V, drv, size, 256), size);
-        int ds = (stage == 5) ? 2 : (stage == 1) ? 1 : 0;
-        uint64_t frame = renderer_present_count();
-        if (g_cbuf_drv_frame != frame) { g_cbuf_drv_frame = frame; cbuf_drv_reset(&g_cbuf_drv_ring); }
-        uint64_t pending = vk_pending_seq(), done = ~0ull;
         uint64_t h0 = 0, h1 = 0, hit_seq = 0, hit_buf = 0, hit_off = 0;
         cbuf_hash128(drv, size, &h0, &h1);
         stat_cbuf_checks++;
@@ -6853,11 +6922,13 @@ static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, 
             VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
             if (hit_seq == pending || vk_transient_pin(vb, &done, pending)) {
                 stat_cbuf_hits++;
+                if (hot_on) cbuf_drv_hot_store(&g_cbuf_drv_hot, ds, frame, st_sbuf_gen[stage], size, hit_seq, hit_buf, hit_off);
                 return ubo_span((VkSpan){vb, hit_off, NULL}, size);
             }
         }
         VkSpan sp = vk_transient_copy(drv, size, 256);
         cbuf_drv_store(&g_cbuf_drv_ring, ds, pending, drv, size, h0, h1, (uint64_t)(uintptr_t)sp.buf, sp.off);
+        if (hot_on) cbuf_drv_hot_store(&g_cbuf_drv_hot, ds, frame, st_sbuf_gen[stage], size, pending, (uint64_t)(uintptr_t)sp.buf, sp.off);
         return ubo_span(sp, size);
     }
     if (k == 1) {  // compiler constants stored after the shader code
@@ -11717,8 +11788,9 @@ static void draw_(CmdRec *r, bool indexed) {
             extern bool widescreen_ui_centred(void);
             g_wide_backdrop = false;
             NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL, *t;
+            uint8_t rt_grp = rt0_scale_group(rt);
             float sx, sy;
-            if (widescreen_ui_centred() && rt && vk_texture_scale_group(rt) == RS_OUT && pr->fi && pr->fi->ntex) {
+            if (rt && rt_grp == RS_OUT && widescreen_ui_centred() && pr->fi && pr->fi->ntex) {
                 for (int ti = 0; ti < pr->fi->ntex; ti++) {
                     t = shader_texture_object(1, &pr->fi->tex[ti]);
                     if (t && t->target == 1) {
@@ -11734,7 +11806,7 @@ static void draw_(CmdRec *r, bool indexed) {
             // the page layer slides off the middle with the page (its next page showed past the screen's side)
             g_off_layout = false;
             const Range *u = &st.ubuf[0][0];
-            if (widescreen_ui_centred() && rt && vk_texture_scale_group(rt) == RS_OUT && u->addr && u->size >= 64) {
+            if (rt && rt_grp == RS_OUT && widescreen_ui_centred() && u->addr && u->size >= 64) {
                 // (text: one matrix, its constants shorter than a pane's - the labels, not clipped, slid past the sides)
                 const float *f = (const float *)(uintptr_t)u->addr;
                 bool layout = f[12] == 0 && f[13] == 0 && f[14] == -1.0f;
@@ -11823,7 +11895,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     // S2NFG, S2NSR: the scene's camera, from the first G-buffer draw of the frame that has it (s2nfg.c)
     if (st.rt.depth && st.rt.ncolor >= 3 && st.rt.color[0] && s2_scene_wanted() && !s2_scene_done() &&
-        vk_texture_scale_group(st.rt.color[0]) == RS_SCENE)
+        rt0_scale_group(st.rt.color[0]) == RS_SCENE)
         for (int b = 0; b < 6 && !s2_scene_done(); b++)
             s2_scene_draw((const void *)(uintptr_t)st.ubuf[0][b].addr, st.ubuf[0][b].size, b, st.rt.depth, st.viewport[0][2], st.viewport[0][3]);
     if (g_debug_frame) debug_draw(pr, r, indexed);
@@ -12227,7 +12299,10 @@ static void draw_(CmdRec *r, bool indexed) {
             const char *e = getenv("LARECOMP_MALI_STATE_REBIND");
             rebind = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x13B5;
         }
-        if (rebind) ss.known &= ~(uint32_t)(SS_DT | SS_DW | SS_DOP | SS_STEN | SS_SFACE0 | SS_SFACE1 | SS_DBE | SS_DB);
+        if (rebind) {
+            ss.known &= ~(uint32_t)(SS_DT | SS_DW | SS_DOP | SS_STEN | SS_SFACE0 | SS_SFACE1 | SS_DBE | SS_DB);
+            st_dyn_dirty |= DYN_DS | DYN_STEN | DYN_POFF;
+        }
     }
 #ifdef __ANDROID__
     if (g_vk.dyn_vi && ss_need(SS_VI, ss.vi_gen == vi_gen && ss.vi_mask == pr->vi->attr_mask)) {
@@ -12245,55 +12320,79 @@ static void draw_(CmdRec *r, bool indexed) {
         cs_dsub_t0_ = now_;
     }
 
-    // ---- depth / stencil (dynamic; without extended dynamic state the calls but the masks' do nothing - device.c - and
-    // the pipeline has them, PipeKey.fx)
-    if (ss_need(SS_DT, ss.dt == (VkBool32)dt)) { ss.dt = dt; vkCmdSetDepthTestEnable(cb, dt); }
-    if (ss_need(SS_DW, ss.dw == dw)) { ss.dw = dw; vkCmdSetDepthWriteEnable(cb, dw); }
-    if (ss_need(SS_DOP, ss.dop == dop)) { ss.dop = dop; vkCmdSetDepthCompareOp(cb, dop); }  // (EQUAL's tolerance: above)
-    if (ss_need(SS_STEN, ss.sten == (VkBool32)sten)) { ss.sten = sten; vkCmdSetStencilTestEnable(cb, sten); }
-    if (sten) {
-        for (int f = 0; f < 2; f++) {
-            VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-            const uint32_t *v = sface[f];
-            if (!ss_need(f ? SS_SFACE1 : SS_SFACE0, !memcmp(v, ss.sface[f], sizeof sface[f]))) continue;
-            memcpy(ss.sface[f], v, sizeof sface[f]);
-            vkCmdSetStencilOp(cb, face, (VkStencilOp)v[0], (VkStencilOp)v[1], (VkStencilOp)v[2], (VkCompareOp)v[3]);
-            vkCmdSetStencilCompareMask(cb, face, v[4]);
-            vkCmdSetStencilWriteMask(cb, face, v[5]);
-            vkCmdSetStencilReference(cb, face, v[6]);
-        }
-    }
-    if (ss_need(SS_BC, !memcmp(ss.bc, st.blend_color, sizeof ss.bc))) { memcpy(ss.bc, st.blend_color, sizeof ss.bc); vkCmdSetBlendConstants(cb, st.blend_color); }
-
-    // ---- rasterizer (as above: computed before the pipeline)
-    if (ss_need(SS_CULL, ss.cull == cm)) { ss.cull = cm; vkCmdSetCullMode(cb, cm); }
-    if (ss_need(SS_FF, ss.ff == ff)) { ss.ff = ff; vkCmdSetFrontFace(cb, ff); }
-    if (ss_need(SS_TOPO, ss.topo == tp)) { ss.topo = tp; vkCmdSetPrimitiveTopology(cb, tp); }
-    if (g_vk.eds2 && ss_need(SS_PRE, ss.pre == pre)) { ss.pre = pre; vkCmdSetPrimitiveRestartEnable(cb, pre); }
+    // ---- depth / stencil & rasterizer (dynamic; skipped via st_dyn_dirty bitmask when unchanged)
     {
-        float f[3] = {0, 0, 0};
-        static int off = -1;
-        if (off < 0) off = getenv("LARECOMP_NO_DEPTH_BIAS") != NULL;
-        bool on = (st.poly[3] & 4) && !off;
-        if (on) memcpy(f, st.poly_offset, sizeof f);
-        {   // (diagnosis) LARECOMP_D16_BIAS_SCALE=<k>: the constant bias times k on D16 targets (the shadow maps) - a
-            // driver taking D16's unit as 24-bit depth's would leave them 256 times less bias (acne along the terrain)
-            static float k16 = -1;
-            if (k16 < 0) k16 = getenv("LARECOMP_D16_BIAS_SCALE") ? (float)atof(getenv("LARECOMP_D16_BIAS_SCALE")) : 0;
-            if (k16 > 0 && on && st.rt.depth && st.rt.depth->backend &&
-                ((TexBackend *)st.rt.depth->backend)->format == VK_FORMAT_D16_UNORM) f[1] *= k16;
-            // The game's D16 kept as D32 or D24 (textures.c depth16; Maleoon's Automatic): its constant bias is in D16
-            // units (1/65535), the wider format's unit 256 times smaller (D24 exactly; D32 for depths of 0.5 and up).
-            // Unscaled, the shadow maps' surfaces shadowed themselves: terrain and characters dark under a bright sky
-            // (#516). LARECOMP_DEPTH16_BIAS=<k>: k instead of 256 (1: as before)
-            static float kw = -1;
-            if (kw < 0) kw = getenv("LARECOMP_DEPTH16_BIAS") ? (float)atof(getenv("LARECOMP_DEPTH16_BIAS")) : 256.0f;
-            if (on && st.rt.depth && st.rt.depth->backend &&
-                vk_depth16_wide(st.rt.depth->format, ((TexBackend *)st.rt.depth->backend)->format)) f[1] *= kw;
+        uint32_t req_a = SS_DT | SS_DW | SS_DOP | SS_STEN | SS_BC | SS_CULL | SS_FF | SS_TOPO | SS_DB;
+        if (g_vk.eds2) req_a |= SS_PRE | SS_DBE;
+        if (sten) req_a |= SS_SFACE0 | SS_SFACE1;
+        if (st.rt.depth != st_dyn_last_depth) st_dyn_dirty |= DYN_POFF;
+        bool skip_a = draw_opt_on() && ss_on && !(st_dyn_dirty & DYN_PART_A) &&
+                      (ss.known & req_a) == req_a &&
+                      st_dyn_last_pd == pass_depth && st_dyn_last_ps == pass_stencil &&
+                      st_dyn_last_fy == vkey.flip_y && st_dyn_last_fx == vkey.flip_x &&
+                      st_dyn_last_tp == tp && st_dyn_last_pre == pre &&
+                      st_dyn_last_sten == sten && st_dyn_last_depth == st.rt.depth;
+        if (!skip_a) {
+            if (ss_need(SS_DT, ss.dt == (VkBool32)dt)) { ss.dt = dt; vkCmdSetDepthTestEnable(cb, dt); }
+            if (ss_need(SS_DW, ss.dw == dw)) { ss.dw = dw; vkCmdSetDepthWriteEnable(cb, dw); }
+            if (ss_need(SS_DOP, ss.dop == dop)) { ss.dop = dop; vkCmdSetDepthCompareOp(cb, dop); }  // (EQUAL's tolerance: above)
+            if (ss_need(SS_STEN, ss.sten == (VkBool32)sten)) { ss.sten = sten; vkCmdSetStencilTestEnable(cb, sten); }
+            if (sten) {
+                for (int f = 0; f < 2; f++) {
+                    VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+                    const uint32_t *v = sface[f];
+                    if (!ss_need(f ? SS_SFACE1 : SS_SFACE0, !memcmp(v, ss.sface[f], sizeof sface[f]))) continue;
+                    memcpy(ss.sface[f], v, sizeof sface[f]);
+                    vkCmdSetStencilOp(cb, face, (VkStencilOp)v[0], (VkStencilOp)v[1], (VkStencilOp)v[2], (VkCompareOp)v[3]);
+                    vkCmdSetStencilCompareMask(cb, face, v[4]);
+                    vkCmdSetStencilWriteMask(cb, face, v[5]);
+                    vkCmdSetStencilReference(cb, face, v[6]);
+                }
+            }
+            if (ss_need(SS_BC, !memcmp(ss.bc, st.blend_color, sizeof ss.bc))) { memcpy(ss.bc, st.blend_color, sizeof ss.bc); vkCmdSetBlendConstants(cb, st.blend_color); }
+
+            // ---- rasterizer (as above: computed before the pipeline)
+            if (ss_need(SS_CULL, ss.cull == cm)) { ss.cull = cm; vkCmdSetCullMode(cb, cm); }
+            if (ss_need(SS_FF, ss.ff == ff)) { ss.ff = ff; vkCmdSetFrontFace(cb, ff); }
+            if (ss_need(SS_TOPO, ss.topo == tp)) { ss.topo = tp; vkCmdSetPrimitiveTopology(cb, tp); }
+            if (g_vk.eds2 && ss_need(SS_PRE, ss.pre == pre)) { ss.pre = pre; vkCmdSetPrimitiveRestartEnable(cb, pre); }
+            {
+                float f[3] = {0, 0, 0};
+                static int off = -1;
+                if (off < 0) off = getenv("LARECOMP_NO_DEPTH_BIAS") != NULL;
+                bool on = (st.poly[3] & 4) && !off;
+                if (on) memcpy(f, st.poly_offset, sizeof f);
+                {   // (diagnosis) LARECOMP_D16_BIAS_SCALE=<k>: the constant bias times k on D16 targets (the shadow maps) - a
+                    // driver taking D16's unit as 24-bit depth's would leave them 256 times less bias (acne along the terrain)
+                    static float k16 = -1;
+                    if (k16 < 0) k16 = getenv("LARECOMP_D16_BIAS_SCALE") ? (float)atof(getenv("LARECOMP_D16_BIAS_SCALE")) : 0;
+                    if (k16 > 0 && on && st.rt.depth && st.rt.depth->backend &&
+                        ((TexBackend *)st.rt.depth->backend)->format == VK_FORMAT_D16_UNORM) f[1] *= k16;
+                    // The game's D16 kept as D32 or D24 (textures.c depth16; Maleoon's Automatic): its constant bias is in D16
+                    // units (1/65535), the wider format's unit 256 times smaller (D24 exactly; D32 for depths of 0.5 and up).
+                    // Unscaled, the shadow maps' surfaces shadowed themselves: terrain and characters dark under a bright sky
+                    // (#516). LARECOMP_DEPTH16_BIAS=<k>: k instead of 256 (1: as before)
+                    static float kw = -1;
+                    if (kw < 0) kw = getenv("LARECOMP_DEPTH16_BIAS") ? (float)atof(getenv("LARECOMP_DEPTH16_BIAS")) : 256.0f;
+                    if (on && st.rt.depth && st.rt.depth->backend &&
+                        vk_depth16_wide(st.rt.depth->format, ((TexBackend *)st.rt.depth->backend)->format)) f[1] *= kw;
+                }
+                if (equal_tol) { f[1] -= 8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
+                if (g_vk.eds2 && ss_need(SS_DBE, ss.dbe == (VkBool32)on)) { ss.dbe = on; vkCmdSetDepthBiasEnable(cb, on); }
+                if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); vkCmdSetDepthBias(cb, f[1], f[2], f[0]); }
+            }
+            if (ss_on) {
+                st_dyn_dirty &= ~DYN_PART_A;
+                st_dyn_last_pd = pass_depth;
+                st_dyn_last_ps = pass_stencil;
+                st_dyn_last_fy = vkey.flip_y;
+                st_dyn_last_fx = vkey.flip_x;
+                st_dyn_last_tp = tp;
+                st_dyn_last_pre = pre;
+                st_dyn_last_sten = sten;
+                st_dyn_last_depth = st.rt.depth;
+            }
         }
-        if (equal_tol) { f[1] -= 8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
-        if (g_vk.eds2 && ss_need(SS_DBE, ss.dbe == (VkBool32)on)) { ss.dbe = on; vkCmdSetDepthBiasEnable(cb, on); }
-        if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); vkCmdSetDepthBias(cb, f[1], f[2], f[0]); }
     }
 
     // ---- textures first (their scales feed the widescreen decision and the rscale table), then the viewport
@@ -12409,12 +12508,24 @@ static void draw_(CmdRec *r, bool indexed) {
             vp_oy = (ph - st.rt.color[0]->height * u) * 0.5f;
         }
     }
-    {   // camera-attached effects sized for 16:9 are widened with the view (runtime/hle/widescreen.c)
+    if (!draw_opt_on() || !ss_on || (st_dyn_dirty & DYN_VP) || !(ss.known & SS_VP) ||
+        !st_vp_valid || !st_vp_lscale_ok ||
+        st_vp_lsx != vp_sx || st_vp_lsy != vp_sy || st_vp_lox != vp_ox || st_vp_loy != vp_oy ||
+        st_vp_lx != vp[0] || st_vp_ly != vp[1] || st_vp_lw != vp[2] || st_vp_lh != vp[3] ||
+        st_vp_lzn != zn || st_vp_lzf != zf) {
         extern float widescreen_effect_stretch(uint64_t fs_hash);
         float k = widescreen_effect_stretch(g_cur_fs_hash);
         float vx = vp[0] * vp_sx + vp_ox, vw = vp[2] * vp_sx;
         if (k > 1.0f) { vx -= vw * (k - 1) / 2; vw *= k; }
         set_viewport(vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, zn, zf);
+        if (ss_on) {
+            st_dyn_dirty &= ~DYN_VP;
+            st_vp_valid = true;
+            st_vp_lscale_ok = (k <= 1.0f);
+            st_vp_lsx = vp_sx; st_vp_lsy = vp_sy; st_vp_lox = vp_ox; st_vp_loy = vp_oy;
+            st_vp_lx = vp[0]; st_vp_ly = vp[1]; st_vp_lw = vp[2]; st_vp_lh = vp[3];
+            st_vp_lzn = zn; st_vp_lzf = zf;
+        }
         if (g_debug_frame) {
             VkRect2D sr = scissor_rect();
             LOG("[draw]   vp %.2f %.2f %.2f %.2f (stretch %.3f, fs hash %016llx) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",
@@ -12422,8 +12533,14 @@ static void draw_(CmdRec *r, bool indexed) {
                 sr.extent.width, sr.extent.height, st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3], pass_w, pass_h,
                 vp_sx, vp_sy);
         }
+    } else if (g_debug_frame) {
+        VkRect2D sr = scissor_rect();
+        LOG("[draw]   vp (cached) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",
+            sr.offset.x, sr.offset.y, sr.extent.width, sr.extent.height,
+            st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3], pass_w, pass_h, vp_sx, vp_sy);
     }
     apply_scissor();
+    st_dyn_dirty &= ~DYN_SC;
     if (cs_dsub_t0_) {
         uint64_t now_ = vk_cpu_split_ticks();
         g_csplit.dyn_ticks += (now_ - cs_dsub_t0_) * 16u;
@@ -14090,9 +14207,9 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_BIND_BLEND: { uint8_t *b = x; pipeline_dirty |= memcmp(st.blend[b[0] & 7], b, 8) != 0; memcpy(st.blend[b[0] & 7], b, 8); break; }
         case CMD_BIND_CHANNEL_MASK: pipeline_dirty |= memcmp(&st.channel_mask, x, 4) != 0; memcpy(&st.channel_mask, x, 4); break;
         case CMD_BIND_COLOR: pipeline_dirty |= memcmp(st.color_state, x, 4) != 0; memcpy(st.color_state, x, 4); break;
-        case CMD_BIND_DEPTH_STENCIL: memcpy(st.ds, x, 8); break;
+        case CMD_BIND_DEPTH_STENCIL: st_dyn_dirty |= DYN_DS | DYN_STEN; memcpy(st.ds, x, 8); break;
         case CMD_BIND_MULTISAMPLE: pipeline_dirty |= st.ms[0xC] != ((uint8_t *)x)[0xC]; memcpy(st.ms, x, 0x18); break;
-        case CMD_BIND_POLYGON: pipeline_dirty |= st.poly[2] != ((uint8_t *)x)[2]; memcpy(st.poly, x, 4); break;
+        case CMD_BIND_POLYGON: st_dyn_dirty |= DYN_POLY | DYN_POFF; pipeline_dirty |= st.poly[2] != ((uint8_t *)x)[2]; memcpy(st.poly, x, 4); break;
         case CMD_BIND_VERTEX_ATTRIB: {
             int n = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
             bool chg = n != st.nattrib || memcmp(st.attrib, x, n * 4) != 0;
@@ -14115,10 +14232,12 @@ static void exec_list(uint64_t handle, int depth) {
             for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(&st.vbuf[r->x[0] + i], (uint8_t *)x + i * 16, 16);
             break;
         case CMD_BIND_UNIFORM_BUFFERS:
+            if (r->x[0] == 5) st_sbuf_gen[5]++;
             for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 18 && r->x[0] < 6; i++)
                 memcpy(&st.ubuf[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 16, 16);
             break;
         case CMD_BIND_STORAGE_BUFFERS:
+            if (r->x[0] < 6) st_sbuf_gen[r->x[0]]++;
             for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 16 && r->x[0] < 6; i++)
                 memcpy(&st.sbuf[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 16, 16);
             break;
@@ -14161,16 +14280,20 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_SET_VIEWPORTS:
+            st_dyn_dirty |= DYN_VP;
             for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(st.viewport[r->x[0] + i], (uint8_t *)x + i * 16, 16);
             break;
         case CMD_SET_SCISSORS:
+            st_dyn_dirty |= DYN_SC;
             for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(st.scissor[r->x[0] + i], (uint8_t *)x + i * 16, 16);
             break;
         case CMD_SET_DEPTH_RANGES:
+            st_dyn_dirty |= DYN_VP;
             for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(st.depth_range[r->x[0] + i], (uint8_t *)x + i * 8, 8);
             break;
-        case CMD_SET_BLEND_COLOR: memcpy(st.blend_color, x, 16); break;
+        case CMD_SET_BLEND_COLOR: st_dyn_dirty |= DYN_BC; memcpy(st.blend_color, x, 16); break;
         case CMD_SET_STENCIL: {
+            st_dyn_dirty |= DYN_STEN;
             int face = (int)r->x[0];
             for (int f = 0; f < 2; f++) {
                 if (!(face & (1 << f))) continue;
@@ -14187,8 +14310,8 @@ static void exec_list(uint64_t handle, int depth) {
             if (lg) LOG("[lines] %s %.3f\n", r->op == CMD_SET_LINE_WIDTH ? "line width" : "point size", r->f[0]);
             break;
         }
-        case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
-        case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
+        case CMD_SET_POLYGON_OFFSET: st_dyn_dirty |= DYN_POFF; memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
+        case CMD_SET_PRIMITIVE_RESTART: st_dyn_dirty |= DYN_PRE; st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_DEPTH_CLAMP: pipeline_dirty |= st.depth_clamp != (r->x[0] != 0); st.depth_clamp = r->x[0] != 0; break;
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
         case CMD_CLEAR_COLOR: {
@@ -14232,6 +14355,7 @@ static void exec_list(uint64_t handle, int depth) {
             vk_end_pass();
             st.rt = saved;
             memcpy(st.scissor[0], sc, sizeof sc);
+            st_dyn_dirty |= DYN_SC;
             st.rt_dirty = true;
             break;
         }
