@@ -123,6 +123,50 @@ static void copy_surface(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t
     uint32_t width_gobs = (row_bytes + 63) / 64;
     uint32_t gob_rows = 8u << bh_log2;
     uint64_t blocks_rows = (hb + gob_rows - 1) / gob_rows;
+    const uint64_t step = 512ull << (bh_log2 + bd_log2);
+    const uint64_t total_bytes = (uint64_t)row_bytes * hb * d;
+    if (total_bytes >= (512u << 10) && row_bytes >= 64) {
+        // Large surfaces (>= 512 KiB): unpack in 8-row GOB bands so all 8 rows of one
+        // 512-byte GOB stay hot in L1 cache before advancing to the next GOB column.
+        for (uint32_t z = 0; z < d; z++) {
+            uint64_t slice_base = (uint64_t)z * hb;
+            for (uint32_t y0 = 0; y0 < hb; y0 += 8) {
+                uint32_t y_end = y0 + 8 < hb ? y0 + 8 : hb;
+                uint64_t gob_base = gob_offset(0, y0, z, width_gobs, bh_log2, bd_log2, blocks_rows);
+                uint32_t x = 0;
+                for (; row_bytes - x >= 64; x += 64, gob_base += step) {
+                    for (uint32_t y = y0; y < y_end; y++) {
+                        uint32_t yi = y & 7u;
+                        uint64_t ro = ((uint64_t)(yi >> 1) << 6) | ((uint64_t)(yi & 1u) << 4);
+                        uint64_t lo = (slice_base + y) * row_bytes + x;
+                        uint64_t g0 = gob_base + ro;
+                        if (to_linear) {
+                            memcpy(dst + lo, src + g0, 16);
+                            memcpy(dst + lo + 16, src + g0 + 32, 16);
+                            memcpy(dst + lo + 32, src + g0 + 256, 16);
+                            memcpy(dst + lo + 48, src + g0 + 288, 16);
+                        } else {
+                            memcpy(dst + g0, src + lo, 16);
+                            memcpy(dst + g0 + 32, src + lo + 16, 16);
+                            memcpy(dst + g0 + 256, src + lo + 32, 16);
+                            memcpy(dst + g0 + 288, src + lo + 48, 16);
+                        }
+                    }
+                }
+                for (uint32_t y = y0; y < y_end; y++) {
+                    uint8_t *lin = dst + (slice_base + y) * row_bytes;
+                    const uint8_t *lin_src = src + (slice_base + y) * row_bytes;
+                    for (uint32_t tx = x; tx < row_bytes; tx += 16) {
+                        uint32_t n = row_bytes - tx < 16 ? row_bytes - tx : 16;
+                        uint64_t o = gob_offset(tx, y, z, width_gobs, bh_log2, bd_log2, blocks_rows);
+                        if (to_linear) memcpy(lin + tx, src + o, n);
+                        else memcpy(dst + o, lin_src + tx, n);
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (uint32_t z = 0; z < d; z++) {
         for (uint32_t y = 0; y < hb; y++) {
             uint8_t *lin = dst + ((uint64_t)z * hb + y) * row_bytes;
@@ -131,7 +175,6 @@ static void copy_surface(const uint8_t *src, uint8_t *dst, uint32_t wb, uint32_t
             // Adjacent GOB columns are one whole block apart at this y and z.
             uint32_t x = 0;
             uint64_t sector = gob_offset(0, y, z, width_gobs, bh_log2, bd_log2, blocks_rows);
-            const uint64_t step = 512ull << (bh_log2 + bd_log2);
             for (; row_bytes - x >= 64; x += 64, sector += step) {
                 if (to_linear) {
                     memcpy(lin + x, src + sector, 16);

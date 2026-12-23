@@ -73,6 +73,7 @@ typedef VkSpan CbwinSpan;
 #include "vfx_snap_guard.h"
 #include "fb_policy.h"
 #include "cbuf_dedup.h"
+#include "flush_policy.h"
 #include "push_desc_cache.h"
 #ifdef __ANDROID__
 #include "device_compat.h"
@@ -107,6 +108,10 @@ static uint64_t stat_cbuf_checks, stat_cbuf_hits, stat_cbuf_big_bytes, stat_cbwi
 static uint64_t stat_fb_color_dwrite, stat_fb_color_nodwrite, stat_fb_color_mrt_nodwrite;
 static uint64_t stat_fb_dw_bar, stat_fb_dw_rt, stat_fb_dw_fresh, stat_fb_dw_new;
 static uint64_t stat_fb_depth, stat_fb_inplace, stat_fb_reused;
+static VkFlushPolicy g_flush_policy;
+static bool g_flush_policy_inited;
+static VkFlushCause g_next_flush_cause = VK_FL_OTHER;
+static bool g_list_has_sync;
 static VfxGpuWriteGuard g_vfx_guard;               // (render-thread only: in-flight GPU-written heap ranges)
 // LARECOMP_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
 // sets = descriptor sets incl. cbuf copies, vtx = index scan + vertex copies, submit = vkQueueSubmit2)
@@ -1359,6 +1364,8 @@ static bool dchain_after;        // that dispatch's barrier after it is still ow
 
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
+    VkFlushCause fl_cause = (wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE) ? VK_FL_PRESENT : g_next_flush_cause;
+    g_next_flush_cause = VK_FL_OTHER;
     vk_end_pass();
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
@@ -1456,6 +1463,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     }
     cur_sub = (cur_sub + 1) % SUBS;
     stat_flushes++;
+    vk_flush_policy_on_submitted(&g_flush_policy, fl_cause);
     cum_submits++;
     vk_collect_dead();
     g_exec_s = (uint32_t)(SDL_GetTicksNS() / 1000000000ull);  // (Prog.used_s)
@@ -1468,6 +1476,7 @@ void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_
 
 #ifdef __ANDROID__
 static void submit_profiled_split(enum GpSplit reason) {
+    g_next_flush_cause = (reason == GP_FIRST_PART) ? VK_FL_KICK : VK_FL_BAR;
     if (!g_gpuprof_frame || !gp_log_submits || !gp_n || gp_n >= GP_MAX - 1) {
         renderer_submit();
         return;
@@ -1481,13 +1490,23 @@ static void submit_profiled_split(enum GpSplit reason) {
 }
 #endif
 
+void renderer_submit_if_pending(void) {
+    Sub *s = sub();
+    if (s->main_begun || s->upload_begun) {
+        g_next_flush_cause = VK_FL_SYNC;
+        renderer_submit();
+    }
+}
+
 void renderer_flush(void) {
+    g_next_flush_cause = VK_FL_SYNC;
     renderer_submit();
     if (!wait_why) wait_why = "flush";
     vk_wait_seq(submit_seq);
 }
 
 void renderer_sync(void) {
+    renderer_submit_if_pending();
     pthread_mutex_lock(&seq_lock);
     uint64_t s = submit_seq;
     pthread_mutex_unlock(&seq_lock);
@@ -1797,6 +1816,9 @@ static uint64_t gcopy_gen;  // bumped to drop every shared copy (guest memory wr
 static CbufDrvRing g_cbuf_drv_ring;
 static uint64_t g_cbuf_drv_frame = ~0ull;
 static CbufDedupCache g_cbuf_dedup;
+static CbufHotCache g_cbuf_hot;
+static CbufBigCache g_cbuf_big;
+static UboDirectHotCache g_ubo_direct_hot;
 static int cbuf_opt_on(void) {
     static int on = -1;
     if (on < 0) {
@@ -1813,12 +1835,19 @@ static int cbuf_dedup_on(void) {
     }
     return on;
 }
-static bool vk_transient_pin(VkBuffer buf, uint64_t *done_io, uint64_t pending) {
+static bool vk_transient_pin_cached(VkBuffer buf, uint32_t *chunk_idx_io, uint64_t *done_io, uint64_t pending) {
     if (!buf) return false;
     if (*done_io == ~0ull) *done_io = vk_completed_seq();
     uint64_t done = *done_io;
+    if (chunk_idx_io && *chunk_idx_io < (uint32_t)nchunks && chunks[*chunk_idx_io].buf == buf) {
+        Chunk *c = &chunks[*chunk_idx_io];
+        if (c->seq <= done) return false;
+        if (c->seq < pending) c->seq = pending;
+        return true;
+    }
     for (int i = 0; i < nchunks; i++) {
         if (chunks[i].buf == buf) {
+            if (chunk_idx_io) *chunk_idx_io = (uint32_t)i;
             if (chunks[i].seq <= done) return false;
             if (chunks[i].seq < pending) chunks[i].seq = pending;
             return true;
@@ -1826,16 +1855,27 @@ static bool vk_transient_pin(VkBuffer buf, uint64_t *done_io, uint64_t pending) 
     }
     return false;
 }
+static uint32_t vk_transient_chunk_idx(VkBuffer buf) {
+    if (active >= 0 && chunks[active].buf == buf) return (uint32_t)active;
+    for (int i = 0; i < nchunks; i++)
+        if (chunks[i].buf == buf) return (uint32_t)i;
+    return 0;
+}
 static void cbwin_cache_drop(void);
 static void guest_copy_flush(void) {
     gcopy_gen++;
     gcopy_nactive = 0;
     cbuf_dedup_invalidate_all(&g_cbuf_dedup);
+    cbuf_hot_invalidate_all(&g_cbuf_hot);
+    cbuf_big_invalidate_all(&g_cbuf_big);
+    ubo_direct_hot_invalidate_all(&g_ubo_direct_hot);
     cbuf_drv_reset(&g_cbuf_drv_ring);
     cbwin_cache_drop();
 }
 static void guest_copy_invalidate(uint64_t lo, uint64_t hi) {
     cbuf_dedup_invalidate_range(&g_cbuf_dedup, lo, hi);
+    cbuf_hot_invalidate_range(&g_cbuf_hot, lo, hi);
+    cbuf_big_invalidate_range(&g_cbuf_big, lo, hi);
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40);
     if (gcopy_active_seq != seq) return;
     // A later bind re-adds an invalidated slot. Remove it now so repeated writes cannot fill the list with duplicates (PR #752).
@@ -1867,13 +1907,25 @@ static VkSpan guest_copy_cbuf(uint64_t addr, uint64_t size) {
     cbuf_dedup_begin_frame(&g_cbuf_dedup, frame);
     stat_cbuf_checks++;
     uint64_t hit_seq = 0, hit_buf = 0, hit_off = 0;
-    if (cbuf_addr_lookup(&g_cbuf_dedup, addr, size, &hit_seq, &hit_buf, &hit_off)) {
+    uint32_t hit_cidx = 0;
+    // 1. O(1) render-thread hot micro-cache (skips 4-way set scan & linear chunks[] scan).
+    if (cbuf_hot_lookup(&g_cbuf_hot, frame, addr, size, &hit_seq, &hit_buf, &hit_off, &hit_cidx)) {
         VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
-        if (hit_seq == pending || vk_transient_pin(vb, &done, pending)) {
+        if (hit_seq == pending || vk_transient_pin_cached(vb, &hit_cidx, &done, pending)) {
             stat_cbuf_hits++;
             return (VkSpan){vb, hit_off, NULL};
         }
     }
+    // 2. 4-way per-frame address cache.
+    if (cbuf_addr_lookup(&g_cbuf_dedup, addr, size, &hit_seq, &hit_buf, &hit_off)) {
+        VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
+        if (hit_seq == pending || vk_transient_pin_cached(vb, &hit_cidx, &done, pending)) {
+            cbuf_hot_store(&g_cbuf_hot, frame, pending, addr, size, hit_buf, hit_off, hit_cidx);
+            stat_cbuf_hits++;
+            return (VkSpan){vb, hit_off, NULL};
+        }
+    }
+    // 3. Small/medium content-hash dedup (<= 16 KiB).
     uint64_t h0 = 0, h1 = 0;
     bool hashed = false;
     if (size <= CBUF_HASH_MAX_SIZE) {
@@ -1881,18 +1933,71 @@ static VkSpan guest_copy_cbuf(uint64_t addr, uint64_t size) {
         hashed = true;
         if (cbuf_hash_lookup(&g_cbuf_dedup, size, h0, h1, &hit_seq, &hit_buf, &hit_off)) {
             VkBuffer vb = (VkBuffer)(uintptr_t)hit_buf;
-            if (hit_seq == pending || vk_transient_pin(vb, &done, pending)) {
+            if (hit_seq == pending || vk_transient_pin_cached(vb, &hit_cidx, &done, pending)) {
                 cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, hit_buf, hit_off);
+                cbuf_hot_store(&g_cbuf_hot, frame, pending, addr, size, hit_buf, hit_off, hit_cidx);
                 stat_cbuf_hits++;
                 return (VkSpan){vb, hit_off, NULL};
             }
         }
+    } else if (size <= CBUF_BIG_MAX_SIZE) {
+        // 4. Clean-room chunked dirty-range diff & unchanged-slot reuse for large (big=) UBOs (16..128 KiB).
+        uint64_t big_hashes[CBUF_BIG_MAX_CHUNKS];
+        uint32_t big_nchunks = 0;
+        CbufBigEntry *slot = NULL;
+        CbufBigDiff d = cbuf_big_diff(&g_cbuf_big, addr, size, (const void *)(uintptr_t)addr,
+                                      big_hashes, &big_nchunks, &slot);
+        if (d.found) {
+            VkBuffer old_vb = (VkBuffer)(uintptr_t)slot->buf;
+            uint32_t old_cidx = slot->chunk_idx;
+            if (d.dirty_bytes == 0 &&
+                (slot->seq == pending || vk_transient_pin_cached(old_vb, &old_cidx, &done, pending))) {
+                slot->seq = pending;
+                slot->chunk_idx = old_cidx;
+                cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, slot->buf, slot->off);
+                cbuf_hot_store(&g_cbuf_hot, frame, pending, addr, size, slot->buf, slot->off, old_cidx);
+                stat_cbuf_hits++;
+                return (VkSpan){old_vb, slot->off, NULL};
+            }
+            if (!d.overflow && d.dirty_bytes > 0 && d.dirty_bytes * 2 < size && d.nclean > 0 &&
+                slot->seq < pending && vk_transient_pin_cached(old_vb, &old_cidx, &done, pending)) {
+                VkSpan ns = vk_transient(size, 256);
+                const uint8_t *src = (const uint8_t *)(uintptr_t)addr;
+                uint8_t *dst = (uint8_t *)ns.ptr;
+                for (uint32_t i = 0; i < d.ndirty; i++)
+                    memcpy(dst + d.dirty[i].off, src + d.dirty[i].off, d.dirty[i].len);
+                VkBufferCopy regions[CBUF_BIG_MAX_RANGES];
+                for (uint32_t i = 0; i < d.nclean; i++) {
+                    regions[i] = (VkBufferCopy){slot->off + d.clean[i].off, ns.off + d.clean[i].off, d.clean[i].len};
+                }
+                vkCmdCopyBuffer(vk_upload_cmd(), old_vb, ns.buf, d.nclean, regions);
+                stat_cb_copied += d.dirty_bytes;
+                stat_cbuf_big_bytes += d.dirty_bytes;
+                uint64_t bh = (uint64_t)(uintptr_t)ns.buf;
+                uint32_t ncidx = vk_transient_chunk_idx(ns.buf);
+                cbuf_big_store(&g_cbuf_big, slot, pending, addr, size, bh, ns.off, ncidx, big_hashes, big_nchunks);
+                cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, bh, ns.off);
+                cbuf_hot_store(&g_cbuf_hot, frame, pending, addr, size, bh, ns.off, ncidx);
+                return ns;
+            }
+        }
+        VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+        stat_cb_copied += size;
+        stat_cbuf_big_bytes += size;
+        uint64_t bh = (uint64_t)(uintptr_t)s.buf;
+        uint32_t ncidx = vk_transient_chunk_idx(s.buf);
+        cbuf_big_store(&g_cbuf_big, slot, pending, addr, size, bh, s.off, ncidx, big_hashes, big_nchunks);
+        cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, bh, s.off);
+        cbuf_hot_store(&g_cbuf_hot, frame, pending, addr, size, bh, s.off, ncidx);
+        return s;
     }
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     stat_cb_copied += size;
     if (size > CBUF_HASH_MAX_SIZE) stat_cbuf_big_bytes += size;
     uint64_t bh = (uint64_t)(uintptr_t)s.buf;
+    uint32_t ncidx = vk_transient_chunk_idx(s.buf);
     cbuf_addr_store(&g_cbuf_dedup, pending, addr, size, bh, s.off);
+    cbuf_hot_store(&g_cbuf_hot, frame, pending, addr, size, bh, s.off, ncidx);
     if (hashed) cbuf_hash_store(&g_cbuf_dedup, pending, size, h0, h1, bh, s.off);
     return s;
 }
@@ -2740,7 +2845,7 @@ const char *renderer_stats(void) {
     double cbuf_game_mb = stat_upload_bucket[UP_CBUF_GAME] / 1048576.0;
     double cbuf_total_mb = (stat_upload_bucket[UP_CBUF] + stat_upload_bucket[UP_CBUF_K0] + stat_upload_bucket[UP_CBUF_GAME]) / 1048576.0;
     double cbuf_hit_pct = stat_cbuf_checks ? (100.0 * (double)stat_cbuf_hits / (double)stat_cbuf_checks) : 0.0;
-    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f big=%.1f hit=%.0f%% cbwin=%llu) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu (bar=%llu rt=%llu fr=%llu nw=%llu) c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu\n",
+    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f big=%.1f hit=%.0f%% cbwin=%llu) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu (bar=%llu rt=%llu fr=%llu nw=%llu) c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu | fl: end=%llu kick=%llu cnt=%llu sync=%llu bar=%llu other=%llu coal=%llu\n",
         stat_upload_bucket[UP_VTX] / 1048576.0, stat_upload_bucket[UP_IDX] / 1048576.0,
         cbuf_total_mb, cbuf_k0_mb, cbuf_game_mb, stat_cbuf_big_bytes / 1048576.0, cbuf_hit_pct,
         (unsigned long long)stat_cbwin_xray,
@@ -2753,7 +2858,15 @@ const char *renderer_stats(void) {
         (unsigned long long)stat_fb_color_nodwrite,
         (unsigned long long)stat_fb_color_mrt_nodwrite, (unsigned long long)stat_fb_depth,
         (unsigned long long)stat_fb_inplace, (unsigned long long)stat_fb_reused,
-        (unsigned long long)stat_set_binds, (unsigned long long)stat_push_calls);
+        (unsigned long long)stat_set_binds, (unsigned long long)stat_push_calls,
+        (unsigned long long)g_flush_policy.causes[VK_FL_PRESENT],
+        (unsigned long long)g_flush_policy.causes[VK_FL_KICK],
+        (unsigned long long)g_flush_policy.causes[VK_FL_CNT],
+        (unsigned long long)g_flush_policy.causes[VK_FL_SYNC],
+        (unsigned long long)g_flush_policy.causes[VK_FL_BAR],
+        (unsigned long long)g_flush_policy.causes[VK_FL_OTHER],
+        (unsigned long long)g_flush_policy.coalesced_total);
+    vk_flush_policy_reset_stats(&g_flush_policy);
 #ifdef __ANDROID__
     {
         extern void bench_runner_note_window(double avg_fps, double p1_fps, double botw_gpu_ms,
@@ -7428,8 +7541,15 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
     uint64_t off = addr - HEAP_BASE;
     if ((off & (g_vk.props.limits.minUniformBufferOffsetAlignment - 1)) || size > g_vk.props.limits.maxUniformBufferRange)
         return false;
-    for (uint64_t blk = addr >> 8; blk <= (addr + size - 1) >> 8; blk++)
-        if (ubo_inline_has(blk)) return false;
+    uint32_t ugen = atomic_load_explicit(&ubo_marks.gen, memory_order_acquire);
+    bool cached_ok = false;
+    if (!ubo_direct_hot_lookup(&g_ubo_direct_hot, ugen, addr, size, &cached_ok)) {
+        cached_ok = true;
+        for (uint64_t blk = addr >> 8; blk <= (addr + size - 1) >> 8; blk++)
+            if (ubo_inline_has(blk)) { cached_ok = false; break; }
+        ubo_direct_hot_store(&g_ubo_direct_hot, ugen, addr, size, cached_ok);
+    }
+    if (!cached_ok) return false;
     *out = (VkDescriptorBufferInfo){gmem_buf, off, size};
     return true;
 }
@@ -7468,6 +7588,9 @@ RT_ON_RESET(ubo_inline_reset) {
     atomic_store_explicit(&cbwin_env, -2, memory_order_relaxed);
     atomic_store_explicit(&cbwin_snap_env, -1, memory_order_relaxed);
     cbwin_base_reset(&g_cbwin_cache);
+    cbuf_hot_invalidate_all(&g_cbuf_hot);
+    cbuf_big_invalidate_all(&g_cbuf_big);
+    ubo_direct_hot_invalidate_all(&g_ubo_direct_hot);
 }
 
 // The rows updates write inside [addr, addr + size): the first one's guest address | (the row count (1..64) - 1) << 48,
@@ -7624,6 +7747,9 @@ bool vk_heap_place(uint64_t size) {
     if (!size) return false;
     vk_wait_ready();
     if (gmem_buf) return true;
+    cbuf_hot_invalidate_all(&g_cbuf_hot);
+    cbuf_big_invalidate_all(&g_cbuf_big);
+    ubo_direct_hot_invalidate_all(&g_ubo_direct_hot);
     // Not placed: the heap stays CPU memory copied for the GPU, and the vertex cache and the texture checks need the
     // OS's write tracking - vk_exec_init turns it on only without placed memory at all, so a Turnip that has it but
     // isn't an Adreno 8xx (Automatic) had neither: every vertex and index buffer copied each frame, ~150 MB, 7-9 fps
@@ -13240,6 +13366,7 @@ static void scene_upscale(Prog *pr, CmdRec *r) {
                 scene_up.read_only = fsr4_bridge_output_is_readonly();
                 if (fsr4_bridge_last_used_npu()) {
                     g_fsr4_polish_pending = true;
+                    g_next_flush_cause = VK_FL_BAR;
                     renderer_submit();
                 } else {
                     g_fsr4_polish_pending = (ov_img->width <= 1984u && ov_img->height <= 1408u &&
@@ -13958,6 +14085,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (cbuf_should_wipe_on_barrier(cbuf_opt_on())) cbuf_dedup_invalidate_all(&g_cbuf_dedup);
             break;
         case CMD_FENCE_SYNC: {
+            g_list_has_sync = true;
             static int fence_flush = -1;
             if (fence_flush < 0) fence_flush = getenv("LARECOMP_FENCE_FLUSH") ? 1 : 0;
             if (fence_flush) renderer_flush();
@@ -14021,6 +14149,7 @@ static void exec_list(uint64_t handle, int depth) {
                 }
             }
             if (mode == 2 && type == 0 && !frozen) {  // (type 0: timestamp)
+                g_list_has_sync = true;
                 VkCommandBuffer cb = vk_cmd();  // (first: may begin the buffer, which resets the slot's queries)
                 CounterQ *q = &cq[cur_sub];
                 pthread_mutex_lock(&cq_lock);
@@ -14090,7 +14219,8 @@ void backend_execute(uint64_t handle) {
 #endif
     static int log_lists = -1;  // LARECOMP_LOG_LISTS=1: the command lists of one frame in 120 (draws, passes, time)
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
-    uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_t = log_lists ? plat_now_ns() : 0;
+    uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_disp = stat_dispatches, ll_t = log_lists ? plat_now_ns() : 0;
+    g_list_has_sync = false;
     exec_list(handle, 0);
     if (log_lists && renderer_present_count() % 120 == 0)
         LOG("[lists] frame %llu: list %llx %llu draws %llu passes %.2f ms\n", (unsigned long long)renderer_present_count(),
@@ -14100,8 +14230,24 @@ void backend_execute(uint64_t handle) {
     if (prof) cum_exec += SDL_GetTicksNS() - prof_t0_;
     static int sync_submit = -1;
     if (sync_submit < 0) sync_submit = getenv("LARECOMP_SYNC_SUBMIT") ? 1 : 0;
+    if (!g_flush_policy_inited) {
+        bool coal_on = vk_flush_env_enabled(getenv("LARECOMP_VK_COALESCE_FLUSH"));
+        vk_flush_policy_init(&g_flush_policy, coal_on);
+        g_flush_policy_inited = true;
+        LOG("[vk] smart mid-frame flush coalescing: %s (LARECOMP_VK_COALESCE_FLUSH)\n", coal_on ? "ON" : "OFF");
+    }
+    vk_flush_policy_note_work(&g_flush_policy, (uint32_t)(stat_draws - ll_d),
+                              (uint32_t)(stat_passes - ll_p), (uint32_t)(stat_dispatches - ll_disp));
     if (sync_submit) renderer_flush();
-    else renderer_submit();
+    else {
+        Sub *cur_s = sub();
+        bool pending_cmds = cur_s->main_begun || cur_s->upload_begun;
+        VkFlushCause eff = VK_FL_CNT;
+        if (vk_flush_policy_decide(&g_flush_policy, VK_FL_CNT, g_list_has_sync, pending_cmds, &eff)) {
+            g_next_flush_cause = eff;
+            renderer_submit();
+        }
+    }
 #ifdef __ANDROID__
     game_pending = false;
     if (prewarm_enabled()) prewarm_tick();

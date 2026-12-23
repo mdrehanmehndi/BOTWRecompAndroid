@@ -279,3 +279,282 @@ static inline bool cbuf_cbwin_auto_on(int cbuf_opt_on, bool gmem_placed, bool gc
     if (cbuf_opt_on && gmem_placed) return true;
     return !gmem_placed && gcopy_mode && is_mali;
 }
+
+// --- Stage 1 clean-room: render-thread hot lookup micro-cache & placed-heap direct memo ---
+#define CBUF_HOT_SLOTS 8u
+typedef struct {
+    uint64_t gen;
+    uint64_t frame;
+    uint64_t seq;
+    uint64_t addr;
+    uint64_t size;
+    uint64_t buf;
+    uint64_t off;
+    uint32_t chunk_idx;
+} CbufHotEntry;
+
+typedef struct {
+    CbufHotEntry slots[CBUF_HOT_SLOTS];
+    uint64_t gen;
+} CbufHotCache;
+
+static inline uint32_t cbuf_hot_idx(uint64_t addr, uint64_t size) {
+    uint64_t h = (addr >> 8) ^ (size >> 4) ^ (addr >> 15);
+    return (uint32_t)(h & (CBUF_HOT_SLOTS - 1u));
+}
+
+static inline void cbuf_hot_invalidate_all(CbufHotCache *hc) {
+    hc->gen++;
+    if (hc->gen == 0) {
+        memset(hc->slots, 0, sizeof hc->slots);
+        hc->gen = 1;
+    }
+}
+
+static inline void cbuf_hot_invalidate_range(CbufHotCache *hc, uint64_t lo, uint64_t hi) {
+    if (!hc->gen || hi <= lo) return;
+    for (uint32_t i = 0; i < CBUF_HOT_SLOTS; i++) {
+        CbufHotEntry *e = &hc->slots[i];
+        if (e->gen == hc->gen && e->addr < hi && lo < e->addr + e->size) e->gen = 0;
+    }
+}
+
+static inline bool cbuf_hot_lookup(const CbufHotCache *hc, uint64_t frame, uint64_t addr, uint64_t size,
+                                   uint64_t *out_seq, uint64_t *out_buf, uint64_t *out_off, uint32_t *out_chunk_idx) {
+    if (!hc->gen) return false;
+    const CbufHotEntry *e = &hc->slots[cbuf_hot_idx(addr, size)];
+    if (e->gen == hc->gen && e->frame == frame && e->addr == addr && e->size == size) {
+        *out_seq = e->seq;
+        *out_buf = e->buf;
+        *out_off = e->off;
+        *out_chunk_idx = e->chunk_idx;
+        return true;
+    }
+    return false;
+}
+
+static inline void cbuf_hot_store(CbufHotCache *hc, uint64_t frame, uint64_t seq, uint64_t addr, uint64_t size,
+                                  uint64_t buf, uint64_t off, uint32_t chunk_idx) {
+    if (!hc->gen) hc->gen = 1;
+    hc->slots[cbuf_hot_idx(addr, size)] = (CbufHotEntry){hc->gen, frame, seq, addr, size, buf, off, chunk_idx};
+}
+
+// Micro-cache for ubo_direct() placed-heap checks (skips repeated 256-B ubo_inline_has scans).
+#define UBO_DIRECT_HOT_SLOTS 8u
+typedef struct {
+    uint64_t heap_gen;
+    uint32_t ubo_gen;
+    uint64_t addr;
+    uint64_t size;
+    bool ok;
+} UboDirectHotEntry;
+
+typedef struct {
+    UboDirectHotEntry slots[UBO_DIRECT_HOT_SLOTS];
+    uint64_t heap_gen;
+} UboDirectHotCache;
+
+static inline void ubo_direct_hot_invalidate_all(UboDirectHotCache *dc) {
+    dc->heap_gen++;
+    if (dc->heap_gen == 0) {
+        memset(dc->slots, 0, sizeof dc->slots);
+        dc->heap_gen = 1;
+    }
+}
+
+static inline bool ubo_direct_hot_lookup(const UboDirectHotCache *dc, uint32_t ubo_gen, uint64_t addr, uint64_t size,
+                                         bool *out_ok) {
+    if (!dc->heap_gen) return false;
+    const UboDirectHotEntry *e = &dc->slots[cbuf_hot_idx(addr, size)];
+    if (e->heap_gen == dc->heap_gen && e->ubo_gen == ubo_gen && e->addr == addr && e->size == size) {
+        *out_ok = e->ok;
+        return true;
+    }
+    return false;
+}
+
+static inline void ubo_direct_hot_store(UboDirectHotCache *dc, uint32_t ubo_gen, uint64_t addr, uint64_t size, bool ok) {
+    if (!dc->heap_gen) dc->heap_gen = 1;
+    dc->slots[cbuf_hot_idx(addr, size)] = (UboDirectHotEntry){dc->heap_gen, ubo_gen, addr, size, ok};
+}
+
+// --- Stage 1 clean-room: chunked dirty-range diff & unchanged-slot reuse for large (big=) UBOs ---
+#define CBUF_BIG_CHUNK      1024u
+#define CBUF_BIG_MAX_SIZE   (128u * 1024u)
+#define CBUF_BIG_MAX_CHUNKS (CBUF_BIG_MAX_SIZE / CBUF_BIG_CHUNK)
+#define CBUF_BIG_SLOTS      8u
+#define CBUF_BIG_MAX_RANGES 16u
+
+typedef struct {
+    uint32_t off;
+    uint32_t len;
+} CbufByteRange;
+
+typedef struct {
+    uint64_t gen;
+    uint64_t seq;
+    uint64_t addr;
+    uint64_t size;
+    uint64_t buf;
+    uint64_t off;
+    uint32_t chunk_idx;
+    uint32_t nchunks;
+    uint64_t chunk_hash[CBUF_BIG_MAX_CHUNKS];
+} CbufBigEntry;
+
+typedef struct {
+    CbufBigEntry slots[CBUF_BIG_SLOTS];
+    uint32_t next;
+    uint64_t gen;
+} CbufBigCache;
+
+static inline uint64_t cbuf_chunk_hash64(const void *data, uint64_t size) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h0 = 0x9E3779B97F4A7C15ull ^ size;
+    uint64_t h1 = 0xBF58476D1CE4E5B9ull;
+    uint64_t i = 0;
+    while (i + 16u <= size) {
+        uint64_t w0, w1;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p + i + 8, 8);
+        h0 = (h0 ^ w0) * 0x9E3779B97F4A7C15ull;
+        h1 = (h1 ^ w1) * 0xC2B2AE3D27D4EB4Full;
+        h0 = (h0 << 23) | (h0 >> 41);
+        h1 = (h1 << 29) | (h1 >> 35);
+        i += 16u;
+    }
+    while (i + 8u <= size) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h0 = (h0 ^ w) * 0xD6E8FEB86659FD93ull;
+        i += 8u;
+    }
+    uint64_t tail = 0, sh = 0;
+    while (i < size) {
+        tail |= ((uint64_t)p[i]) << sh;
+        sh += 8u;
+        i++;
+    }
+    if (sh) h1 ^= tail;
+    return cbuf_mix64(h0 ^ (h1 + size));
+}
+
+static inline void cbuf_big_hash_chunks(const void *data, uint64_t size, uint64_t *hashes, uint32_t *out_nchunks) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t n = 0;
+    for (uint64_t off = 0; off < size && n < CBUF_BIG_MAX_CHUNKS; off += CBUF_BIG_CHUNK) {
+        uint64_t len = size - off < CBUF_BIG_CHUNK ? size - off : CBUF_BIG_CHUNK;
+        hashes[n++] = cbuf_chunk_hash64(p + off, len);
+    }
+    *out_nchunks = n;
+}
+
+static inline void cbuf_big_invalidate_all(CbufBigCache *bc) {
+    bc->gen++;
+    if (bc->gen == 0) {
+        memset(bc->slots, 0, sizeof bc->slots);
+        bc->gen = 1;
+    }
+}
+
+static inline void cbuf_big_invalidate_range(CbufBigCache *bc, uint64_t lo, uint64_t hi) {
+    if (!bc->gen || hi <= lo) return;
+    for (uint32_t i = 0; i < CBUF_BIG_SLOTS; i++) {
+        CbufBigEntry *e = &bc->slots[i];
+        if (e->gen == bc->gen && e->addr < hi && lo < e->addr + e->size) e->gen = 0;
+    }
+}
+
+static inline CbufBigEntry *cbuf_big_find(CbufBigCache *bc, uint64_t addr, uint64_t size) {
+    if (!bc->gen || size <= CBUF_HASH_MAX_SIZE || size > CBUF_BIG_MAX_SIZE) return NULL;
+    for (uint32_t i = 0; i < CBUF_BIG_SLOTS; i++) {
+        CbufBigEntry *e = &bc->slots[i];
+        if (e->gen == bc->gen && e->addr == addr && e->size == size) return e;
+    }
+    return NULL;
+}
+
+typedef struct {
+    bool found;
+    bool overflow;
+    uint32_t ndirty;
+    uint32_t nclean;
+    uint64_t dirty_bytes;
+    CbufByteRange dirty[CBUF_BIG_MAX_RANGES];
+    CbufByteRange clean[CBUF_BIG_MAX_RANGES];
+} CbufBigDiff;
+
+// Diff live guest bytes against a cached large UBO slot in 1 KiB chunks, writing new chunk hashes into `new_hashes`.
+static inline CbufBigDiff cbuf_big_diff(CbufBigCache *bc, uint64_t addr, uint64_t size,
+                                        const void *data, uint64_t *new_hashes, uint32_t *out_nchunks,
+                                        CbufBigEntry **out_slot) {
+    CbufBigDiff d;
+    memset(&d, 0, sizeof d);
+    cbuf_big_hash_chunks(data, size, new_hashes, out_nchunks);
+    CbufBigEntry *e = cbuf_big_find(bc, addr, size);
+    if (out_slot) *out_slot = e;
+    if (!e || e->nchunks != *out_nchunks) {
+        d.dirty_bytes = size;
+        return d;
+    }
+    d.found = true;
+    bool in_dirty = false;
+    bool has_open = false;
+    uint32_t cur_off = 0, cur_len = 0;
+    for (uint32_t i = 0; i < *out_nchunks; i++) {
+        uint32_t off = i * CBUF_BIG_CHUNK;
+        uint32_t len = (uint32_t)(size - off < CBUF_BIG_CHUNK ? size - off : CBUF_BIG_CHUNK);
+        bool dirty = new_hashes[i] != e->chunk_hash[i];
+        if (dirty) d.dirty_bytes += len;
+        if (!has_open) {
+            in_dirty = dirty;
+            cur_off = off;
+            cur_len = len;
+            has_open = true;
+        } else if (dirty == in_dirty) {
+            cur_len += len;
+        } else {
+            if (in_dirty) {
+                if (d.ndirty < CBUF_BIG_MAX_RANGES) d.dirty[d.ndirty++] = (CbufByteRange){cur_off, cur_len};
+                else d.overflow = true;
+            } else {
+                if (d.nclean < CBUF_BIG_MAX_RANGES) d.clean[d.nclean++] = (CbufByteRange){cur_off, cur_len};
+                else d.overflow = true;
+            }
+            in_dirty = dirty;
+            cur_off = off;
+            cur_len = len;
+        }
+    }
+    if (has_open) {
+        if (in_dirty) {
+            if (d.ndirty < CBUF_BIG_MAX_RANGES) d.dirty[d.ndirty++] = (CbufByteRange){cur_off, cur_len};
+            else d.overflow = true;
+        } else {
+            if (d.nclean < CBUF_BIG_MAX_RANGES) d.clean[d.nclean++] = (CbufByteRange){cur_off, cur_len};
+            else d.overflow = true;
+        }
+    }
+    return d;
+}
+
+static inline void cbuf_big_store(CbufBigCache *bc, CbufBigEntry *existing, uint64_t seq, uint64_t addr, uint64_t size,
+                                  uint64_t buf, uint64_t off, uint32_t chunk_idx,
+                                  const uint64_t *hashes, uint32_t nchunks) {
+    if (size <= CBUF_HASH_MAX_SIZE || size > CBUF_BIG_MAX_SIZE || nchunks > CBUF_BIG_MAX_CHUNKS) return;
+    if (!bc->gen) bc->gen = 1;
+    CbufBigEntry *e = existing;
+    if (!e) {
+        e = &bc->slots[bc->next & (CBUF_BIG_SLOTS - 1u)];
+        bc->next = (bc->next + 1u) & (CBUF_BIG_SLOTS - 1u);
+    }
+    e->gen = bc->gen;
+    e->seq = seq;
+    e->addr = addr;
+    e->size = size;
+    e->buf = buf;
+    e->off = off;
+    e->chunk_idx = chunk_idx;
+    e->nchunks = nchunks;
+    memcpy(e->chunk_hash, hashes, (size_t)nchunks * sizeof(uint64_t));
+}

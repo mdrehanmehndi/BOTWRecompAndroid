@@ -1,0 +1,275 @@
+// Stage 1 pure C11 host unit tests:
+// - PR #743 thread_name.h safety & kernel comm check
+// - PR #743 + PR #801 cmdbuf bulk copy & bounded reusable scratch (nested/oversized/reset)
+// - PR #742 audio_recovery.h state machine
+// - Smart flush coalescing policy (flush_policy.h)
+// - Clean-room cbuf_dedup.h hot micro-cache, ubo_direct memo, and chunked big-UBO dirty diff
+// - vfx_snap_guard.h O(1) bounding envelope
+// - tegra.c 8-row GOB band deswizzle/swizzle round-trip (>= 512 KiB & < 512 KiB)
+//
+// Build & run:
+//   clang -std=c11 -Wall -Wextra -Werror -O2 tools/test_stage1_cpu.c runtime/nvn/tegra.c -o /tmp/test_stage1_cpu && /tmp/test_stage1_cpu
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/prctl.h>
+#endif
+
+#include "../runtime/platform/thread_name.h"
+#include "../runtime/services/audio_recovery.h"
+#include "../runtime/nvn/vulkan/cbuf_dedup.h"
+#include "../runtime/nvn/vulkan/flush_policy.h"
+#include "../runtime/nvn/vulkan/vfx_snap_guard.h"
+#include "../runtime/nvn/tegra.h"
+
+// ---- 1. Thread naming (PR #743) ----
+static void test_thread_names(void) {
+    plat_set_thread_name(NULL);
+    plat_set_thread_name("");
+    plat_set_thread_name_fmt(NULL);
+    plat_set_thread_name_fmt("");
+    plat_set_thread_name("vk-render");
+#if defined(__linux__) || defined(__ANDROID__)
+    char comm[32] = {0};
+    assert(prctl(PR_GET_NAME, (unsigned long)comm, 0, 0, 0) == 0);
+    assert(strcmp(comm, "vk-render") == 0);
+#endif
+    plat_set_thread_name("very-long-thread-name-exceeding-limit");
+#if defined(__linux__) || defined(__ANDROID__)
+    memset(comm, 0, sizeof comm);
+    assert(prctl(PR_GET_NAME, (unsigned long)comm, 0, 0, 0) == 0);
+    assert(strlen(comm) == 15 && strcmp(comm, "very-long-threa") == 0);
+#endif
+    plat_set_thread_name_fmt("hos-c%d-t%u", 1, 88u);
+#if defined(__linux__) || defined(__ANDROID__)
+    memset(comm, 0, sizeof comm);
+    assert(prctl(PR_GET_NAME, (unsigned long)comm, 0, 0, 0) == 0);
+    assert(strcmp(comm, "hos-c1-t88") == 0);
+#endif
+}
+
+// ---- 2. Audio recovery state machine (PR #742) ----
+static void test_audio_recovery(void) {
+    AudioRecoverySignals sig;
+    audio_recovery_signals_reset(&sig);
+    AudioRecovery ar;
+    audio_recovery_state_init(&ar, &sig, true);
+
+    bool in_bg = false;
+    uint32_t rgen = 0, dgen = 0;
+
+    // Stall escalation: 350ms -> resume kick once, 750ms -> reopen
+    AudioRecoveryInput in = {.has_stream = true, .stalled = true, .now_ns = 1000000000ull};
+    assert(audio_recovery_eval(&ar, &in).action == AUDIO_RECOVERY_NONE);
+    in.now_ns = 1350000000ull;
+    assert(audio_recovery_eval(&ar, &in).action == AUDIO_RECOVERY_RESUME_KICK);
+    in.now_ns = 1500000000ull;
+    assert(audio_recovery_eval(&ar, &in).action == AUDIO_RECOVERY_NONE);
+    in.now_ns = 1750000000ull;
+    AudioRecoveryDecision dec = audio_recovery_eval(&ar, &in);
+    assert(dec.action == AUDIO_RECOVERY_REOPEN && dec.reset_drain);
+
+    // Device removal during background is preserved until foreground resume
+    audio_recovery_signal_background(&sig, true);
+    audio_recovery_signal_device_removed(&sig);
+    audio_recovery_load_signals(&sig, &in_bg, &rgen, &dgen);
+    assert(in_bg);
+    in.in_bg = in_bg;
+    in.resume_gen = rgen;
+    in.removed_gen = dgen;
+    in.now_ns = 5000000000ull;
+    assert(audio_recovery_eval(&ar, &in).action == AUDIO_RECOVERY_NONE);
+
+    audio_recovery_signal_background(&sig, false);
+    audio_recovery_load_signals(&sig, &in.in_bg, &in.resume_gen, &in.removed_gen);
+    in.now_ns = 6000000000ull;
+    dec = audio_recovery_eval(&ar, &in);
+    assert(dec.kick_on_resume && dec.action == AUDIO_RECOVERY_REOPEN);
+    assert(strcmp(dec.reason, "device removed") == 0);
+
+    // Kill switches
+    assert(!audio_recovery_env_disabled(NULL, NULL));
+    assert(audio_recovery_env_disabled("1", "1"));
+    assert(audio_recovery_env_disabled("0", "0"));
+}
+
+// ---- 3. Smart flush coalescing policy ----
+static void test_flush_policy(void) {
+    assert(vk_flush_env_enabled(NULL) == true);
+    assert(vk_flush_env_enabled("1") == true);
+    assert(vk_flush_env_enabled("0") == false);
+
+    VkFlushPolicy p;
+    vk_flush_policy_init(&p, true);
+    VkFlushCause eff = VK_FL_OTHER;
+
+    // Synthetic 16-list frame (~3,700 draws, similar to BOTW heavy scene):
+    // List 1: 180 draws, 2 passes -> MUST trigger immediate early kickoff (VK_FL_KICK)
+    vk_flush_policy_note_work(&p, 180, 2, 0);
+    assert(vk_flush_policy_decide(&p, VK_FL_CNT, false, true, &eff) == true);
+    assert(eff == VK_FL_KICK);
+    vk_flush_policy_on_submitted(&p, eff);
+
+    // Lists 2..15: 14 small/medium pure push-buffer lists totaling ~3,400 draws
+    uint32_t list_draws[14] = {120, 140, 160, 200, 150, 220, 180, 250, 300, 280, 310, 260, 420, 410};
+    uint32_t submits = 1; // kickoff
+    for (int i = 0; i < 14; i++) {
+        vk_flush_policy_note_work(&p, list_draws[i], 1, 0);
+        if (vk_flush_policy_decide(&p, VK_FL_CNT, false, true, &eff)) {
+            vk_flush_policy_on_submitted(&p, eff);
+            submits++;
+        }
+    }
+    // Present always flushes
+    assert(vk_flush_policy_decide(&p, VK_FL_PRESENT, false, true, &eff) == true);
+    assert(eff == VK_FL_PRESENT);
+    vk_flush_policy_on_submitted(&p, eff);
+    submits++;
+
+    // Target: ~3-6 well-paced submits/frame instead of 16!
+    assert(submits >= 3 && submits <= 8);
+    assert(p.coalesced_total > 0);
+    assert(p.causes[VK_FL_KICK] == 1);
+    assert(p.causes[VK_FL_PRESENT] == 1);
+    assert(p.kick_sent == false); // reset after present
+
+    // Sync/counter/fence list MUST flush immediately even with 1 draw
+    vk_flush_policy_note_work(&p, 1, 0, 0);
+    assert(vk_flush_policy_decide(&p, VK_FL_CNT, true, true, &eff) == true);
+    assert(eff == VK_FL_SYNC);
+    vk_flush_policy_on_submitted(&p, eff);
+
+    // Opt-out LARECOMP_VK_COALESCE_FLUSH=0 submits every non-empty list
+    vk_flush_policy_init(&p, false);
+    vk_flush_policy_note_work(&p, 1, 0, 0);
+    assert(vk_flush_policy_decide(&p, VK_FL_CNT, false, true, &eff) == true);
+    assert(eff == VK_FL_CNT);
+}
+
+// ---- 4. Hot micro-cache, ubo_direct memo, and chunked big-UBO dirty diff ----
+static void test_cbuf_caches_and_big_diff(void) {
+    CbufHotCache hc;
+    memset(&hc, 0, sizeof hc);
+    uint64_t seq = 0, buf = 0, off = 0;
+    uint32_t cidx = 0;
+    cbuf_hot_store(&hc, 10, 42, 0x10000, 0x400, 0xABC, 0x800, 3);
+    assert(cbuf_hot_lookup(&hc, 10, 0x10000, 0x400, &seq, &buf, &off, &cidx));
+    assert(seq == 42 && buf == 0xABC && off == 0x800 && cidx == 3);
+    assert(!cbuf_hot_lookup(&hc, 11, 0x10000, 0x400, &seq, &buf, &off, &cidx)); // frame mismatch
+    cbuf_hot_invalidate_range(&hc, 0x10200, 0x10300);
+    assert(!cbuf_hot_lookup(&hc, 10, 0x10000, 0x400, &seq, &buf, &off, &cidx)); // range invalidated
+    cbuf_hot_store(&hc, 10, 43, 0x20000, 0x100, 0xDEF, 0x1000, 1);
+    cbuf_hot_invalidate_all(&hc);
+    assert(!cbuf_hot_lookup(&hc, 10, 0x20000, 0x100, &seq, &buf, &off, &cidx)); // remap wipe
+
+    UboDirectHotCache dc;
+    memset(&dc, 0, sizeof dc);
+    bool ok = false;
+    ubo_direct_hot_store(&dc, 7, 0x30000, 0x200, true);
+    assert(ubo_direct_hot_lookup(&dc, 7, 0x30000, 0x200, &ok) && ok);
+    assert(!ubo_direct_hot_lookup(&dc, 8, 0x30000, 0x200, &ok)); // ubo_gen bumped
+    ubo_direct_hot_invalidate_all(&dc);
+    assert(!ubo_direct_hot_lookup(&dc, 7, 0x30000, 0x200, &ok)); // heap remap wipe
+
+    // Chunked big-UBO diff (64 KiB buffer, 1 KiB chunks)
+    const uint64_t sz = 65536u;
+    uint8_t *data = calloc(1, sz);
+    assert(data);
+    for (uint64_t i = 0; i < sz; i++) data[i] = (uint8_t)(i * 13u + 7u);
+
+    CbufBigCache bc;
+    memset(&bc, 0, sizeof bc);
+    uint64_t hashes[CBUF_BIG_MAX_CHUNKS];
+    uint32_t nchunks = 0;
+    CbufBigEntry *slot = NULL;
+    CbufBigDiff d = cbuf_big_diff(&bc, 0x500000, sz, data, hashes, &nchunks, &slot);
+    assert(!d.found && nchunks == 64 && d.dirty_bytes == sz);
+    cbuf_big_store(&bc, slot, 1, 0x500000, sz, 0x1234, 0x400, 2, hashes, nchunks);
+
+    // Unchanged -> 0 dirty bytes!
+    d = cbuf_big_diff(&bc, 0x500000, sz, data, hashes, &nchunks, &slot);
+    assert(d.found && !d.overflow && d.dirty_bytes == 0 && d.ndirty == 0 && d.nclean == 1);
+    assert(d.clean[0].off == 0 && d.clean[0].len == sz);
+
+    // Modify two non-adjacent chunks (chunk 2..3 and chunk 40) -> 3 KiB dirty, 61 KiB clean
+    data[2 * 1024 + 17] ^= 0xFF;
+    data[3 * 1024 + 99] ^= 0x55;
+    data[40 * 1024 + 512] ^= 0xAA;
+    d = cbuf_big_diff(&bc, 0x500000, sz, data, hashes, &nchunks, &slot);
+    assert(d.found && !d.overflow);
+    assert(d.dirty_bytes == 3 * 1024u);
+    assert(d.ndirty == 2 && d.dirty[0].off == 2048u && d.dirty[0].len == 2048u);
+    assert(d.dirty[1].off == 40960u && d.dirty[1].len == 1024u);
+    assert(d.nclean == 3);
+    assert(d.clean[0].off == 0 && d.clean[0].len == 2048u);
+    assert(d.clean[1].off == 4096u && d.clean[1].len == 36864u);
+    assert(d.clean[2].off == 41984u && d.clean[2].len == sz - 41984u);
+
+    // Range invalidation drops overlapping slot
+    cbuf_big_invalidate_range(&bc, 0x508000, 0x508100);
+    assert(cbuf_big_find(&bc, 0x500000, sz) == NULL);
+    free(data);
+}
+
+// ---- 5. VfxGpuWriteGuard O(1) bounding envelope ----
+static void test_vfx_guard(void) {
+    VfxGpuWriteGuard g;
+    vfx_guard_reset(&g);
+    assert(vfx_guard_can_snapshot(&g, 0x1000, 0x2000, 0));
+    vfx_guard_mark_write(&g, 0x1000, 0x2000, 5);
+    vfx_guard_mark_write(&g, 0x8000, 0x9000, 7);
+    assert(g.active == 2 && g.min_lo == 0x1000 && g.max_hi == 0x9000);
+    assert(vfx_guard_can_snapshot(&g, 0x0, 0x1000, 4));     // below min_lo -> O(1) true
+    assert(vfx_guard_can_snapshot(&g, 0x9000, 0xA000, 4));  // above max_hi -> O(1) true
+    assert(!vfx_guard_can_snapshot(&g, 0x1500, 0x1600, 4)); // overlaps seq 5
+    assert(vfx_guard_can_snapshot(&g, 0x1500, 0x1600, 5));  // seq 5 completed
+    vfx_guard_retire(&g, 5);
+    assert(g.active == 1 && g.min_lo == 0x8000 && g.max_hi == 0x9000);
+    vfx_guard_retire(&g, 7);
+    assert(g.active == 0 && g.min_lo == 0 && g.max_hi == 0);
+}
+
+// ---- 6. tegra.c 8-row GOB band round-trip (>= 512 KiB & < 512 KiB) ----
+static void test_tegra_gob_bands(void) {
+    // Large surface >= 512 KiB: 512 x 256 x 4 = 524,288 bytes (exact threshold) + odd width tail test
+    const uint32_t wb = 516, hb = 256, d = 1, bpb = 4; // row_bytes = 2064 (not multiple of 64!)
+    const size_t nbytes = (size_t)wb * hb * d * bpb;
+    uint8_t *orig = malloc(nbytes);
+    uint8_t *swiz = calloc(1, nbytes * 2);
+    uint8_t *out = calloc(1, nbytes);
+    assert(orig && swiz && out);
+    for (size_t i = 0; i < nbytes; i++) orig[i] = (uint8_t)((i * 37u + (i >> 8) * 17u) & 0xFFu);
+
+    tegra_swizzle(orig, swiz, wb, hb, d, bpb, 2, 0);
+    tegra_deswizzle(swiz, out, wb, hb, d, bpb, 2, 0);
+    assert(memcmp(orig, out, nbytes) == 0);
+
+    // Small surface < 512 KiB
+    const uint32_t swb = 64, shb = 32;
+    const size_t snbytes = (size_t)swb * shb * 4;
+    memset(swiz, 0, snbytes * 2);
+    memset(out, 0, snbytes);
+    tegra_swizzle(orig, swiz, swb, shb, 1, 4, 1, 0);
+    tegra_deswizzle(swiz, out, swb, shb, 1, 4, 1, 0);
+    assert(memcmp(orig, out, snbytes) == 0);
+
+    free(out);
+    free(swiz);
+    free(orig);
+}
+
+int main(void) {
+    test_thread_names();
+    test_audio_recovery();
+    test_flush_policy();
+    test_cbuf_caches_and_big_diff();
+    test_vfx_guard();
+    test_tegra_gob_bands();
+    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, cbuf_hot/big_diff, vfx_guard, tegra_bands)");
+    return 0;
+}

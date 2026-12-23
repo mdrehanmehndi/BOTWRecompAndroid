@@ -18,6 +18,8 @@ typedef struct {
 typedef struct {
     VfxGuardRange slots[VFX_GUARD_SLOTS];
     uint32_t next;
+    uint32_t active;
+    uint64_t min_lo, max_hi;
     uint64_t overflow_seq; // if ring wraps while older entries remain in-flight
 } VfxGpuWriteGuard;
 
@@ -45,6 +47,8 @@ static inline void vfx_guard_mark_write(VfxGpuWriteGuard *g, uint64_t lo, uint64
             if (lo < r->lo) r->lo = lo;
             if (hi > r->hi) r->hi = hi;
             if (seq > r->seq) r->seq = seq;
+            if (r->lo < g->min_lo) g->min_lo = r->lo;
+            if (r->hi > g->max_hi) g->max_hi = r->hi;
             return;
         }
     }
@@ -53,6 +57,12 @@ static inline void vfx_guard_mark_write(VfxGpuWriteGuard *g, uint64_t lo, uint64
         // Conservatively remember the evicted slot's seq so snapshot checks stay safe.
         g->overflow_seq = dst->seq;
     }
+    if (!dst->valid) {
+        if (!g->active) { g->min_lo = lo; g->max_hi = hi; }
+        g->active++;
+    }
+    if (lo < g->min_lo) g->min_lo = lo;
+    if (hi > g->max_hi) g->max_hi = hi;
     dst->lo = lo;
     dst->hi = hi;
     dst->seq = seq;
@@ -65,6 +75,7 @@ static inline void vfx_guard_mark_write(VfxGpuWriteGuard *g, uint64_t lo, uint64
 static inline bool vfx_guard_can_snapshot(const VfxGpuWriteGuard *g, uint64_t lo, uint64_t hi, uint64_t completed_seq) {
     if (hi <= lo) return true;
     if (g->overflow_seq > completed_seq) return false;
+    if (!g->active || hi <= g->min_lo || lo >= g->max_hi) return true;
     for (uint32_t i = 0; i < VFX_GUARD_SLOTS; i++) {
         const VfxGuardRange *r = &g->slots[i];
         if (!r->valid || r->seq <= completed_seq) continue;
@@ -76,9 +87,21 @@ static inline bool vfx_guard_can_snapshot(const VfxGpuWriteGuard *g, uint64_t lo
 // Reclaim entries whose GPU submission has already finished.
 static inline void vfx_guard_retire(VfxGpuWriteGuard *g, uint64_t completed_seq) {
     if (g->overflow_seq <= completed_seq) g->overflow_seq = 0;
+    if (!g->active) return;
+    uint32_t active = 0;
+    uint64_t min_lo = ~0ull, max_hi = 0;
     for (uint32_t i = 0; i < VFX_GUARD_SLOTS; i++) {
-        if (g->slots[i].valid && g->slots[i].seq <= completed_seq) {
-            g->slots[i].valid = false;
+        VfxGuardRange *r = &g->slots[i];
+        if (!r->valid) continue;
+        if (r->seq <= completed_seq) {
+            r->valid = false;
+        } else {
+            active++;
+            if (r->lo < min_lo) min_lo = r->lo;
+            if (r->hi > max_hi) max_hi = r->hi;
         }
     }
+    g->active = active;
+    g->min_lo = active ? min_lo : 0;
+    g->max_hi = active ? max_hi : 0;
 }

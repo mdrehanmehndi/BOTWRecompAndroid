@@ -2956,6 +2956,8 @@ const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 // resumes, before it blocks: a watch sees them even then): the game stops at its next present meanwhile
 // (nvn/objects.c nvn_background)
 void nvn_background(bool on);
+void audio_on_background(bool on);
+void audio_on_device_removed(void);
 // (the times the app went to the background and came back: ui/perf_overlay.mm starts its 1% low over after each -
 // even with LARECOMP_BG_PAUSE=0, which keeps nvn_background from stopping the game. Counted on the way back too,
 // before the game goes on, so the time away is never one of its frames)
@@ -2963,8 +2965,8 @@ static _Atomic unsigned g_background_count;
 unsigned vk_background_count(void) { return g_background_count; }
 static bool SDLCALL background_watch(void *user, SDL_Event *e) {
     (void)user;
-    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) g_background_count++, nvn_background(true);
-    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) g_background_count++, nvn_background(false);
+    if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) { g_background_count++; nvn_background(true); audio_on_background(true); }
+    else if (e->type == SDL_EVENT_WILL_ENTER_FOREGROUND) { g_background_count++; nvn_background(false); audio_on_background(false); }
     return true;
 }
 #endif
@@ -3413,6 +3415,7 @@ int ui_run(void) {
                 vk_prewarm_flush_now();
                 vk_pipeline_cache_save();  // (may not come back)
             }
+            if (e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED) audio_on_device_removed();
 #endif
             if (e.type == SDL_EVENT_QUIT) {
                 LOG("window closed\n");
