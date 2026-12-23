@@ -12655,8 +12655,29 @@ static void draw_(CmdRec *r, bool indexed) {
                     g_fii_memo_snap_gen == g_snap_gen &&
                     g_fii_memo_view_gen == vk_view_gen &&
                     g_fii_memo_rt_gen == st_rt_gen &&
-                    naliases == 0 && up_fix.sx <= 0.0f &&
+                    !pr->fi->uses_gmem_map && naliases == 0 && up_fix.sx <= 0.0f &&
                     (!(pass_sx > 1.001f || pass_sy > 1.001f) || pr->fs_gather < 2);
+    if (fii_skip) {
+        // Only skip fii[] when the FS descriptor set/push memo is ALSO a guaranteed hit
+        // (and always pass NULL instead of uninitialized fii[] below as defense in depth).
+        float rs_cand[4] = {pass_sx, pass_sy, 0, 0};
+        uint64_t fs_seq = vk_pending_seq();
+        uint32_t fs_umg = atomic_load_explicit(&ubo_marks.gen, memory_order_acquire);
+        if (push_set == 1) {
+            fii_skip = ss_on && ss.layout == pr->layout &&
+                       stage_fast_push_lookup(&g_stage_memo, 1, pr, 1, fs_seq,
+                                              st_tex_gen[1], st_ubuf_gen[1], st_sbuf_gen[1],
+                                              st_pool_gen, g_snap_gen, vk_view_gen, fs_umg,
+                                              rs_cand, g_mirror_w);
+        } else {
+            uint64_t dummy_ds = 0;
+            fii_skip = stage_fast_set_lookup(&g_stage_memo, 1, pr, 1, fs_seq,
+                                             st_tex_gen[1], st_ubuf_gen[1], st_sbuf_gen[1],
+                                             st_pool_gen, g_snap_gen, vk_view_gen, fs_umg,
+                                             rs_cand, g_mirror_w, &dummy_ds, NULL, NULL);
+        }
+    }
+    const VkDescriptorImageInfo *fii_arg = fii_skip ? NULL : fii;
     if (!fii_skip) {
         for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
             float sc[2]; uint32_t wh[2];
@@ -12799,7 +12820,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (push_set == 0) {
             // Vertex set pushed with delta skipping; fragment set bound via descriptor pool/cache.
             stage_push_descriptors(cb, pr, 0, 0, pr->vi, NULL, NULL, NULL);
-            VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndf);
+            VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii_arg, dyn, &ndf);
             bool same = ss_on && (ss.set_valid_mask & 2u) && ss.sets[1] == fset &&
                         ss.ndyn == ndf && !memcmp(ss.dyn, dyn, ndf * sizeof dyn[0]);
             if (!same) {
@@ -12823,14 +12844,14 @@ static void draw_(CmdRec *r, bool indexed) {
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 1, &vset, ndv, dyn);
                 stat_set_binds++;
             }
-            stage_push_descriptors(cb, pr, 1, 1, pr->fi, rs0, tint, fii);
+            stage_push_descriptors(cb, pr, 1, 1, pr->fi, rs0, tint, fii_arg);
         }
         up_fix.sx = 0;
         if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     } else
 #endif
     {
-        VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn + ndv, &ndf);
+        VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii_arg, dyn + ndv, &ndf);
         up_fix.sx = 0;
         if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
         VkDescriptorSet sets[2] = {vset, fset};
