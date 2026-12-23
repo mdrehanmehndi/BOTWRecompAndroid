@@ -112,13 +112,14 @@ static void test_flush_policy(void) {
     vk_flush_policy_init_ex(&p, true, false);
     VkFlushCause eff = VK_FL_OTHER;
 
-    // Synthetic Korok-Forest frame: ~3,500 draws, ~60 passes, 12 mid-frame VK_FL_BAR pass splits
-    // + 2 long-pass splits across 16 lists -> MUST compress to 2-4 submits/frame with bar=0 and kick=1!
+    // Synthetic BOTW dense frame: 200 passes, 3,700 draws, 12 mid-frame VK_FL_BAR pass splits
+    // + 2 long-pass splits across 20 lists -> MUST compress to 2-3 submits/frame with bar=0 and kick=1!
     uint32_t submits = 0;
     uint32_t bar_splits = 0;
-    for (int i = 0; i < 16; i++) {
-        uint32_t list_draws = (i == 0) ? 320u : 212u;
-        uint32_t list_passes = (i == 0) ? 5u : 3u;
+    for (int i = 0; i < 20; i++) {
+        uint32_t list_draws = (i == 0) ? 320u : 178u;
+        uint32_t list_passes = (i == 0) ? 5u : 10u;
+        if (i == 19) list_passes = 15u; // total = 5 + 18*10 + 15 = 200 passes, 320 + 19*178 = 3,702 draws
         vk_flush_policy_note_work(&p, list_draws, list_passes, 2);
         // Simulate mid-frame GP_PASS_CHUNK (VK_FL_BAR) every pass list (12 times)
         if (i < 12) {
@@ -145,7 +146,7 @@ static void test_flush_policy(void) {
     submits++;
 
     assert(bar_splits == 12);
-    assert(submits >= 2 && submits <= 4);
+    assert(submits >= 2 && submits <= 3);
     assert(p.causes[VK_FL_BAR] == 0);
     assert(p.causes[VK_FL_KICK] == 1);
     assert(p.causes[VK_FL_PRESENT] == 1);
@@ -158,14 +159,22 @@ static void test_flush_policy(void) {
     assert(eff == VK_FL_SYNC);
     vk_flush_policy_on_submitted(&p, eff);
 
-    // Safety cap (>= 1800 draws or >= 40 passes) MUST trigger VK_FL_CNT submit mid-frame
+    // Safety cap (>= 4000 draws or >= 200 passes) MUST trigger VK_FL_CNT submit mid-frame
+    assert(VK_COALESCE_SAFETY_DRAWS == 4000u);
+    assert(VK_COALESCE_SAFETY_PASSES == 200u);
     vk_flush_policy_init_ex(&p, true, false);
     vk_flush_policy_note_work(&p, VK_COALESCE_KICK_DRAWS, VK_COALESCE_KICK_PASSES, 0);
     assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == true && eff == VK_FL_KICK);
     vk_flush_policy_on_submitted(&p, eff);
-    vk_flush_policy_note_work(&p, VK_COALESCE_SAFETY_DRAWS - 1u, 1u, 0);
+    vk_flush_policy_note_work(&p, VK_COALESCE_SAFETY_DRAWS - 1u, VK_COALESCE_SAFETY_PASSES - 1u, 0);
     assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == false);
     vk_flush_policy_note_work(&p, 1u, 0u, 0);
+    assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == true && eff == VK_FL_CNT);
+    vk_flush_policy_on_submitted(&p, eff);
+    // Also verify pass-only cap hits at exactly 200 passes
+    vk_flush_policy_note_work(&p, 10u, VK_COALESCE_SAFETY_PASSES - 1u, 0);
+    assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == false);
+    vk_flush_policy_note_work(&p, 0u, 1u, 0);
     assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == true && eff == VK_FL_CNT);
     vk_flush_policy_on_submitted(&p, eff);
 

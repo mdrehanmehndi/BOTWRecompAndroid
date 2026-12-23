@@ -75,6 +75,7 @@ typedef VkSpan CbwinSpan;
 #include "cbuf_dedup.h"
 #include "flush_policy.h"
 #include "push_desc_cache.h"
+#include "vk_enc.h"
 #ifdef __ANDROID__
 #include "device_compat.h"
 #endif
@@ -199,8 +200,21 @@ typedef struct {
 } Sub;
 static Sub subs[SUBS];
 static int cur_sub;
+static bool enc_main_begun[SUBS], enc_upload_begun[SUBS], enc_ts[SUBS];  // owned exclusively by vk-enc thread
+static _Atomic uint64_t g_enc_replay_ns;
+static void vk_enc_ensure_init(void);
+static void enc_ensure_main(Sub *s);
+static void enc_ensure_upload(Sub *s);
+static void enc_full_barrier(uint8_t target);
+static void enc_mem_barrier2(uint8_t target, VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+                             VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a, VkDependencyFlags dep);
+static void enc_barrier_pass_start(void);
+static void enc_barrier_compute_pre(void);
+static void enc_barrier_compute_to_read(void);
+static void enc_copy_buffer(uint8_t target, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *regions);
 static void ss_forget(void);
-static uint64_t submit_seq;  // last submitted
+static uint64_t submit_seq;  // last submitted (written by vk-enc when threaded)
+static uint64_t dchain_sub;  // s->seq owning dchain (avoids vk_cmd() drain)
 #ifdef __ANDROID__
 // The last submission with the game's commands in it (backend_execute's), and whether some are not submitted yet.
 // The game's fences (nvnQueueFenceSync) right after its submission went to the next one - the window's present,
@@ -429,6 +443,14 @@ static void ga_invalidate(const void *p, uint64_t len);
 
 void vk_wait_seq(uint64_t seq) {
     if (!seq) { wait_why = NULL; return; }
+    // If seq was planned on vk-replay and queued to vk-enc but not yet submitted, wait for vk-enc first.
+    if (vk_enc_is_threaded() && !vk_enc_is_enc_thread()) {
+        extern bool vk_async_on(void);
+        extern bool vk_async_is_render_thread(void);
+        if (!vk_async_on() || vk_async_is_render_thread()) {
+            vk_enc_wait_submitted(seq);
+        }
+    }
 #ifdef __ANDROID__
     WdMark wd_mark = vk_wd_enter(WD_GPU_WAIT, seq);  // (freeze watchdog)
 #endif
@@ -467,7 +489,7 @@ void vk_wait_seq(uint64_t seq) {
     }
 }
 
-uint64_t vk_pending_seq(void) { return submit_seq + 1; }
+uint64_t vk_pending_seq(void) { return vk_enc_next_seq(); }
 #ifdef __ANDROID__
 // The freeze watchdog's look at the GPU's numbers: plain reads, no lock (the render thread may be stuck holding
 // seq_lock). submit_age_ns: since the last submission was made.
@@ -972,21 +994,27 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
 }
 
 static Sub *sub(void) {
+    vk_enc_ensure_init();
     Sub *s = &subs[cur_sub];
-    if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
-        wait_why = "ring slot";
-        vk_wait_seq(s->seq);
-        cq_resolve_done(s->seq);
-        if (s->ts) {  // (profiling) GPU time of that submission
-            uint64_t t[2];
-            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
-                prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
-            s->ts = false;
+    uint64_t next = vk_enc_next_seq();
+    if (s->seq != next) {  // slot reused: both vk-enc AND GPU must be done with s->seq
+        if (s->seq) {
+            if (vk_enc_is_threaded()) vk_enc_wait_submitted(s->seq);
+            wait_why = "ring slot";
+            vk_wait_seq(s->seq);
+            cq_resolve_done(s->seq);
+            if (s->ts) {  // (profiling) GPU time of that submission
+                uint64_t t[2];
+                if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
+                    prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
+                s->ts = false;
+            }
+            for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
+            VkEncCmd rc = {.op = ENC_OP_RESET_SLOT, .sub_idx = (uint32_t)cur_sub};
+            vk_enc_push(&rc);
         }
-        for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
-        if (s->cpool) vkResetCommandPool(g_vk.dev, s->cpool, 0);
         s->cur_pool = 0;
-        s->seq = submit_seq + 1;
+        s->seq = next;
         s->main_begun = s->upload_begun = false;
     }
     return s;
@@ -1036,45 +1064,75 @@ static void upload_begin_barrier(VkCommandBuffer cb) {
 #endif
     vk_full_barrier(cb);
 }
-VkCommandBuffer vk_cmd(void) {
-    Sub *s = sub();
-    if (!s->main_begun) {
-        begin_cb(s, &s->main, &s->main_begun);
-        ss_forget();  // (a new command buffer starts with no state)
-        if (vk_counter_mode() == 2) {  // this slot's timing counter queries (reset outside any render pass)
-            CounterQ *q = &cq[cur_sub];
-            if (!q->pool) {
-                VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
-                                            .queryCount = CQ_QUERIES};
-                if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &q->pool) != VK_SUCCESS) q->pool = VK_NULL_HANDLE;
-            }
-            pthread_mutex_lock(&cq_lock);
-            q->n = 0;  // (resolved when the slot was freed: sub())
-            q->seq = s->seq;
-            pthread_mutex_unlock(&cq_lock);
-            if (q->pool) vkCmdResetQueryPool(s->main, q->pool, 0, CQ_QUERIES);
+static void enc_begin_cb_phys(uint32_t sub_idx, uint8_t target, uint64_t seq, bool want_ts) {
+    Sub *s = &subs[sub_idx];
+    if (target == ENC_TARGET_MAIN) {
+        if (!enc_main_begun[sub_idx]) {
+            begin_cb(s, &s->main, &enc_main_begun[sub_idx]);
+            if (vk_counter_mode() == 2) {  // this slot's timing counter queries (reset outside any render pass)
+                CounterQ *q = &cq[sub_idx];
+                if (!q->pool) {
+                    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                                .queryCount = CQ_QUERIES};
+                    if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &q->pool) != VK_SUCCESS) q->pool = VK_NULL_HANDLE;
+                }
+                pthread_mutex_lock(&cq_lock);
+                q->n = 0;  // (resolved when the slot was freed: sub())
+                q->seq = seq;
+                pthread_mutex_unlock(&cq_lock);
+                if (q->pool) vkCmdResetQueryPool(s->main, q->pool, 0, CQ_QUERIES);
 #ifdef __ANDROID__
-            if (q->pool) vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_NONE, q->pool, CQ_MAX);  // (the start)
+                if (q->pool) vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_NONE, q->pool, CQ_MAX);  // (the start)
 #endif
+            }
+            gp_mark(s->main, "(submission start; includes GPU idle before it)");
+            if (want_ts && prof_qp) {
+                vkCmdResetQueryPool(s->main, prof_qp, sub_idx * 2, 2);
+                vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_NONE, prof_qp, sub_idx * 2);
+                enc_ts[sub_idx] = true;
+            }
         }
-        gp_mark(s->main, "(submission start; includes GPU idle before it)");
-        if (prof && prof_qp) {
-            vkCmdResetQueryPool(s->main, prof_qp, (uint32_t)cur_sub * 2, 2);
-            vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_NONE, prof_qp, (uint32_t)cur_sub * 2);
-            s->ts = true;
+    } else {
+        if (!enc_upload_begun[sub_idx]) {
+            begin_cb(s, &s->upload, &enc_upload_begun[sub_idx]);
+            upload_begin_barrier(s->upload);
         }
     }
+}
+
+static void enc_ensure_main(Sub *s) {
+    if (s->main_begun) return;
+    s->main_begun = true;
+    ss_forget();  // (a new command buffer starts with no state)
+    bool want_ts = prof && prof_qp;
+    if (want_ts) s->ts = true;
+    VkEncCmd c = {.op = ENC_OP_BEGIN_CB, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = s->seq;
+    c.a[1] = want_ts ? 1u : 0u;
+    vk_enc_push(&c);
+}
+
+static void enc_ensure_upload(Sub *s) {
+    if (s->upload_begun) return;
+    s->upload_begun = true;
+    VkEncCmd c = {.op = ENC_OP_BEGIN_CB, .target = ENC_TARGET_UPLOAD, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = s->seq;
+    vk_enc_push(&c);
+}
+
+VkCommandBuffer vk_cmd(void) {
+    if (vk_enc_is_enc_thread()) return subs[cur_sub].main;
+    Sub *s = sub();
+    if (!s->main_begun) enc_ensure_main(s);
+    if (vk_enc_is_threaded()) vk_enc_drain();
     return s->main;
 }
 
 VkCommandBuffer vk_upload_cmd(void) {
+    if (vk_enc_is_enc_thread()) return subs[cur_sub].upload;
     Sub *s = sub();
-    if (!s->upload_begun) {
-        begin_cb(s, &s->upload, &s->upload_begun);
-        // after everything submitted before it: a submission's commands may start while the previous one's still run,
-        // and these copies overwrite what those may read (textures being replaced, vertex cache pages)
-        upload_begin_barrier(s->upload);
-    }
+    if (!s->upload_begun) enc_ensure_upload(s);
+    if (vk_enc_is_threaded()) vk_enc_drain();
     return s->upload;
 }
 
@@ -1109,37 +1167,6 @@ static inline void vk_barrier_mem(VkCommandBuffer cb,
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-static void vk_barrier_pass_start(VkCommandBuffer cb) {
-    vk_barrier_mem(cb,
-                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                       VK_ACCESS_2_SHADER_WRITE_BIT |
-                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                   VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
-                       VK_ACCESS_2_INDEX_READ_BIT |
-                       VK_ACCESS_2_UNIFORM_READ_BIT |
-                       VK_ACCESS_2_SHADER_READ_BIT |
-                       VK_ACCESS_2_SHADER_WRITE_BIT |
-                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                       VK_ACCESS_2_TRANSFER_READ_BIT |
-                       VK_ACCESS_2_TRANSFER_WRITE_BIT);
-}
-
 static void vk_barrier_fb_copy_pre(VkCommandBuffer cb) {
     vk_barrier_mem(cb,
                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
@@ -1165,25 +1192,6 @@ static void vk_barrier_depth_copy_pre(VkCommandBuffer cb) {
                        VK_ACCESS_2_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-}
-
-static void vk_barrier_compute_pre(VkCommandBuffer cb) {
-    vk_barrier_mem(cb,
-                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                       VK_ACCESS_2_SHADER_WRITE_BIT |
-                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                   VK_ACCESS_2_UNIFORM_READ_BIT |
-                       VK_ACCESS_2_SHADER_READ_BIT |
-                       VK_ACCESS_2_SHADER_WRITE_BIT);
 }
 
 static void vk_barrier_compute_to_transfer(VkCommandBuffer cb) {
@@ -1239,6 +1247,741 @@ static void vk_barrier_compute_to_read(VkCommandBuffer cb) {
                        VK_ACCESS_2_TRANSFER_READ_BIT |
                        VK_ACCESS_2_TRANSFER_WRITE_BIT);
 }
+
+// ================================================================== 2-thread Vulkan encoder (vk-enc)
+static void dl_note(const char *fmt, ...);
+void vk_devlost_dump(void);
+static void enc_submit_phys(uint32_t sub_idx, uint64_t seq, VkSemaphore wait, VkSemaphore signal,
+                            bool is_present, VkFlushCause fl_cause) {
+    (void)fl_cause;
+    Sub *s = &subs[sub_idx];
+    VkCommandBufferSubmitInfo cbs[2];
+    int n = 0;
+    if (enc_upload_begun[sub_idx]) {
+        VK_CHECK(vkEndCommandBuffer(s->upload));
+        cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->upload};
+    }
+    if (!enc_main_begun[sub_idx]) {
+        enc_begin_cb_phys(sub_idx, ENC_TARGET_MAIN, seq, false);
+    }
+#ifdef __ANDROID__
+    if (vk_counter_mode() == 2 && cq[sub_idx].pool) {  // the submission's end (cq_resolve: the idle between submissions)
+        vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cq[sub_idx].pool, CQ_MAX + 1);
+        pthread_mutex_lock(&cq_lock);
+        cq[sub_idx].ts = true;
+        cq[sub_idx].presentation = is_present;
+        pthread_mutex_unlock(&cq_lock);
+    }
+#else
+    (void)is_present;
+#endif
+    if (enc_ts[sub_idx]) {
+        vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, sub_idx * 2 + 1);
+        enc_ts[sub_idx] = false;
+    }
+    VK_CHECK(vkEndCommandBuffer(s->main));
+    cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->main};
+    VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_vk.timeline,
+                                     .value = seq, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
+                                    {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal,
+                                     .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
+    VkSemaphoreSubmitInfo wt = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait,
+                                .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT};
+    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = (uint32_t)n, .pCommandBufferInfos = cbs,
+                        .signalSemaphoreInfoCount = signal ? 2 : 1, .pSignalSemaphoreInfos = sig,
+                        .waitSemaphoreInfoCount = wait ? 1 : 0, .pWaitSemaphoreInfos = &wt};
+    {
+        static int no_tl = -1;
+        if (no_tl < 0) no_tl = !getenv("LARECOMP_SEQ_NO_TIMELINE") || atoi(getenv("LARECOMP_SEQ_NO_TIMELINE")) != 0;
+        if (no_tl && seq_thread_on() && seq_fences_on) {
+            si.signalSemaphoreInfoCount = signal ? 1 : 0;
+            si.pSignalSemaphoreInfos = signal ? &sig[1] : NULL;
+        }
+    }
+#ifdef __ANDROID__
+    {
+        extern void vk_gpu_floor_beat(void);
+        vk_gpu_floor_beat();
+    }
+#endif
+    {
+        PROF_T0();
+        dl_note("submit %llu", (unsigned long long)seq);
+#ifdef __ANDROID__
+        uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
+        WdMark wd_mark = vk_wd_enter(WD_R_SUBMIT, seq);
+#endif
+        VkFence sf = seq_fence_for(seq);
+        vk_queue_lock(true);
+        VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, sf);
+        vk_queue_lock(false);
+#ifdef __ANDROID__
+        vk_wd_leave(wd_mark);
+        tl_add((int64_t)plat_now_ns(), wait || signal ? "render: submitted (present)" : "render: submitted", seq, 0);
+        if (trace_start) vk_timing_trace_wait(VK_TIMING_SUBMIT, SDL_GetTicksNS() - trace_start);
+#endif
+        if (sr == VK_ERROR_DEVICE_LOST) vk_devlost_dump();
+        VK_CHECK(sr);
+        PROF_ADD(prof_submit);
+    }
+    enc_main_begun[sub_idx] = enc_upload_begun[sub_idx] = false;
+    pthread_mutex_lock(&seq_lock);
+    submit_seq = seq;
+    seq_submitted(seq);
+#ifdef __ANDROID__
+    __atomic_store_n(&last_submit_ns, SDL_GetTicksNS(), __ATOMIC_RELAXED);
+    if (game_pending) work_seq = submit_seq;
+#endif
+    pthread_mutex_unlock(&seq_lock);
+    {
+        static int log = -1;
+        if (log < 0) log = getenv("LARECOMP_LOG_SYNCSEQ") != NULL;
+        if (log) LOG("[syncseq] t %.2f submitted seq %llu%s\n", SDL_GetTicksNS() / 1e6, (unsigned long long)seq, signal ? " (present)" : "");
+    }
+}
+
+static void vk_enc_on_thread_start(void *ctx) {
+    (void)ctx;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-enc");
+    extern void plat_thread_unpin(void);
+    plat_thread_unpin();
+    extern void plat_enc_thread_tid(int32_t tid);
+    plat_enc_thread_tid((int32_t)pthread_gettid_np(pthread_self()));
+#endif
+}
+
+static void vk_enc_dispatch(void *ctx, const VkEncCmd *cmd, const void *pay) {
+    (void)ctx;
+    uint32_t si = cmd->sub_idx;
+    if (cmd->op == ENC_OP_BEGIN_CB) {
+        enc_begin_cb_phys(si, cmd->target, cmd->a[0], cmd->a[1] != 0);
+        return;
+    }
+    if (cmd->op == ENC_OP_RESET_SLOT) {
+        if (subs[si].cpool) vkResetCommandPool(g_vk.dev, subs[si].cpool, 0);
+        enc_main_begun[si] = enc_upload_begun[si] = enc_ts[si] = false;
+        return;
+    }
+    if (cmd->op == ENC_OP_SUBMIT) {
+        enc_submit_phys(si, cmd->a[0], (VkSemaphore)(uintptr_t)cmd->a[1],
+                        (VkSemaphore)(uintptr_t)cmd->a[2],
+                        (cmd->flags & ENC_FLAG_PRESENT) != 0,
+                        (VkFlushCause)(cmd->a[3] & 0xFFu));
+        return;
+    }
+
+    VkCommandBuffer cb = (cmd->target == ENC_TARGET_UPLOAD) ? subs[si].upload : subs[si].main;
+    switch (cmd->op) {
+    case ENC_OP_BEGIN_RENDERING: {
+        const VkEncBeginRenderPayload *p = (const VkEncBeginRenderPayload *)pay;
+        const uint8_t *base = (const uint8_t *)(p + 1);
+        size_t off = 0;
+        VkRenderingInfo ri;
+        memcpy(&ri, base + off, sizeof ri);
+        off += vk_enc_align8(p->ri_size);
+        const VkRenderingAttachmentInfo *ca = p->ncolor ? (const VkRenderingAttachmentInfo *)(base + off) : NULL;
+        off += vk_enc_align8((uint64_t)p->ncolor * p->att_size);
+        const VkRenderingAttachmentInfo *da = p->has_depth ? (const VkRenderingAttachmentInfo *)(base + off) : NULL;
+        off += vk_enc_align8((uint64_t)p->has_depth * p->att_size);
+        const VkRenderingAttachmentInfo *sa = p->has_stencil ? (const VkRenderingAttachmentInfo *)(base + off) : NULL;
+        ri.pColorAttachments = ca;
+        ri.pDepthAttachment = da;
+        ri.pStencilAttachment = sa;
+        VkFormat cfmts[8];
+        for (uint32_t i = 0; i < 8; i++) cfmts[i] = (VkFormat)p->color_fmts[i];
+        (void)vk_begin_rendering_ex(cb, &ri, cfmts, (VkFormat)p->ds_format,
+                                    (VkSampleCountFlagBits)p->samples, p->inputs != 0);
+        break;
+    }
+    case ENC_OP_END_RENDERING:
+        vk_end_rendering(cb);
+        break;
+    case ENC_OP_BIND_PIPELINE:
+        vkCmdBindPipeline(cb, (VkPipelineBindPoint)cmd->a[0], (VkPipeline)(uintptr_t)cmd->a[1]);
+        break;
+#ifdef __ANDROID__
+    case ENC_OP_SET_VERTEX_INPUT: {
+        const VkEncVertexInputPayload *p = (const VkEncVertexInputPayload *)pay;
+        const uint8_t *base = (const uint8_t *)(p + 1);
+        const VkVertexInputBindingDescription2EXT *binds =
+            p->nbind ? (const VkVertexInputBindingDescription2EXT *)base : NULL;
+        size_t off = vk_enc_align8((uint64_t)p->nbind * p->bind_size);
+        const VkVertexInputAttributeDescription2EXT *attrs =
+            p->nattr ? (const VkVertexInputAttributeDescription2EXT *)(base + off) : NULL;
+        vkCmdSetVertexInputEXT(cb, p->nbind, binds, p->nattr, attrs);
+        break;
+    }
+#endif
+    case ENC_OP_SET_VIEWPORT1: {
+        VkViewport vp;
+        vk_enc_unpack_f32x2(cmd->a[0], &vp.x, &vp.y);
+        vk_enc_unpack_f32x2(cmd->a[1], &vp.width, &vp.height);
+        vk_enc_unpack_f32x2(cmd->a[2], &vp.minDepth, &vp.maxDepth);
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        break;
+    }
+    case ENC_OP_SET_SCISSOR1: {
+        uint32_t x, y, w, h;
+        vk_enc_unpack_u32x2(cmd->a[0], &x, &y);
+        vk_enc_unpack_u32x2(cmd->a[1], &w, &h);
+        VkRect2D r = {{(int32_t)x, (int32_t)y}, {w, h}};
+        vkCmdSetScissor(cb, 0, 1, &r);
+        break;
+    }
+    case ENC_OP_SET_DEPTH_TEST:      vkCmdSetDepthTestEnable(cb, (VkBool32)cmd->a[0]); break;
+    case ENC_OP_SET_DEPTH_WRITE:     vkCmdSetDepthWriteEnable(cb, (VkBool32)cmd->a[0]); break;
+    case ENC_OP_SET_DEPTH_COMPARE:   vkCmdSetDepthCompareOp(cb, (VkCompareOp)cmd->a[0]); break;
+    case ENC_OP_SET_STENCIL_TEST:    vkCmdSetStencilTestEnable(cb, (VkBool32)cmd->a[0]); break;
+    case ENC_OP_SET_STENCIL_OP:
+        vkCmdSetStencilOp(cb, (VkStencilFaceFlags)cmd->a[0], (VkStencilOp)cmd->a[1],
+                          (VkStencilOp)cmd->a[2], (VkStencilOp)cmd->a[3], (VkCompareOp)cmd->a[4]);
+        break;
+    case ENC_OP_SET_STENCIL_CMP_MASK:   vkCmdSetStencilCompareMask(cb, (VkStencilFaceFlags)cmd->a[0], (uint32_t)cmd->a[1]); break;
+    case ENC_OP_SET_STENCIL_WRITE_MASK: vkCmdSetStencilWriteMask(cb, (VkStencilFaceFlags)cmd->a[0], (uint32_t)cmd->a[1]); break;
+    case ENC_OP_SET_STENCIL_REF:        vkCmdSetStencilReference(cb, (VkStencilFaceFlags)cmd->a[0], (uint32_t)cmd->a[1]); break;
+    case ENC_OP_SET_BLEND_CONSTANTS: {
+        float bc[4];
+        vk_enc_unpack_f32x2(cmd->a[0], &bc[0], &bc[1]);
+        vk_enc_unpack_f32x2(cmd->a[1], &bc[2], &bc[3]);
+        vkCmdSetBlendConstants(cb, bc);
+        break;
+    }
+    case ENC_OP_SET_CULL_MODE:       vkCmdSetCullMode(cb, (VkCullModeFlags)cmd->a[0]); break;
+    case ENC_OP_SET_FRONT_FACE:      vkCmdSetFrontFace(cb, (VkFrontFace)cmd->a[0]); break;
+    case ENC_OP_SET_PRIM_TOPO:       vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)cmd->a[0]); break;
+    case ENC_OP_SET_PRIM_RESTART:    vkCmdSetPrimitiveRestartEnable(cb, (VkBool32)cmd->a[0]); break;
+    case ENC_OP_SET_DEPTH_BIAS_EN:   vkCmdSetDepthBiasEnable(cb, (VkBool32)cmd->a[0]); break;
+    case ENC_OP_SET_DEPTH_BIAS: {
+        float c, cl, sl;
+        vk_enc_unpack_f32x2(cmd->a[0], &c, &cl);
+        float unused = 0;
+        vk_enc_unpack_f32x2(cmd->a[1], &sl, &unused);
+        vkCmdSetDepthBias(cb, c, cl, sl);
+        break;
+    }
+    case ENC_OP_BIND_DESC_SETS: {
+        if (!cmd->pay_len) {
+            uint32_t bp, first, nsets, unused;
+            vk_enc_unpack_u32x2(cmd->a[1], &bp, &first);
+            vk_enc_unpack_u32x2(cmd->a[2], &nsets, &unused);
+            VkDescriptorSet sets[2] = {(VkDescriptorSet)(uintptr_t)cmd->a[3],
+                                       (VkDescriptorSet)(uintptr_t)cmd->a[4]};
+            vkCmdBindDescriptorSets(cb, (VkPipelineBindPoint)bp, (VkPipelineLayout)(uintptr_t)cmd->a[0],
+                                    first, nsets, sets, 0, NULL);
+        } else {
+            const VkEncBindDescPayload *p = (const VkEncBindDescPayload *)pay;
+            const uint8_t *base = (const uint8_t *)(p + 1);
+            const VkDescriptorSet *sets = (const VkDescriptorSet *)base;
+            size_t off = vk_enc_align8((uint64_t)p->set_count * sizeof(uint64_t));
+            const uint32_t *dyn = p->dyn_count ? (const uint32_t *)(base + off) : NULL;
+            vkCmdBindDescriptorSets(cb, (VkPipelineBindPoint)p->bind_point,
+                                    (VkPipelineLayout)(uintptr_t)p->layout,
+                                    p->first_set, p->set_count, sets, p->dyn_count, dyn);
+        }
+        break;
+    }
+#ifdef __ANDROID__
+    case ENC_OP_PUSH_DESC_SET: {
+        const VkEncPushDescPayload *p = (const VkEncPushDescPayload *)pay;
+        uint8_t *base = (uint8_t *)(uintptr_t)(p + 1);
+        size_t off = 0;
+        VkWriteDescriptorSet *writes = (VkWriteDescriptorSet *)(base + off);
+        off += vk_enc_align8((uint64_t)p->write_count * p->write_size);
+        const VkEncPushDescMeta *meta = (const VkEncPushDescMeta *)(base + off);
+        off += vk_enc_align8((uint64_t)p->write_count * sizeof(VkEncPushDescMeta));
+        const VkDescriptorBufferInfo *bufs = p->buf_count ? (const VkDescriptorBufferInfo *)(base + off) : NULL;
+        off += vk_enc_align8((uint64_t)p->buf_count * p->buf_size);
+        const VkDescriptorImageInfo *imgs = p->img_count ? (const VkDescriptorImageInfo *)(base + off) : NULL;
+        off += vk_enc_align8((uint64_t)p->img_count * p->img_size);
+        const VkBufferView *views = p->view_count ? (const VkBufferView *)(base + off) : NULL;
+        for (uint32_t i = 0; i < p->write_count; i++) {
+            if (meta[i].kind == 0) writes[i].pBufferInfo = &bufs[meta[i].index];
+            else if (meta[i].kind == 1) writes[i].pImageInfo = &imgs[meta[i].index];
+            else if (meta[i].kind == 2) writes[i].pTexelBufferView = &views[meta[i].index];
+        }
+        g_vk.cmd_push_desc(cb, (VkPipelineBindPoint)p->bind_point,
+                           (VkPipelineLayout)(uintptr_t)p->layout, p->set, p->write_count, writes);
+        break;
+    }
+#endif
+    case ENC_OP_PUSH_CONSTANTS: {
+        const VkEncPushConstPayload *p = (const VkEncPushConstPayload *)pay;
+        vkCmdPushConstants(cb, (VkPipelineLayout)(uintptr_t)p->layout, (VkShaderStageFlags)p->stage_flags,
+                           p->offset, p->size, (const void *)(p + 1));
+        break;
+    }
+    case ENC_OP_BIND_INDEX_BUF:
+        vkCmdBindIndexBuffer(cb, (VkBuffer)(uintptr_t)cmd->a[0], (VkDeviceSize)cmd->a[1], (VkIndexType)cmd->a[2]);
+        break;
+    case ENC_OP_BIND_VERTEX_BUF1: {
+        VkBuffer b = (VkBuffer)(uintptr_t)cmd->a[1];
+        VkDeviceSize o = (VkDeviceSize)cmd->a[2];
+        vkCmdBindVertexBuffers(cb, (uint32_t)cmd->a[0], 1, &b, &o);
+        break;
+    }
+    case ENC_OP_DRAW:
+        vkCmdDraw(cb, (uint32_t)cmd->a[0], (uint32_t)cmd->a[1], (uint32_t)cmd->a[2], (uint32_t)cmd->a[3]);
+        break;
+    case ENC_OP_DRAW_INDEXED:
+        vkCmdDrawIndexed(cb, (uint32_t)cmd->a[0], (uint32_t)cmd->a[1], (uint32_t)cmd->a[2],
+                         (int32_t)(int64_t)cmd->a[3], (uint32_t)cmd->a[4]);
+        break;
+    case ENC_OP_DISPATCH:
+        vkCmdDispatch(cb, (uint32_t)cmd->a[0], (uint32_t)cmd->a[1], (uint32_t)cmd->a[2]);
+        break;
+    case ENC_OP_MEM_BARRIER2: {
+        VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                               .srcStageMask = (VkPipelineStageFlags2)cmd->a[0],
+                               .srcAccessMask = (VkAccessFlags2)cmd->a[1],
+                               .dstStageMask = (VkPipelineStageFlags2)cmd->a[2],
+                               .dstAccessMask = (VkAccessFlags2)cmd->a[3]};
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                               .dependencyFlags = (VkDependencyFlags)cmd->a[4],
+                               .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        vkCmdPipelineBarrier2(cb, &di);
+        break;
+    }
+    case ENC_OP_CLEAR_ATTACHMENTS: {
+        const VkEncClearAttPayload *p = (const VkEncClearAttPayload *)pay;
+        const uint8_t *base = (const uint8_t *)(p + 1);
+        const VkClearAttachment *atts = (const VkClearAttachment *)base;
+        const VkClearRect *rects = (const VkClearRect *)(base + vk_enc_align8((uint64_t)p->att_count * p->att_size));
+        vkCmdClearAttachments(cb, p->att_count, atts, p->rect_count, rects);
+        break;
+    }
+    case ENC_OP_COPY_BUF: {
+        const VkEncCopyBufPayload *p = (const VkEncCopyBufPayload *)pay;
+        const VkBufferCopy *regs = (const VkBufferCopy *)(p + 1);
+        vkCmdCopyBuffer(cb, (VkBuffer)(uintptr_t)p->src, (VkBuffer)(uintptr_t)p->dst, p->count, regs);
+        break;
+    }
+    case ENC_OP_CALLBACK: {
+        const VkEncCallbackPayload *p = (const VkEncCallbackPayload *)pay;
+        VkEncCallbackFn fn = (VkEncCallbackFn)(uintptr_t)p->fn_ptr;
+        if (fn) fn(cmd->target, si, p + 1, p->data_len);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void vk_enc_ensure_init(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+#ifdef __ANDROID__
+    bool threaded = vk_enc_env_enabled(getenv("LARECOMP_VK_ENC_THREAD"));
+#else
+    const char *e = getenv("LARECOMP_VK_ENC_THREAD");
+    bool threaded = e && atoi(e) != 0;
+#endif
+    VkEncOps ops = {.ctx = NULL, .on_thread_start = vk_enc_on_thread_start, .dispatch = vk_enc_dispatch};
+    bool active = vk_enc_init(&ops, threaded);
+    LOG("[vk-enc] 2-thread Vulkan encoder: %s (ring=%u x 64B, sideband=%u MiB, batch=%u, LARECOMP_VK_ENC_THREAD=%s)\n",
+        active ? "ON (vk-enc thread)" : "OFF (inline fallback)",
+        VK_ENC_RING_CAP, VK_ENC_PAY_CAP >> 20, VK_ENC_BATCH_PUB,
+        getenv("LARECOMP_VK_ENC_THREAD") ? getenv("LARECOMP_VK_ENC_THREAD") : "default");
+}
+
+static void enc_mem_barrier2(uint8_t target, VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+                             VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a, VkDependencyFlags dep) {
+    Sub *s = sub();
+    if (target == ENC_TARGET_UPLOAD) enc_ensure_upload(s);
+    else enc_ensure_main(s);
+    VkEncCmd c = {.op = ENC_OP_MEM_BARRIER2, .target = target, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = (uint64_t)src_s;
+    c.a[1] = (uint64_t)src_a;
+    c.a[2] = (uint64_t)dst_s;
+    c.a[3] = (uint64_t)dst_a;
+    c.a[4] = (uint64_t)dep;
+    vk_enc_push(&c);
+}
+
+static void enc_full_barrier(uint8_t target) {
+    enc_mem_barrier2(target,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, 0);
+}
+
+static void enc_barrier_mem(uint8_t target, VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+                            VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a) {
+    if (!vk_narrow_barriers_on()) { enc_full_barrier(target); return; }
+    enc_mem_barrier2(target, src_s, src_a, dst_s, dst_a, 0);
+}
+
+static void enc_barrier_pass_start(void) {
+    enc_barrier_mem(ENC_TARGET_MAIN,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_2_SHADER_WRITE_BIT |
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                        VK_ACCESS_2_INDEX_READ_BIT |
+                        VK_ACCESS_2_UNIFORM_READ_BIT |
+                        VK_ACCESS_2_SHADER_READ_BIT |
+                        VK_ACCESS_2_SHADER_WRITE_BIT |
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT);
+}
+
+static void enc_barrier_compute_pre(void) {
+    enc_barrier_mem(ENC_TARGET_MAIN,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_2_SHADER_WRITE_BIT |
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_UNIFORM_READ_BIT |
+                        VK_ACCESS_2_SHADER_READ_BIT |
+                        VK_ACCESS_2_SHADER_WRITE_BIT);
+}
+
+static void enc_barrier_compute_to_read(void) {
+    enc_barrier_mem(ENC_TARGET_MAIN,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                        VK_ACCESS_2_INDEX_READ_BIT |
+                        VK_ACCESS_2_UNIFORM_READ_BIT |
+                        VK_ACCESS_2_SHADER_READ_BIT |
+                        VK_ACCESS_2_SHADER_WRITE_BIT |
+                        VK_ACCESS_2_TRANSFER_READ_BIT |
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT);
+}
+
+static void enc_copy_buffer(uint8_t target, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *regions) {
+    if (!n) return;
+    uint32_t k = n;
+    VkBufferCopy kept_stack[64];
+    const VkBufferCopy *use = regions;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!regions[i].size) {
+            if (n <= 64) {
+                k = vk_copies_nonempty(regions, n, kept_stack);
+                use = kept_stack;
+            }
+            break;
+        }
+    }
+    if (!k) return;
+    Sub *s = sub();
+    if (target == ENC_TARGET_UPLOAD) enc_ensure_upload(s);
+    else enc_ensure_main(s);
+    uint32_t reg_bytes = k * (uint32_t)sizeof(VkBufferCopy);
+    uint32_t need = (uint32_t)sizeof(VkEncCopyBufPayload) + reg_bytes;
+    uint8_t inline_buf[sizeof(VkEncCopyBufPayload) + 64 * sizeof(VkBufferCopy)];
+    uint32_t off = 0;
+    uint64_t next = 0;
+    uint8_t mode = 0;
+    uint8_t *dst_p = (uint8_t *)vk_enc_pay_reserve(need, &off, &next, &mode, inline_buf, sizeof inline_buf);
+    VkEncCopyBufPayload *h = (VkEncCopyBufPayload *)dst_p;
+    h->src = (uint64_t)(uintptr_t)src;
+    h->dst = (uint64_t)(uintptr_t)dst;
+    h->count = k;
+    h->reg_size = (uint32_t)sizeof(VkBufferCopy);
+    memcpy(dst_p + sizeof *h, use, reg_bytes);
+    VkEncCmd c = {.op = ENC_OP_COPY_BUF, .target = target, .sub_idx = (uint32_t)cur_sub, .pay_off = off, .pay_next = next};
+    vk_enc_commit_reserved(&c, dst_p, need, mode);
+}
+
+static inline void enc_push_u64(uint16_t op, uint64_t a0) {
+    VkEncCmd c = {.op = op, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = a0;
+    vk_enc_push(&c);
+}
+
+static void enc_bind_pipeline(VkPipelineBindPoint bp, VkPipeline pipe) {
+    VkEncCmd c = {.op = ENC_OP_BIND_PIPELINE, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = (uint64_t)bp;
+    c.a[1] = (uint64_t)(uintptr_t)pipe;
+    vk_enc_push(&c);
+}
+
+static void enc_set_viewport1(const VkViewport *vp) {
+    VkEncCmd c = {.op = ENC_OP_SET_VIEWPORT1, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = vk_enc_pack_f32x2(vp->x, vp->y);
+    c.a[1] = vk_enc_pack_f32x2(vp->width, vp->height);
+    c.a[2] = vk_enc_pack_f32x2(vp->minDepth, vp->maxDepth);
+    vk_enc_push(&c);
+}
+
+static void enc_set_scissor1(const VkRect2D *r) {
+    VkEncCmd c = {.op = ENC_OP_SET_SCISSOR1, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = vk_enc_pack_u32x2((uint32_t)r->offset.x, (uint32_t)r->offset.y);
+    c.a[1] = vk_enc_pack_u32x2(r->extent.width, r->extent.height);
+    vk_enc_push(&c);
+}
+
+static void enc_set_stencil_op(VkStencilFaceFlags face, VkStencilOp fail, VkStencilOp pass, VkStencilOp df, VkCompareOp op) {
+    VkEncCmd c = {.op = ENC_OP_SET_STENCIL_OP, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = face; c.a[1] = fail; c.a[2] = pass; c.a[3] = df; c.a[4] = op;
+    vk_enc_push(&c);
+}
+
+static void enc_set_stencil_u32(uint16_t op, VkStencilFaceFlags face, uint32_t v) {
+    VkEncCmd c = {.op = op, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = face; c.a[1] = v;
+    vk_enc_push(&c);
+}
+
+static void enc_set_blend_constants(const float bc[4]) {
+    VkEncCmd c = {.op = ENC_OP_SET_BLEND_CONSTANTS, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = vk_enc_pack_f32x2(bc[0], bc[1]);
+    c.a[1] = vk_enc_pack_f32x2(bc[2], bc[3]);
+    vk_enc_push(&c);
+}
+
+static void enc_set_depth_bias(float constant, float clamp, float slope) {
+    VkEncCmd c = {.op = ENC_OP_SET_DEPTH_BIAS, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = vk_enc_pack_f32x2(constant, clamp);
+    c.a[1] = vk_enc_pack_f32x2(slope, 0.0f);
+    vk_enc_push(&c);
+}
+
+static void enc_bind_desc_sets(VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first_set,
+                               uint32_t set_count, const VkDescriptorSet *sets,
+                               uint32_t dyn_count, const uint32_t *dyn) {
+    if (set_count <= 2 && dyn_count == 0) {
+        VkEncCmd c = {.op = ENC_OP_BIND_DESC_SETS, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+        c.a[0] = (uint64_t)(uintptr_t)layout;
+        c.a[1] = vk_enc_pack_u32x2((uint32_t)bp, first_set);
+        c.a[2] = vk_enc_pack_u32x2(set_count, 0);
+        c.a[3] = set_count > 0 ? (uint64_t)(uintptr_t)sets[0] : 0;
+        c.a[4] = set_count > 1 ? (uint64_t)(uintptr_t)sets[1] : 0;
+        vk_enc_push(&c);
+        return;
+    }
+    uint32_t sets_bytes = (uint32_t)vk_enc_align8((uint64_t)set_count * sizeof(uint64_t));
+    uint32_t dyn_bytes = dyn_count * (uint32_t)sizeof(uint32_t);
+    uint32_t need = (uint32_t)sizeof(VkEncBindDescPayload) + sets_bytes + dyn_bytes;
+    uint8_t inline_buf[sizeof(VkEncBindDescPayload) + 16 + 64 * 4];
+    uint32_t off = 0;
+    uint64_t next = 0;
+    uint8_t mode = 0;
+    uint8_t *dst_p = (uint8_t *)vk_enc_pay_reserve(need, &off, &next, &mode, inline_buf, sizeof inline_buf);
+    VkEncBindDescPayload *h = (VkEncBindDescPayload *)dst_p;
+    h->layout = (uint64_t)(uintptr_t)layout;
+    h->bind_point = (uint32_t)bp;
+    h->first_set = first_set;
+    h->set_count = set_count;
+    h->dyn_count = dyn_count;
+    uint64_t *s_out = (uint64_t *)(dst_p + sizeof *h);
+    for (uint32_t i = 0; i < set_count; i++) s_out[i] = (uint64_t)(uintptr_t)sets[i];
+    if (dyn_count) memcpy(dst_p + sizeof *h + sets_bytes, dyn, dyn_bytes);
+    VkEncCmd c = {.op = ENC_OP_BIND_DESC_SETS, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub,
+                  .pay_off = off, .pay_next = next};
+    vk_enc_commit_reserved(&c, dst_p, need, mode);
+}
+
+static void enc_push_constants(VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset, uint32_t size, const void *data) {
+    uint32_t need = (uint32_t)sizeof(VkEncPushConstPayload) + size;
+    uint8_t inline_buf[sizeof(VkEncPushConstPayload) + 128];
+    uint32_t off = 0;
+    uint64_t next = 0;
+    uint8_t mode = 0;
+    uint8_t *dst_p = (uint8_t *)vk_enc_pay_reserve(need, &off, &next, &mode, inline_buf, sizeof inline_buf);
+    VkEncPushConstPayload *h = (VkEncPushConstPayload *)dst_p;
+    h->layout = (uint64_t)(uintptr_t)layout;
+    h->stage_flags = (uint32_t)stages;
+    h->offset = offset;
+    h->size = size;
+    h->pad = 0;
+    memcpy(dst_p + sizeof *h, data, size);
+    VkEncCmd c = {.op = ENC_OP_PUSH_CONSTANTS, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub,
+                  .pay_off = off, .pay_next = next};
+    vk_enc_commit_reserved(&c, dst_p, need, mode);
+}
+
+static void enc_bind_index_buf(VkBuffer buf, VkDeviceSize off, VkIndexType itype) {
+    VkEncCmd c = {.op = ENC_OP_BIND_INDEX_BUF, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = (uint64_t)(uintptr_t)buf;
+    c.a[1] = (uint64_t)off;
+    c.a[2] = (uint64_t)itype;
+    vk_enc_push(&c);
+}
+
+static void enc_bind_vertex_buf1(uint32_t slot, VkBuffer buf, VkDeviceSize off) {
+    VkEncCmd c = {.op = ENC_OP_BIND_VERTEX_BUF1, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = (uint64_t)slot;
+    c.a[1] = (uint64_t)(uintptr_t)buf;
+    c.a[2] = (uint64_t)off;
+    vk_enc_push(&c);
+}
+
+static void enc_draw(uint32_t count, uint32_t inst, uint32_t first, uint32_t base_inst) {
+    VkEncCmd c = {.op = ENC_OP_DRAW, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = count; c.a[1] = inst; c.a[2] = first; c.a[3] = base_inst;
+    vk_enc_push(&c);
+}
+
+static void enc_draw_indexed(uint32_t icount, uint32_t inst, uint32_t first_idx, int32_t base_vtx, uint32_t base_inst) {
+    VkEncCmd c = {.op = ENC_OP_DRAW_INDEXED, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = icount; c.a[1] = inst; c.a[2] = first_idx; c.a[3] = (uint64_t)(int64_t)base_vtx; c.a[4] = base_inst;
+    vk_enc_push(&c);
+}
+
+static void enc_dispatch(uint32_t gx, uint32_t gy, uint32_t gz) {
+    VkEncCmd c = {.op = ENC_OP_DISPATCH, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    c.a[0] = gx; c.a[1] = gy; c.a[2] = gz;
+    vk_enc_push(&c);
+}
+
+static void enc_begin_rendering_ex(const VkRenderingInfo *ri, const VkFormat *colors, VkFormat ds_format,
+                                   VkSampleCountFlagBits samples, bool inputs) {
+    Sub *s = sub();
+    enc_ensure_main(s);
+    uint32_t ncolor = ri->colorAttachmentCount > 8 ? 8 : ri->colorAttachmentCount;
+    uint32_t has_d = ri->pDepthAttachment != NULL ? 1u : 0u;
+    uint32_t has_s = ri->pStencilAttachment != NULL ? 1u : 0u;
+    uint32_t ri_sz = (uint32_t)vk_enc_align8(sizeof(VkRenderingInfo));
+    uint32_t ca_sz = (uint32_t)vk_enc_align8((uint64_t)ncolor * sizeof(VkRenderingAttachmentInfo));
+    uint32_t da_sz = (uint32_t)vk_enc_align8((uint64_t)has_d * sizeof(VkRenderingAttachmentInfo));
+    uint32_t sa_sz = (uint32_t)vk_enc_align8((uint64_t)has_s * sizeof(VkRenderingAttachmentInfo));
+    uint32_t need = (uint32_t)sizeof(VkEncBeginRenderPayload) + ri_sz + ca_sz + da_sz + sa_sz;
+    uint8_t inline_buf[sizeof(VkEncBeginRenderPayload) + sizeof(VkRenderingInfo) + 10 * sizeof(VkRenderingAttachmentInfo) + 64];
+    uint32_t off = 0;
+    uint64_t next = 0;
+    uint8_t mode = 0;
+    uint8_t *dst_p = (uint8_t *)vk_enc_pay_reserve(need, &off, &next, &mode, inline_buf, sizeof inline_buf);
+    VkEncBeginRenderPayload *h = (VkEncBeginRenderPayload *)dst_p;
+    memset(h, 0, sizeof *h);
+    h->ri_size = (uint32_t)sizeof(VkRenderingInfo);
+    h->att_size = (uint32_t)sizeof(VkRenderingAttachmentInfo);
+    h->ncolor = ncolor;
+    h->has_depth = has_d;
+    h->has_stencil = has_s;
+    h->samples = (uint32_t)samples;
+    h->ds_format = (uint32_t)ds_format;
+    h->inputs = inputs ? 1u : 0u;
+    for (uint32_t i = 0; i < ncolor; i++) h->color_fmts[i] = colors ? (uint32_t)colors[i] : 0u;
+    size_t po = sizeof *h;
+    memcpy(dst_p + po, ri, sizeof(VkRenderingInfo)); po += ri_sz;
+    if (ncolor) { memcpy(dst_p + po, ri->pColorAttachments, (size_t)ncolor * sizeof(VkRenderingAttachmentInfo)); po += ca_sz; }
+    if (has_d)  { memcpy(dst_p + po, ri->pDepthAttachment, sizeof(VkRenderingAttachmentInfo)); po += da_sz; }
+    if (has_s)  { memcpy(dst_p + po, ri->pStencilAttachment, sizeof(VkRenderingAttachmentInfo)); }
+    VkEncCmd c = {.op = ENC_OP_BEGIN_RENDERING, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub,
+                  .pay_off = off, .pay_next = next};
+    vk_enc_commit_reserved(&c, dst_p, need, mode);
+}
+
+static void enc_end_rendering(void) {
+    VkEncCmd c = {.op = ENC_OP_END_RENDERING, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub};
+    vk_enc_push(&c);
+}
+
+static void enc_clear_attachments(uint32_t natt, const VkClearAttachment *atts, uint32_t nrect, const VkClearRect *rects) {
+    uint32_t a_sz = (uint32_t)vk_enc_align8((uint64_t)natt * sizeof(VkClearAttachment));
+    uint32_t r_sz = (uint32_t)vk_enc_align8((uint64_t)nrect * sizeof(VkClearRect));
+    uint32_t need = (uint32_t)sizeof(VkEncClearAttPayload) + a_sz + r_sz;
+    uint8_t inline_buf[sizeof(VkEncClearAttPayload) + 4 * sizeof(VkClearAttachment) + 4 * sizeof(VkClearRect) + 32];
+    uint32_t off = 0;
+    uint64_t next = 0;
+    uint8_t mode = 0;
+    uint8_t *dst_p = (uint8_t *)vk_enc_pay_reserve(need, &off, &next, &mode, inline_buf, sizeof inline_buf);
+    VkEncClearAttPayload *h = (VkEncClearAttPayload *)dst_p;
+    h->att_count = natt;
+    h->rect_count = nrect;
+    h->att_size = (uint32_t)sizeof(VkClearAttachment);
+    h->rect_size = (uint32_t)sizeof(VkClearRect);
+    memcpy(dst_p + sizeof *h, atts, (size_t)natt * sizeof(VkClearAttachment));
+    memcpy(dst_p + sizeof *h + a_sz, rects, (size_t)nrect * sizeof(VkClearRect));
+    VkEncCmd c = {.op = ENC_OP_CLEAR_ATTACHMENTS, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub,
+                  .pay_off = off, .pay_next = next};
+    vk_enc_commit_reserved(&c, dst_p, need, mode);
+}
+
+#ifdef __ANDROID__
+static void enc_set_vertex_input(uint32_t nb, const VkVertexInputBindingDescription2EXT *binds,
+                                 uint32_t na, const VkVertexInputAttributeDescription2EXT *attrs) {
+    uint32_t b_sz = (uint32_t)vk_enc_align8((uint64_t)nb * sizeof(VkVertexInputBindingDescription2EXT));
+    uint32_t a_sz = (uint32_t)vk_enc_align8((uint64_t)na * sizeof(VkVertexInputAttributeDescription2EXT));
+    uint32_t need = (uint32_t)sizeof(VkEncVertexInputPayload) + b_sz + a_sz;
+    uint8_t inline_buf[sizeof(VkEncVertexInputPayload) + 17 * sizeof(VkVertexInputBindingDescription2EXT) +
+                       32 * sizeof(VkVertexInputAttributeDescription2EXT) + 32];
+    uint32_t off = 0;
+    uint64_t next = 0;
+    uint8_t mode = 0;
+    uint8_t *dst_p = (uint8_t *)vk_enc_pay_reserve(need, &off, &next, &mode, inline_buf, sizeof inline_buf);
+    VkEncVertexInputPayload *h = (VkEncVertexInputPayload *)dst_p;
+    h->nbind = nb; h->nattr = na;
+    h->bind_size = (uint32_t)sizeof(VkVertexInputBindingDescription2EXT);
+    h->attr_size = (uint32_t)sizeof(VkVertexInputAttributeDescription2EXT);
+    if (nb) memcpy(dst_p + sizeof *h, binds, (size_t)nb * sizeof(VkVertexInputBindingDescription2EXT));
+    if (na) memcpy(dst_p + sizeof *h + b_sz, attrs, (size_t)na * sizeof(VkVertexInputAttributeDescription2EXT));
+    VkEncCmd c = {.op = ENC_OP_SET_VERTEX_INPUT, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub,
+                  .pay_off = off, .pay_next = next};
+    vk_enc_commit_reserved(&c, dst_p, need, mode);
+}
+
+static void enc_push_desc_set(VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t set,
+                              uint32_t nwrites, const VkWriteDescriptorSet *writes,
+                              const VkDescriptorBufferInfo *bufs, uint32_t nbuf,
+                              const VkDescriptorImageInfo *imgs, uint32_t nimg,
+                              const VkEncPushDescMeta *meta) {
+    uint32_t w_sz = (uint32_t)vk_enc_align8((uint64_t)nwrites * sizeof(VkWriteDescriptorSet));
+    uint32_t m_sz = (uint32_t)vk_enc_align8((uint64_t)nwrites * sizeof(VkEncPushDescMeta));
+    uint32_t b_sz = (uint32_t)vk_enc_align8((uint64_t)nbuf * sizeof(VkDescriptorBufferInfo));
+    uint32_t i_sz = (uint32_t)vk_enc_align8((uint64_t)nimg * sizeof(VkDescriptorImageInfo));
+    uint32_t need = (uint32_t)sizeof(VkEncPushDescPayload) + w_sz + m_sz + b_sz + i_sz;
+    uint8_t inline_buf[sizeof(VkEncPushDescPayload) + PUSH_DESC_MAX_SLOTS *
+                       (sizeof(VkWriteDescriptorSet) + sizeof(VkEncPushDescMeta) +
+                        sizeof(VkDescriptorBufferInfo) + sizeof(VkDescriptorImageInfo)) + 64];
+    uint32_t off = 0;
+    uint64_t next = 0;
+    uint8_t mode = 0;
+    uint8_t *dst_p = (uint8_t *)vk_enc_pay_reserve(need, &off, &next, &mode, inline_buf, sizeof inline_buf);
+    VkEncPushDescPayload *h = (VkEncPushDescPayload *)dst_p;
+    h->layout = (uint64_t)(uintptr_t)layout;
+    h->bind_point = (uint32_t)bp;
+    h->set = set;
+    h->write_count = nwrites;
+    h->buf_count = nbuf;
+    h->img_count = nimg;
+    h->view_count = 0;
+    h->write_size = (uint32_t)sizeof(VkWriteDescriptorSet);
+    h->buf_size = (uint32_t)sizeof(VkDescriptorBufferInfo);
+    h->img_size = (uint32_t)sizeof(VkDescriptorImageInfo);
+    h->view_size = (uint32_t)sizeof(VkBufferView);
+    size_t po = sizeof *h;
+    memcpy(dst_p + po, writes, (size_t)nwrites * sizeof(VkWriteDescriptorSet)); po += w_sz;
+    memcpy(dst_p + po, meta, (size_t)nwrites * sizeof(VkEncPushDescMeta)); po += m_sz;
+    if (nbuf) { memcpy(dst_p + po, bufs, (size_t)nbuf * sizeof(VkDescriptorBufferInfo)); po += b_sz; }
+    if (nimg) { memcpy(dst_p + po, imgs, (size_t)nimg * sizeof(VkDescriptorImageInfo)); }
+    VkEncCmd c = {.op = ENC_OP_PUSH_DESC_SET, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub,
+                  .pay_off = off, .pay_next = next};
+    vk_enc_commit_reserved(&c, dst_p, need, mode);
+}
+#endif
 
 static void ring_retire(void);
 void vc_flush(void);
@@ -1379,99 +2122,41 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     vk_end_pass();
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
-    VkCommandBufferSubmitInfo cbs[2];
-    int n = 0;
     vc_flush();
 #ifdef __ANDROID__
     ga_flush_dirty();  // (the arena's CPU writes, before the GPU reads them)
 #endif
     if (s->upload_begun) {
-        vk_full_barrier(s->upload);  // uploads complete before anything in the main buffer reads them
-        VK_CHECK(vkEndCommandBuffer(s->upload));
-        cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->upload};
+        enc_full_barrier(ENC_TARGET_UPLOAD);  // uploads complete before anything in the main buffer reads them
     }
-    vk_cmd();  // (an empty main buffer still carries the semaphores)
+    enc_ensure_main(s);  // (an empty main buffer still carries the semaphores)
     if (dchain_after) {
-        vk_barrier_compute_to_read(s->main);
+        enc_barrier_compute_to_read();
         dchain_after = false;
     }
     dchain = false;
+    dchain_sub = 0;
+
+    VkEncCmd sc = {.op = ENC_OP_SUBMIT, .target = ENC_TARGET_MAIN, .sub_idx = (uint32_t)cur_sub,
+                   .flags = (uint8_t)((wait || signal) ? ENC_FLAG_PRESENT : 0)};
+    sc.a[1] = (uint64_t)(uintptr_t)wait;
+    sc.a[2] = (uint64_t)(uintptr_t)signal;
+    sc.a[3] = (uint64_t)fl_cause;
+    vk_enc_push(&sc);
+
 #ifdef __ANDROID__
-    if (vk_counter_mode() == 2 && cq[cur_sub].pool) {  // the submission's end (cq_resolve: the idle between submissions)
-        vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cq[cur_sub].pool, CQ_MAX + 1);
-        pthread_mutex_lock(&cq_lock);
-        cq[cur_sub].ts = true;
-        cq[cur_sub].presentation = wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE;
-        pthread_mutex_unlock(&cq_lock);
-    }
-#endif
-    if (s->ts) vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, (uint32_t)cur_sub * 2 + 1);
-    VK_CHECK(vkEndCommandBuffer(s->main));
-    cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->main};
-    VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_vk.timeline,
-                                     .value = submit_seq + 1, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT},
-                                    {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal,
-                                     .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
-    VkSemaphoreSubmitInfo wt = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait,
-                                .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT};
-    VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = (uint32_t)n, .pCommandBufferInfos = cbs,
-                        .signalSemaphoreInfoCount = signal ? 2 : 1, .pSignalSemaphoreInfos = sig,
-                        .waitSemaphoreInfoCount = wait ? 1 : 0, .pWaitSemaphoreInfos = &wt};
-    {   // With the waiter thread on fences nothing reads the timeline, so it isn't signalled: each signal of Mesa's
-        // emulated one (Turnip over KGSL) waited in the kernel for the GPU - Galaxy Tab A9+ 14.8 / 15.7 -> 19.7 fps in
-        // the world, the GPU's idle inside a frame ~14 -> ~7.5 ms (2026-11-14). LARECOMP_SEQ_NO_TIMELINE=0: signalled.
-        static int no_tl = -1;
-        if (no_tl < 0) no_tl = !getenv("LARECOMP_SEQ_NO_TIMELINE") || atoi(getenv("LARECOMP_SEQ_NO_TIMELINE")) != 0;
-        if (no_tl && seq_thread_on() && seq_fences_on) {
-            si.signalSemaphoreInfoCount = signal ? 1 : 0;
-            si.pSignalSemaphoreInfos = signal ? &sig[1] : NULL;
-        }
-    }
-#ifdef __ANDROID__
-    {   // (gpu_floor.c: the clock floor's beat, a command on a kernel context of its own, at most every 8 ms; before the
-        // submission, so the clock is up when its work reaches the GPU)
-        extern void vk_gpu_floor_beat(void);
-        vk_gpu_floor_beat();
-    }
-#endif
-    {
-        PROF_T0();
-        dl_note("submit %llu", (unsigned long long)submit_seq + 1);
-#ifdef __ANDROID__
-        uint64_t trace_start = vk_timing_trace_on() ? SDL_GetTicksNS() : 0;
-#endif
-#ifdef __ANDROID__
-        WdMark wd_mark = vk_wd_enter(WD_R_SUBMIT, submit_seq + 1);  // (freeze watchdog; seq_fence_for may wait inside it)
-#endif
-        VkFence sf = seq_fence_for(submit_seq + 1);  // (the waiter thread's)
-        vk_queue_lock(true);
-        VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, sf);
-        vk_queue_lock(false);
-#ifdef __ANDROID__
-        vk_wd_leave(wd_mark);
-        tl_add((int64_t)plat_now_ns(), wait || signal ? "render: submitted (present)" : "render: submitted", submit_seq + 1, 0);
-        if (trace_start) vk_timing_trace_wait(VK_TIMING_SUBMIT, SDL_GetTicksNS() - trace_start);
-#endif
-        if (sr == VK_ERROR_DEVICE_LOST) vk_devlost_dump();
-        VK_CHECK(sr);
-        PROF_ADD(prof_submit);
-    }
-    pthread_mutex_lock(&seq_lock);
-    submit_seq++;
-    seq_submitted(submit_seq);
-#ifdef __ANDROID__
-    last_submit_ns = SDL_GetTicksNS();
     if (wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE) frame_draws = 0, frame_part_done = false;  // (the present: a new frame)
     else frame_part_done = true;
-    if (game_pending) work_seq = submit_seq;  // (cleared when backend_execute is done: flushes inside it come first)
+    if (game_pending) work_seq = vk_enc_planned_seq();
 #endif
-    pthread_mutex_unlock(&seq_lock);
-    {
-        static int log = -1;  // (LARECOMP_LOG_SYNCSEQ, renderer_wait_seq)
-        if (log < 0) log = getenv("LARECOMP_LOG_SYNCSEQ") != NULL;
-        if (log) LOG("[syncseq] t %.2f submitted seq %llu%s\n", SDL_GetTicksNS() / 1e6, (unsigned long long)submit_seq, signal ? " (present)" : "");
-    }
     cur_sub = (cur_sub + 1) % SUBS;
+    if (vk_enc_is_threaded()) {
+        uint64_t ps = vk_enc_planned_seq();
+        uint64_t ss_done = vk_enc_submitted_seq();
+        if (ps > ss_done && ps - ss_done >= (uint64_t)(SUBS - 1)) {
+            vk_enc_wait_submitted(ps - (uint64_t)(SUBS - 2));
+        }
+    }
     stat_flushes++;
     vk_flush_policy_on_submitted(&g_flush_policy, fl_cause);
     cum_submits++;
@@ -1512,21 +2197,19 @@ void renderer_flush(void) {
     g_next_flush_cause = VK_FL_SYNC;
     renderer_submit();
     if (!wait_why) wait_why = "flush";
-    vk_wait_seq(submit_seq);
+    vk_wait_seq(vk_enc_planned_seq());
 }
 
 void renderer_sync(void) {
     renderer_submit_if_pending();
-    pthread_mutex_lock(&seq_lock);
-    uint64_t s = submit_seq;
-    pthread_mutex_unlock(&seq_lock);
     wait_why = "QueueFinish / sync all";
-    vk_wait_seq(s);
+    vk_wait_seq(vk_enc_planned_seq());
 }
 
 uint64_t renderer_fence_seq(void) {
     pthread_mutex_lock(&seq_lock);
-    uint64_t q = submit_seq + (subs[cur_sub].main_begun || subs[cur_sub].upload_begun ? 1 : 0);
+    uint64_t ps = vk_enc_planned_seq();
+    uint64_t q = ps + (subs[cur_sub].main_begun || subs[cur_sub].upload_begun ? 1 : 0);
 #ifdef __ANDROID__
     static int fence_present = -1;
     if (fence_present < 0) fence_present = getenv("LARECOMP_FENCE_PRESENT") != NULL;
@@ -1983,7 +2666,7 @@ static VkSpan guest_copy_cbuf(uint64_t addr, uint64_t size) {
                 for (uint32_t i = 0; i < d.nclean; i++) {
                     regions[i] = (VkBufferCopy){slot->off + d.clean[i].off, ns.off + d.clean[i].off, d.clean[i].len};
                 }
-                vkCmdCopyBuffer(vk_upload_cmd(), old_vb, ns.buf, d.nclean, regions);
+                enc_copy_buffer(ENC_TARGET_UPLOAD, old_vb, ns.buf, d.nclean, regions);
                 stat_cb_copied += d.dirty_bytes;
                 stat_cbuf_big_bytes += d.dirty_bytes;
                 uint64_t bh = (uint64_t)(uintptr_t)ns.buf;
@@ -2858,7 +3541,16 @@ const char *renderer_stats(void) {
     double cbuf_game_mb = stat_upload_bucket[UP_CBUF_GAME] / 1048576.0;
     double cbuf_total_mb = (stat_upload_bucket[UP_CBUF] + stat_upload_bucket[UP_CBUF_K0] + stat_upload_bucket[UP_CBUF_GAME]) / 1048576.0;
     double cbuf_hit_pct = stat_cbuf_checks ? (100.0 * (double)stat_cbuf_hits / (double)stat_cbuf_checks) : 0.0;
-    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f big=%.1f hit=%.0f%% cbwin=%llu) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu (bar=%llu rt=%llu fr=%llu nw=%llu) c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu | fl: end=%llu kick=%llu cnt=%llu sync=%llu bar=%llu other=%llu coal=%llu\n",
+    VkEncStats es;
+    vk_enc_stats_take(&es);
+    uint64_t rep_ns = atomic_exchange_explicit(&g_enc_replay_ns, 0, memory_order_relaxed);
+    char enc_buf[96] = "";
+    if (es.threaded) {
+        snprintf(enc_buf, sizeof enc_buf, " | enc: on rep=%.2fms enc=%.2fms qmax=%u stalls=%llu pay_kb=%u",
+                 (double)rep_ns / 1e6 / (double)df, (double)es.enc_ns / 1e6 / (double)df,
+                 es.qmax, (unsigned long long)es.stalls, es.pay_max_kb);
+    }
+    LOG("[vk-xray] up(MB): vtx=%.1f idx=%.1f cbuf=%.1f (k0=%.1f game=%.1f big=%.1f hit=%.0f%% cbwin=%llu) gsnap=%.1f cs=%.1f tex=%.1f other=%.1f | fb: c_dw=%llu (bar=%llu rt=%llu fr=%llu nw=%llu) c_nodw=%llu c_mrt_nodw=%llu depth=%llu inplace=%llu reused=%llu | binds: desc=%llu push=%llu | fl: end=%llu kick=%llu cnt=%llu sync=%llu bar=%llu other=%llu coal=%llu%s\n",
         stat_upload_bucket[UP_VTX] / 1048576.0, stat_upload_bucket[UP_IDX] / 1048576.0,
         cbuf_total_mb, cbuf_k0_mb, cbuf_game_mb, stat_cbuf_big_bytes / 1048576.0, cbuf_hit_pct,
         (unsigned long long)stat_cbwin_xray,
@@ -2878,7 +3570,8 @@ const char *renderer_stats(void) {
         (unsigned long long)g_flush_policy.causes[VK_FL_SYNC],
         (unsigned long long)g_flush_policy.causes[VK_FL_BAR],
         (unsigned long long)g_flush_policy.causes[VK_FL_OTHER],
-        (unsigned long long)g_flush_policy.coalesced_total);
+        (unsigned long long)g_flush_policy.coalesced_total,
+        enc_buf);
     vk_flush_policy_reset_stats(&g_flush_policy);
 #ifdef __ANDROID__
     {
@@ -3505,7 +4198,7 @@ static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
     gp_current = NULL;
-    vk_end_rendering(vk_cmd());
+    enc_end_rendering();
     in_pass = false;
     if (nfg_composite == 2) nfg_composite = 0, vk_nfg_scene(nfg_final);
     {   extern TexBackend *g_dump_sampled;
@@ -3654,13 +4347,15 @@ static void begin_pass(void) {
                 ch = 0;
             }
         }
-        // Safety cap check at pass boundary when smart coalescing suppresses time-based VK_FL_BAR splits.
-        if (ch > 0 && g_flush_policy.enabled && !g_flush_policy.keep_bar_submit && vk_async_on() && !no_chunks_now() &&
-            vk_flush_policy_safety_cap_hit(&g_flush_policy)) {
-            Sub *cur_s = sub();
-            if (cur_s->main_begun || cur_s->upload_begun) {
-                g_next_flush_cause = VK_FL_CNT;
-                renderer_submit();
+        // When smart coalescing is active (!keep_bar_submit && enabled), skip SDL_GetTicksNS() entirely
+        // and check safety cap directly (kick was already checked above).
+        if (ch > 0 && g_flush_policy.enabled && !g_flush_policy.keep_bar_submit && vk_async_on() && !no_chunks_now()) {
+            if (vk_flush_policy_safety_cap_hit(&g_flush_policy)) {
+                Sub *cur_s = sub();
+                if (cur_s->main_begun || cur_s->upload_begun) {
+                    g_next_flush_cause = VK_FL_CNT;
+                    renderer_submit();
+                }
             }
             ch = 0;
         }
@@ -3687,11 +4382,13 @@ static void begin_pass(void) {
     vk_bc_shadows_resolve(st.rt.color, st.rt.cview, st.rt.has_cview, st.rt.ncolor);  // (BC textures drawn into before: decoded, unless this pass draws on)
 #endif
     st.rt_dirty = false;
-    VkCommandBuffer cb = vk_cmd();
+    Sub *pass_s = sub();
+    enc_ensure_main(pass_s);
     static int no_barrier = -1;  // (LARECOMP_VK_NO_PASS_BARRIER=1: none - unsafe, a measurement of what it costs)
     if (no_barrier < 0) no_barrier = getenv("LARECOMP_VK_NO_PASS_BARRIER") != NULL;
     extern int vk_ab(const char *what);
-    if (!no_barrier && AB("nobarrier") != 1) vk_barrier_pass_start(cb);  // passes, copies and dispatches see each other's results
+    if (!no_barrier && AB("nobarrier") != 1) enc_barrier_pass_start();  // passes, copies and dispatches see each other's results
+    VkCommandBuffer cb = g_gpuprof_frame ? vk_cmd() : VK_NULL_HANDLE;
     {
         NvnTexture *t0n = st.rt.ncolor ? st.rt.color[0] : NULL;
         dl_note("pass %d color %ux%u fmt %#x depth %p", st.rt.ncolor, t0n ? t0n->width : 0, t0n ? t0n->height : 0, t0n ? t0n->format : 0,
@@ -3922,9 +4619,8 @@ static void begin_pass(void) {
         }
     }
     vk_pass_ring_note(pass_dup_null, nfeedback, ninplace);  // (a crash report's last passes: rpcompat.c)
-    if (!vk_begin_rendering_ex(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
-                               (VkSampleCountFlagBits)pass_samples, true))
-        return;
+    enc_begin_rendering_ex(&ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                           (VkSampleCountFlagBits)pass_samples, true);
     memset(pass_cview_vk, 0, sizeof pass_cview_vk);
     for (uint32_t i = 0; i < pass_ncolor && i < 8; i++) pass_cview_vk[i] = ca[i].imageView;
 #ifdef __ANDROID__
@@ -4137,7 +4833,7 @@ static void apply_scissor(void) {
     VkRect2D r = scissor_rect();
     if (!ss_need(SS_SC, !memcmp(&r, &ss.sc, sizeof r))) return;
     ss.sc = r;
-    vkCmdSetScissor(vk_cmd(), 0, 1, &r);
+    enc_set_scissor1(&r);
 }
 
 // Metal convention (y up in NDC, origin top-left) through a negative-height viewport.
@@ -4147,7 +4843,7 @@ static void set_viewport(float x, float y, float w, float h, float zn, float zf)
     VkViewport vp = {x, y + h, w, -h, fminf(fmaxf(zn, 0), 1), fminf(fmaxf(zf, 0), 1)};
     if (!ss_need(SS_VP, !memcmp(&vp, &ss.vp, sizeof vp))) return;
     ss.vp = vp;
-    vkCmdSetViewport(vk_cmd(), 0, 1, &vp);
+    enc_set_viewport1(&vp);
 }
 
 // ================================================================== clears
@@ -4175,24 +4871,24 @@ static const VkDynamicState DYN[] = {
 #define NDYN (!g_vk.eds ? NDYN_CORE : sizeof DYN / sizeof DYN[0] - (g_vk.eds2 ? 0 : 2))
 
 // Fixed-function state that isn't part of a pipeline is set explicitly on every bind (it persists across pipelines).
-static void dyn_defaults(VkCommandBuffer cb) {
-    vkCmdSetDepthBias(cb, 0, 0, 0);
-    if (g_vk.eds2) vkCmdSetDepthBiasEnable(cb, VK_FALSE);
+static void dyn_defaults_enc(void) {
+    enc_set_depth_bias(0, 0, 0);
+    if (g_vk.eds2) enc_push_u64(ENC_OP_SET_DEPTH_BIAS_EN, VK_FALSE);
     float bc[4] = {0, 0, 0, 0};
-    vkCmdSetBlendConstants(cb, bc);
-    vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
-    vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
-    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
-    vkCmdSetCullMode(cb, VK_CULL_MODE_NONE);
-    vkCmdSetFrontFace(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
-    vkCmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    vkCmdSetDepthTestEnable(cb, VK_FALSE);
-    vkCmdSetDepthWriteEnable(cb, VK_FALSE);
-    vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_ALWAYS);
-    vkCmdSetStencilTestEnable(cb, VK_FALSE);
-    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
-                      VK_COMPARE_OP_ALWAYS);
-    if (g_vk.eds2) vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+    enc_set_blend_constants(bc);
+    enc_set_stencil_u32(ENC_OP_SET_STENCIL_CMP_MASK, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+    enc_set_stencil_u32(ENC_OP_SET_STENCIL_WRITE_MASK, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+    enc_set_stencil_u32(ENC_OP_SET_STENCIL_REF, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    enc_push_u64(ENC_OP_SET_CULL_MODE, VK_CULL_MODE_NONE);
+    enc_push_u64(ENC_OP_SET_FRONT_FACE, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    enc_push_u64(ENC_OP_SET_PRIM_TOPO, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    enc_push_u64(ENC_OP_SET_DEPTH_TEST, VK_FALSE);
+    enc_push_u64(ENC_OP_SET_DEPTH_WRITE, VK_FALSE);
+    enc_push_u64(ENC_OP_SET_DEPTH_COMPARE, VK_COMPARE_OP_ALWAYS);
+    enc_push_u64(ENC_OP_SET_STENCIL_TEST, VK_FALSE);
+    enc_set_stencil_op(VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                       VK_COMPARE_OP_ALWAYS);
+    if (g_vk.eds2) enc_push_u64(ENC_OP_SET_PRIM_RESTART, VK_FALSE);
 }
 
 typedef struct { uint64_t key; VkPipeline pipe; } PipeEnt;
@@ -4274,7 +4970,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
             if (!depth && !stencil) return;
         }
     }
-    VkCommandBuffer cb = vk_cmd();
+    enc_ensure_main(sub());
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     VkRect2D rect = scissor_rect();
     if (!rect.extent.width || !rect.extent.height) return;
@@ -4294,7 +4990,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         if (dsa) a[n++] = (VkClearAttachment){.aspectMask = dsa, .clearValue.depthStencil = {dval, sval}};
         VkClearRect cr = {rect, 0, 1};
         if (n) {
-            vkCmdClearAttachments(cb, n, a, 1, &cr);
+            enc_clear_attachments(n, a, 1, &cr);
             if (gp_current)
                 for (uint32_t i = 0; i < n; ++i) gp_attachments_clear(gp_current, rect, &a[i]);
             pass_written |= written;
@@ -4303,28 +4999,28 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     }
     VkPipeline p = clear_pipeline(index, kind, mask, depth, stencil);
     if (!p) return;
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    enc_bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     ss_forget();  // (its own pipeline and state: the next draw sets everything again)
-    dyn_defaults(cb);
-    if (depth) { vkCmdSetDepthTestEnable(cb, VK_TRUE); vkCmdSetDepthWriteEnable(cb, VK_TRUE); }
+    dyn_defaults_enc();
+    if (depth) { enc_push_u64(ENC_OP_SET_DEPTH_TEST, VK_TRUE); enc_push_u64(ENC_OP_SET_DEPTH_WRITE, VK_TRUE); }
     if (stencil) {
-        vkCmdSetStencilTestEnable(cb, VK_TRUE);
-        vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
-                          VK_COMPARE_OP_ALWAYS);
-        vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, smask);
-        vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, sval);
+        enc_push_u64(ENC_OP_SET_STENCIL_TEST, VK_TRUE);
+        enc_set_stencil_op(VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
+                           VK_COMPARE_OP_ALWAYS);
+        enc_set_stencil_u32(ENC_OP_SET_STENCIL_WRITE_MASK, VK_STENCIL_FACE_FRONT_AND_BACK, smask);
+        enc_set_stencil_u32(ENC_OP_SET_STENCIL_REF, VK_STENCIL_FACE_FRONT_AND_BACK, sval);
     }
     int w, h;
     pass_size(&w, &h);
     VkViewport vp = {0, 0, (float)(w ? w : (int)pass_w), (float)(h ? h : (int)pass_h), 0, 1};
-    vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdSetScissor(cb, 0, 1, &rect);
+    enc_set_viewport1(&vp);
+    enc_set_scissor1(&rect);
     float pc[8] = {0};
     if (color) memcpy(pc, color, 16);
     pc[4] = dval;
-    vkCmdPushConstants(cb, pc_layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    enc_push_constants(pc_layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
     ss.known &= ~SS_SETS;  // (another layout: the draws' sets are bound again)
-    vkCmdDraw(cb, 3, 1, 0, 0);
+    enc_draw(3, 1, 0, 0);
     pass_written |= written;
 }
 
@@ -8721,7 +9417,7 @@ static void gres_sync(GaRes *e) {
     e->checked = frame;
     const uint8_t *g = (const uint8_t *)(uintptr_t)(HEAP_BASE + e->lo);
     uint64_t len = e->hi - e->lo;
-    VkCommandBuffer barrier_cb = VK_NULL_HANDLE;
+    uint64_t barrier_sub_seq = 0;
     for (uint64_t b = 0; b < len;) {
         if (resident_lookup_cache_on() && !(b & 4095) && len - b >= 4096 && !memcmp(g + b, e->shadow + b, 4096)) {
             b += 4096;
@@ -8731,8 +9427,9 @@ static void gres_sync(GaRes *e) {
         uint64_t s0 = b;
         while (b < len && memcmp(g + b, e->shadow + b, 256)) b += 256;
         VkSpan sp = vk_transient(b - s0, 256);  // (before the lock: it retires too)
-        VkCommandBuffer up = vk_upload_cmd();
-        if (up != barrier_cb) { vk_full_barrier(up); barrier_cb = up; }  // once per upload command buffer
+        Sub *up_s = sub();
+        enc_ensure_upload(up_s);
+        if (barrier_sub_seq != up_s->seq) { enc_full_barrier(ENC_TARGET_UPLOAD); barrier_sub_seq = up_s->seq; }  // once per upload command buffer
         // (a write-back on another thread - a SyncWait - moves guest memory and the shadow together under the lock:
         // blocks it has made equal meanwhile aren't the CPU's. The first run of different ones now; the loop goes on
         // from its end)
@@ -8749,7 +9446,7 @@ static void gres_sync(GaRes *e) {
         pthread_mutex_unlock(&gc_lock);
         if (!n) continue;
         VkBufferCopy cp = {sp.off, e->off + s0, n};
-        copy_buffer(up, sp.buf, ga_buf, 1, &cp);
+        enc_copy_buffer(ENC_TARGET_UPLOAD, sp.buf, ga_buf, 1, &cp);
         stat_gres_sync += n;
     }
 }
@@ -9750,7 +10447,7 @@ void vc_flush(void) {
         i = j;
     }
     prof_vc_scan_ns += SDL_GetTicksNS() - t0;
-    VkCommandBuffer cb = vk_upload_cmd();
+    enc_ensure_upload(sub());
     for (int i = 0; i < vc_npend; i++) {
         VcEnt *e = &vc_tab[vc_pend[i]];
         VkBufferCopy cp[64];
@@ -9762,7 +10459,7 @@ void vc_flush(void) {
             if (nc == 64) { nc = 1; cp[0] = (VkBufferCopy){e->lo, 0, e->hi - e->lo}; break; }  // (scattered: the whole range)
             cp[nc++] = (VkBufferCopy){o, o - e->lo, VC_PAGE};
         }
-        if (nc && gmem_buf) copy_buffer(cb, gmem_buf, e->buf, (uint32_t)nc, cp);
+        if (nc && gmem_buf) enc_copy_buffer(ENC_TARGET_UPLOAD, gmem_buf, e->buf, (uint32_t)nc, cp);
         else if (nc) {  // (copy mode: no heap buffer - the written pages go through the upload ring)
             uint64_t tot = 0, o = 0;
             for (int k = 0; k < nc; k++) tot += cp[k].size;
@@ -9772,7 +10469,7 @@ void vc_flush(void) {
                 cp[k].srcOffset = sp.off + o;
                 o += cp[k].size;
             }
-            copy_buffer(cb, sp.buf, e->buf, (uint32_t)nc, cp);
+            enc_copy_buffer(ENC_TARGET_UPLOAD, sp.buf, e->buf, (uint32_t)nc, cp);
         }
         for (int k = 0; k < nc; k++) prof_vc_copied += cp[k].size;
         e->gen = g;
@@ -9810,6 +10507,7 @@ static int compute_reset(void);  // (below compute_program)
 static int g_present_scaled;
 void vk_exec_reset(void) {
     jobs_drain();
+    vk_enc_drain();
     pthread_mutex_lock(&build_done_lock);
     nstuck_shaders = 0;  // (by guest address too)
     pthread_mutex_unlock(&build_done_lock);
@@ -9885,8 +10583,16 @@ void vk_exec_reset(void) {
     dchain = false;
     dchain_after = false;
     dchain_cb = VK_NULL_HANDLE;
+    dchain_sub = 0;
     dchain_env = -1;
     vfx_guard_reset(&g_vfx_guard);
+    vk_enc_reset_seqs();
+    cur_sub = 0;
+    for (int i = 0; i < SUBS; i++) {
+        subs[i].seq = 0;
+        subs[i].main_begun = subs[i].upload_begun = false;
+        enc_main_begun[i] = enc_upload_begun[i] = enc_ts[i] = false;
+    }
     st_defaults();
 }
 
@@ -10379,7 +11085,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 // Clean-room VK_KHR_push_descriptor + delta slot skipping for graphics pipelines (Phase 4.1).
 // Resolves descriptors for `set`, diffs against `ss.push_cache`, and emits vkCmdPushDescriptorSetKHR
 // ONLY for changed slots (skipping the entire call when zero slots are dirty).
-static void stage_push_descriptors(VkCommandBuffer cb, Prog *p, uint32_t set, int stage, ShaderInfo *si,
+static void stage_push_descriptors(Prog *p, uint32_t set, int stage, ShaderInfo *si,
                                    const float *rscale_row0, const float tint[8],
                                    const VkDescriptorImageInfo *pre_ii) {
     const DescriptorPlan *plan = &p->descriptor_plans[set];
@@ -10498,6 +11204,10 @@ static void stage_push_descriptors(VkCommandBuffer cb, Prog *p, uint32_t set, in
         return;
     }
     VkWriteDescriptorSet w[PUSH_DESC_MAX_SLOTS];
+    VkEncPushDescMeta meta[PUSH_DESC_MAX_SLOTS];
+    VkDescriptorBufferInfo bufs[PUSH_DESC_MAX_SLOTS];
+    VkDescriptorImageInfo imgs[PUSH_DESC_MAX_SLOTS];
+    uint32_t nbuf = 0, nimg = 0;
     for (uint32_t i = 0; i < dirty_n; i++) {
         uint32_t k = dirty_idx[i];
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -10505,11 +11215,16 @@ static void stage_push_descriptors(VkCommandBuffer cb, Prog *p, uint32_t set, in
                                       .dstBinding = bindings[k],
                                       .descriptorCount = 1,
                                       .descriptorType = types[k]};
-        if (ds_is_img(types[k])) w[i].pImageInfo = &val[k].i;
-        else w[i].pBufferInfo = &val[k].b;
+        if (ds_is_img(types[k])) {
+            meta[i] = (VkEncPushDescMeta){.kind = 1, .index = nimg, .count = 1, .pad = 0};
+            imgs[nimg++] = val[k].i;
+        } else {
+            meta[i] = (VkEncPushDescMeta){.kind = 0, .index = nbuf, .count = 1, .pad = 0};
+            bufs[nbuf++] = val[k].b;
+        }
     }
     uint64_t tw_ = prof > 0 ? plat_now_ns() : 0;
-    g_vk.cmd_push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, set, dirty_n, w);
+    enc_push_desc_set(VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, set, dirty_n, w, bufs, nbuf, imgs, nimg, meta);
     if (prof > 0) prof_dsw += plat_now_ns() - tw_;
     stat_push_calls++;
     prof_set_miss++;
@@ -10999,15 +11714,21 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
 #ifdef __ANDROID__
     vk_bc_shadows_resolve(NULL, NULL, NULL, 0);  // (BC textures drawn into: decoded before anything outside a pass reads them)
 #endif
-    VkCommandBuffer cb = vk_cmd();
-    bool chained = dchain && cb == dchain_cb && dchain_ok();
+    Sub *ds_sub = sub();
+    enc_ensure_main(ds_sub);
+    uint64_t cur_dsub = ds_sub->seq;
+    bool chained = dchain && cur_dsub == dchain_sub && dchain_ok();
     bool owe_after = chained && dchain_after;
     if (chained) stat_dchained++;
-    else vk_barrier_compute_pre(cb);
+    else enc_barrier_compute_pre();
     dchain = false;
     dchain_after = owe_after;
-    gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
-            (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (g_gpuprof_frame) {
+        cb = vk_cmd();
+        gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
+                (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
+    }
     dl_note("dispatch %ux%ux%u cs %llx gmem %d", gx, gy, gz, (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
     nfeedback = 0;
     if (ct_on()) {
@@ -11033,7 +11754,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     } else if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && cp->si->uses_gmem_map)
         gcopy_prepare(1u << 5, cp->si->uses_gmem_store), gcopied = true;
     else if (cp->si->uses_gmem_map && cs_snap_wanted()) {
-        if (dchain_after) { vk_barrier_compute_to_read(cb); dchain_after = false; }  // (the snapshot's copy-back follows earlier stores)
+        if (dchain_after) { enc_barrier_compute_to_read(); dchain_after = false; }  // (the snapshot's copy-back follows earlier stores)
         cs_snapped = cs_snap_prepare();
     }
 #endif
@@ -11046,7 +11767,10 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
         if (g_vfx_proof[vfx_slot].active) g_vfx_proof[vfx_slot].gfast_win_ok++;
     }
 #endif
-    if (cp->si->uses_gmem_map && !cs_bda_used && !cs_snapped && !gcopied) gfast_prepare(cb, vfx_slot);
+    if (cp->si->uses_gmem_map && !cs_bda_used && !cs_snapped && !gcopied) {
+        cb = vk_cmd();  // drain vk-enc before non-BDA gfast_prepare touches cb directly
+        gfast_prepare(cb, vfx_slot);
+    }
 #ifdef __ANDROID__
     if (vfx_slot >= 0) {
         float cb10_2c = 0.0f;
@@ -11057,15 +11781,17 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     }
 #endif
     VkDescriptorSet ds = stage_set(&cp->p, cp->p.set_layout[0], 0, 5, cp->si, NULL, NULL, gx, gy, gz, NULL, NULL, NULL);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
-    vkCmdDispatch(cb, gx, gy, gz);
+    enc_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, cp->pipe);
+    enc_bind_desc_sets(VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
+    enc_dispatch(gx, gy, gz);
 #ifdef __ANDROID__
     if (cs_snapped) {
+        cb = vk_cmd();  // drain vk-enc before cs_snap_finish touches cb directly
         cs_snap_finish(cb, cp->si->uses_gmem_store);
         if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
         stat_dispatches++;
         dchain = false;
+        dchain_sub = 0;
         dchain_cb = cb;
         return;
     }
@@ -11074,25 +11800,29 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
 #ifdef __ANDROID__
         bool gfast_handled = cs_bda_used || gfast_n > 0 || gfast_win.buffer != VK_NULL_HANDLE;
 #endif
-        if (!cs_bda_used) gfast_finish(cb);
+        if (!cs_bda_used) {
+            cb = vk_cmd();  // drain vk-enc before gfast_finish touches cb directly
+            gfast_finish(cb);
+        }
 #ifdef __ANDROID__
         if (cs_bda_used || (!gfast_handled && (cp->si->uses_gmem_store || cs_writes_image(cp->si)))) {
             if (dchain_ok()) dchain_after = true;
-            else vk_barrier_compute_to_read(cb);
+            else enc_barrier_compute_to_read();
         }
 #endif
     } else {
 #ifdef __ANDROID__
         if (cp->si->uses_gmem_store || cs_writes_image(cp->si)) {
             if (dchain_ok()) dchain_after = true;
-            else vk_barrier_compute_to_read(cb);
+            else enc_barrier_compute_to_read();
         }
 #endif
     }
     if (cp->si->uses_gmem_store) vc_mark_sbufs(5), note_gmem_store(5);
     stat_dispatches++;
 #ifdef __ANDROID__
-    dchain = !gfast_n && vk_cmd() == cb && dchain_ok();
+    dchain = !gfast_n && (sub()->seq == cur_dsub) && dchain_ok();
+    dchain_sub = dchain ? cur_dsub : 0;
 #else
     (void)cs_bda_used;
 #endif
@@ -11189,7 +11919,7 @@ static bool wfg_hud_ensure_hudless(uint32_t w, uint32_t h, VkFormat fmt, VkComma
     return true;
 }
 
-static void wfg_hud_capture_after_scene(VkCommandBuffer cb) {
+static void wfg_hud_capture_after_scene(void) {
     if (!winfg_is_enabled()) return;
     if (g_cur_fs_hash != (uint64_t)WFG_HUD_SCENE_SHADER) return;
     if (st.rt.ncolor < 1 || !st.rt.color[0]) return;
@@ -11200,6 +11930,7 @@ static void wfg_hud_capture_after_scene(VkCommandBuffer cb) {
     TexBackend *rt_b = vk_tex(rt, false);
     if (!rt_b || !rt_b->image || rt_b->samples != 1 || rt_b->depth != 1) return;
     vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();  // drain vk-enc once/frame when Win-FG captures hudless RS_OUT
     if (!wfg_hud_ensure_hudless(rt_b->width, rt_b->height, rt_b->format, cb)) return;
     VkMemoryBarrier2 b_pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                               .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -11849,14 +12580,12 @@ static void draw_(CmdRec *r, bool indexed) {
     if (inplace_att_due) {  // (LARECOMP_FEEDBACK_INPUT_ATT: BY_REGION barrier for input attachment reads)
         inplace_att_due = false;
         if (in_pass && pr->fetch_n) {
-            VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                                   .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                   .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                                   .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                                   .dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT};
-            VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
-                                   .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-            vkCmdPipelineBarrier2(vk_cmd(), &di);
+            enc_mem_barrier2(ENC_TARGET_MAIN,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                             VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+                             VK_DEPENDENCY_BY_REGION_BIT);
             for (int k = 0; k < pr->fetch_n; k++) pass_att_used |= 1u << (pr->fetch_att[k] & 7);
             stat_inplace_atts++;
         }
@@ -11864,14 +12593,12 @@ static void draw_(CmdRec *r, bool indexed) {
     if (inplace_bar_due) {  // (LARECOMP_AB=<frames>:fbbar)
         inplace_bar_due = false;
         if (in_pass) {
-            VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                                   .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                   .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                                   .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                                   .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT};
-            VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
-                                   .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-            vkCmdPipelineBarrier2(vk_cmd(), &di);
+            enc_mem_barrier2(ENC_TARGET_MAIN,
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                             VK_ACCESS_2_SHADER_READ_BIT,
+                             VK_DEPENDENCY_BY_REGION_BIT);
             stat_inplace_bars++;
         }
     }
@@ -11880,7 +12607,7 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     ninplace = 0;
     if (!in_pass) { stat_skipped++; return; }
-    VkCommandBuffer cb = vk_cmd();
+    enc_ensure_main(sub());
 
     uint32_t mode = (uint32_t)r->x[0];
     VkPrimitiveTopology topo;
@@ -12099,7 +12826,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     ss_enabled();
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) {
-        ss.pipe = pp->pipe; stat_pipe_binds++; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
+        ss.pipe = pp->pipe; stat_pipe_binds++; enc_bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
         // (2026-12-12, from TOTKDroid; cod4-recomp 2e0edfeb) Arm's drivers can lose dynamic depth and stencil state set
         // before a pipeline bind (erratum 3809538, r38p0-r44p0 - a Mali-G615 on r44p1 has #607's black screen with red
         // lights): set again after each one, on Mali. LARECOMP_MALI_STATE_REBIND=0 / 1: off / on any GPU.
@@ -12114,7 +12841,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (g_vk.dyn_vi && ss_need(SS_VI, ss.vi_gen == vi_gen && ss.vi_mask == pr->vi->attr_mask)) {
         ss.vi_gen = vi_gen;
         ss.vi_mask = pr->vi->attr_mask;
-        vkCmdSetVertexInputEXT(cb, cur_vi.nb, cur_vi.nb ? cur_vi.vb : NULL, cur_vi.na, cur_vi.na ? cur_vi.va : NULL);
+        enc_set_vertex_input(cur_vi.nb, cur_vi.nb ? cur_vi.vb : NULL, cur_vi.na, cur_vi.na ? cur_vi.va : NULL);
     }
 #endif
     pp->used_s = g_exec_s, pp->seq = vk_pending_seq();  // (pipe_evict)
@@ -12123,29 +12850,29 @@ static void draw_(CmdRec *r, bool indexed) {
 
     // ---- depth / stencil (dynamic; without extended dynamic state the calls but the masks' do nothing - device.c - and
     // the pipeline has them, PipeKey.fx)
-    if (ss_need(SS_DT, ss.dt == (VkBool32)dt)) { ss.dt = dt; vkCmdSetDepthTestEnable(cb, dt); }
-    if (ss_need(SS_DW, ss.dw == dw)) { ss.dw = dw; vkCmdSetDepthWriteEnable(cb, dw); }
-    if (ss_need(SS_DOP, ss.dop == dop)) { ss.dop = dop; vkCmdSetDepthCompareOp(cb, dop); }  // (EQUAL's tolerance: above)
-    if (ss_need(SS_STEN, ss.sten == (VkBool32)sten)) { ss.sten = sten; vkCmdSetStencilTestEnable(cb, sten); }
+    if (ss_need(SS_DT, ss.dt == (VkBool32)dt)) { ss.dt = dt; enc_push_u64(ENC_OP_SET_DEPTH_TEST, (uint64_t)(dt ? 1 : 0)); }
+    if (ss_need(SS_DW, ss.dw == dw)) { ss.dw = dw; enc_push_u64(ENC_OP_SET_DEPTH_WRITE, (uint64_t)(dw ? 1 : 0)); }
+    if (ss_need(SS_DOP, ss.dop == dop)) { ss.dop = dop; enc_push_u64(ENC_OP_SET_DEPTH_COMPARE, (uint64_t)dop); }  // (EQUAL's tolerance: above)
+    if (ss_need(SS_STEN, ss.sten == (VkBool32)sten)) { ss.sten = sten; enc_push_u64(ENC_OP_SET_STENCIL_TEST, (uint64_t)(sten ? 1 : 0)); }
     if (sten) {
         for (int f = 0; f < 2; f++) {
             VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
             const uint32_t *v = sface[f];
             if (!ss_need(f ? SS_SFACE1 : SS_SFACE0, !memcmp(v, ss.sface[f], sizeof sface[f]))) continue;
             memcpy(ss.sface[f], v, sizeof sface[f]);
-            vkCmdSetStencilOp(cb, face, (VkStencilOp)v[0], (VkStencilOp)v[1], (VkStencilOp)v[2], (VkCompareOp)v[3]);
-            vkCmdSetStencilCompareMask(cb, face, v[4]);
-            vkCmdSetStencilWriteMask(cb, face, v[5]);
-            vkCmdSetStencilReference(cb, face, v[6]);
+            enc_set_stencil_op(face, (VkStencilOp)v[0], (VkStencilOp)v[1], (VkStencilOp)v[2], (VkCompareOp)v[3]);
+            enc_set_stencil_u32(ENC_OP_SET_STENCIL_CMP_MASK, face, v[4]);
+            enc_set_stencil_u32(ENC_OP_SET_STENCIL_WRITE_MASK, face, v[5]);
+            enc_set_stencil_u32(ENC_OP_SET_STENCIL_REF, face, v[6]);
         }
     }
-    if (ss_need(SS_BC, !memcmp(ss.bc, st.blend_color, sizeof ss.bc))) { memcpy(ss.bc, st.blend_color, sizeof ss.bc); vkCmdSetBlendConstants(cb, st.blend_color); }
+    if (ss_need(SS_BC, !memcmp(ss.bc, st.blend_color, sizeof ss.bc))) { memcpy(ss.bc, st.blend_color, sizeof ss.bc); enc_set_blend_constants(st.blend_color); }
 
     // ---- rasterizer (as above: computed before the pipeline)
-    if (ss_need(SS_CULL, ss.cull == cm)) { ss.cull = cm; vkCmdSetCullMode(cb, cm); }
-    if (ss_need(SS_FF, ss.ff == ff)) { ss.ff = ff; vkCmdSetFrontFace(cb, ff); }
-    if (ss_need(SS_TOPO, ss.topo == tp)) { ss.topo = tp; vkCmdSetPrimitiveTopology(cb, tp); }
-    if (g_vk.eds2 && ss_need(SS_PRE, ss.pre == pre)) { ss.pre = pre; vkCmdSetPrimitiveRestartEnable(cb, pre); }
+    if (ss_need(SS_CULL, ss.cull == cm)) { ss.cull = cm; enc_push_u64(ENC_OP_SET_CULL_MODE, (uint64_t)cm); }
+    if (ss_need(SS_FF, ss.ff == ff)) { ss.ff = ff; enc_push_u64(ENC_OP_SET_FRONT_FACE, (uint64_t)ff); }
+    if (ss_need(SS_TOPO, ss.topo == tp)) { ss.topo = tp; enc_push_u64(ENC_OP_SET_PRIM_TOPO, (uint64_t)tp); }
+    if (g_vk.eds2 && ss_need(SS_PRE, ss.pre == pre)) { ss.pre = pre; enc_push_u64(ENC_OP_SET_PRIM_RESTART, (uint64_t)(pre ? 1 : 0)); }
     {
         float f[3] = {0, 0, 0};
         static int off = -1;
@@ -12168,8 +12895,8 @@ static void draw_(CmdRec *r, bool indexed) {
                 vk_depth16_wide(st.rt.depth->format, ((TexBackend *)st.rt.depth->backend)->format)) f[1] *= kw;
         }
         if (equal_tol) { f[1] -= 8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
-        if (g_vk.eds2 && ss_need(SS_DBE, ss.dbe == (VkBool32)on)) { ss.dbe = on; vkCmdSetDepthBiasEnable(cb, on); }
-        if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); vkCmdSetDepthBias(cb, f[1], f[2], f[0]); }
+        if (g_vk.eds2 && ss_need(SS_DBE, ss.dbe == (VkBool32)on)) { ss.dbe = on; enc_push_u64(ENC_OP_SET_DEPTH_BIAS_EN, (uint64_t)(on ? 1 : 0)); }
+        if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); enc_set_depth_bias(f[1], f[2], f[0]); }
     }
 
     // ---- textures first (their scales feed the widescreen decision and the rscale table), then the viewport
@@ -12297,7 +13024,7 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         if (push_set == 0) {
             // Vertex set pushed with delta skipping; fragment set bound via descriptor pool/cache.
-            stage_push_descriptors(cb, pr, 0, 0, pr->vi, NULL, NULL, NULL);
+            stage_push_descriptors(pr, 0, 0, pr->vi, NULL, NULL, NULL);
             VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndf);
             bool same = ss_on && (ss.set_valid_mask & 2u) && ss.sets[1] == fset &&
                         ss.ndyn == ndf && !memcmp(ss.dyn, dyn, ndf * sizeof dyn[0]);
@@ -12306,7 +13033,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 ss.ndyn = ndf;
                 memcpy(ss.dyn, dyn, ndf * sizeof dyn[0]);
                 ss.set_valid_mask |= 2u;
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 1, 1, &fset, ndf, dyn);
+                enc_bind_desc_sets(VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 1, 1, &fset, ndf, dyn);
                 stat_set_binds++;
             }
         } else {
@@ -12319,10 +13046,10 @@ static void draw_(CmdRec *r, bool indexed) {
                 ss.ndyn = ndv;
                 memcpy(ss.dyn, dyn, ndv * sizeof dyn[0]);
                 ss.set_valid_mask |= 1u;
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 1, &vset, ndv, dyn);
+                enc_bind_desc_sets(VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 1, &vset, ndv, dyn);
                 stat_set_binds++;
             }
-            stage_push_descriptors(cb, pr, 1, 1, pr->fi, rs0, tint, fii);
+            stage_push_descriptors(pr, 1, 1, pr->fi, rs0, tint, fii);
         }
         up_fix.sx = 0;
         if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
@@ -12342,7 +13069,7 @@ static void draw_(CmdRec *r, bool indexed) {
             ss.set_valid_mask = 3u;
             ss.ndyn = nd;
             memcpy(ss.dyn, dyn, nd * sizeof dyn[0]);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, nd, dyn);
+            enc_bind_desc_sets(VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, nd, dyn);
             stat_set_binds++;
         }
     }
@@ -12424,7 +13151,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     if (use_index && ss_need(SS_IB, ss.ib == ib.buf && ss.io == ib.off && ss.it == itype_vk)) {
         ss.ib = ib.buf; ss.io = ib.off; ss.it = itype_vk;
-        vkCmdBindIndexBuffer(cb, ib.buf, ib.off, itype_vk);
+        enc_bind_index_buf(ib.buf, ib.off, itype_vk);
     }
 
     {   // LARECOMP_LOG_DRAW_BUFS=<fs hash>:<frame> (diagnosis, 2026-11-28 slow rain with the heap placed): where that
@@ -12486,7 +13213,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 bool need_vb = vtx_bind_cache_need_bind(&ss.vtx_cache, slot, (uint64_t)(uintptr_t)sp.buf, (uint64_t)zoff, vi_strides[s]);
                 if (!ss_on || need_vb) {
                     ss.vb[slot] = sp.buf; ss.vo[slot] = zoff; ss.vb_known |= 1u << slot;
-                    vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &zoff);
+                    enc_bind_vertex_buf1(slot, sp.buf, zoff);
                 } else {
                     stat_vtx_skips++;
                 }
@@ -12497,7 +13224,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 bool need_vb = vtx_bind_cache_need_bind(&ss.vtx_cache, slot, (uint64_t)(uintptr_t)dbuf, (uint64_t)doff, vi_strides[s]);
                 if (ss_on && !need_vb) { stat_vtx_skips++; continue; }
                 ss.vb[slot] = dbuf; ss.vo[slot] = doff; ss.vb_known |= 1u << slot;
-                vkCmdBindVertexBuffers(cb, slot, 1, &dbuf, &doff);
+                enc_bind_vertex_buf1(slot, dbuf, doff);
                 continue;
             }
             if (scan_src) {  // copying after all: the index scan bounds the copy
@@ -12520,7 +13247,7 @@ static void draw_(CmdRec *r, bool indexed) {
         bool need_vb = vtx_bind_cache_need_bind(&ss.vtx_cache, slot, (uint64_t)(uintptr_t)sp.buf, (uint64_t)off, vi_strides[s]);
         if (ss_on && !need_vb) { stat_vtx_skips++; continue; }
         ss.vb[slot] = sp.buf; ss.vo[slot] = off; ss.vb_known |= 1u << slot;
-        vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &off);
+        enc_bind_vertex_buf1(slot, sp.buf, off);
     }
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
@@ -12530,7 +13257,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (per_draw < 0) per_draw = getenv("LARECOMP_GPUPROF_DRAWS") != NULL;
         // Each row spans its mark to the next one. Mark before the draw so its time, count and shader stay together.
         if (per_draw)
-            gp_mark(cb, "draw vs %llx fs %llx n %u inst %u%s", (unsigned long long)pr->code[0], (unsigned long long)pr->code[1],
+            gp_mark(vk_cmd(), "draw vs %llx fs %llx n %u inst %u%s", (unsigned long long)pr->code[0], (unsigned long long)pr->code[1],
                     use_index ? icount : count, inst, use_index ? " idx" : "");
 #endif
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
@@ -12540,14 +13267,14 @@ static void draw_(CmdRec *r, bool indexed) {
         gp_draws[gp_n - 1]++;
     }
     // ---- draw
-    if (!use_index) vkCmdDraw(cb, count, inst, first, base_inst);
-    else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+    if (!use_index) enc_draw(count, inst, first, base_inst);
+    else enc_draw_indexed(icount, inst, 0, base_vertex, base_inst);
 #ifdef __ANDROID__
     if (mali_tile_split && draw_inplace_feedback) mali_pass_feedback = true;
 #endif
     if (g_debug_frame) pick_after_draw();
     pass_written |= draw_w;
-    wfg_hud_capture_after_scene(cb);
+    wfg_hud_capture_after_scene();
     stat_draws++;
     cum_draws++;
 }
@@ -13888,6 +14615,11 @@ static void split_long_pass(void) {
     static unsigned n;  // (the clock every 32 draws: a clock read per draw showed up in the profile)
     if (split <= 0 || !in_pass || (++n & 31) || AB("split") == 1 || !vk_async_on() || !last_submit_ns)
         return;
+    vk_flush_policy_ensure_init();
+    if (!g_flush_policy.keep_bar_submit && g_flush_policy.enabled) {
+        // Smart coalescing never splits mid-pass: skip SDL_GetTicksNS() and don't bump coal every 32 draws.
+        return;
+    }
     const uint64_t elapsed = SDL_GetTicksNS() - last_submit_ns;
     const uint64_t split_ns = (uint64_t)split * 1000;
     if (elapsed <= split_ns || no_chunks_now()) return;
@@ -13895,15 +14627,6 @@ static void split_long_pass(void) {
     // to reach its own boundary, retaining the normal deadline for same-attachment feedback.
     if (mali_tile_split && mali_mrt_pass && !mali_pass_feedback && elapsed < 2 * split_ns) {
         atomic_fetch_add_explicit(&mali_tiles.deferrals, 1, memory_order_relaxed);
-        return;
-    }
-    vk_flush_policy_ensure_init();
-    if (!g_flush_policy.keep_bar_submit && g_flush_policy.enabled) {
-        Sub *cur_s = sub();
-        if (cur_s->main_begun || cur_s->upload_begun) {
-            VkFlushCause bar_eff = VK_FL_BAR;
-            (void)vk_flush_policy_decide_bar(&g_flush_policy, true, true, &bar_eff);
-        }
         return;
     }
     if (mali_tile_stats) {
@@ -13924,7 +14647,7 @@ static void exec_list(uint64_t handle, int depth) {
         if (r->op < CMD_COUNT) op_counts[r->op]++;
         if ((dchain || dchain_after) && r->op != CMD_DISPATCH && !dchain_keeps(r->op)) {  // (the dispatches' run ends)
             dchain = false;
-            if (dchain_after) vk_barrier_compute_to_read(vk_cmd());
+            if (dchain_after) enc_barrier_compute_to_read();
             dchain_after = false;
         }
         switch (r->op) {
@@ -14273,6 +14996,7 @@ void backend_execute(uint64_t handle) {
     static int log_lists = -1;  // LARECOMP_LOG_LISTS=1: the command lists of one frame in 120 (draws, passes, time)
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
     uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_disp = stat_dispatches, ll_t = log_lists ? plat_now_ns() : 0;
+    uint64_t rep_t0_ = plat_now_ns();
     g_list_has_sync = false;
     exec_list(handle, 0);
     if (log_lists && renderer_present_count() % 120 == 0)
@@ -14294,6 +15018,7 @@ void backend_execute(uint64_t handle) {
             renderer_submit();
         }
     }
+    atomic_fetch_add_explicit(&g_enc_replay_ns, plat_now_ns() - rep_t0_, memory_order_relaxed);
 #ifdef __ANDROID__
     game_pending = false;
     if (prewarm_enabled()) prewarm_tick();

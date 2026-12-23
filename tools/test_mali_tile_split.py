@@ -37,9 +37,6 @@ static bool vk_driver_is_qualcomm(void) { return qualcomm; }
 static bool no_chunks_now(void) { return chunks_off; }
 static uint64_t SDL_GetTicksNS(void) { return now_ns; }
 static void renderer_submit(void) { submits++; }
-typedef struct { bool main_begun, upload_begun; } Sub;
-static Sub g_test_sub = { true, false };
-static Sub *sub(void) { return &g_test_sub; }
 enum GpSplit { GP_FIRST_PART = 1, GP_PASS_CHUNK, GP_LONG_PASS };
 static VkFlushPolicy g_flush_policy;
 static void vk_flush_policy_ensure_init(void) {
@@ -109,7 +106,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(scenario, "coalesced")) {
         assert(mali_tile_stats && mali_tile_split);
         check(6100000, 0, 0);
-        assert(g_flush_policy.coalesced_total == 1);
+        // Zero timer syscalls and zero suppressed-chunk coal increments per 32nd draw when coalescing.
+        assert(g_flush_policy.coalesced_total == 0);
     } else {
         assert(mali_tile_stats == (!strcmp(scenario, "baseline")));
         assert(!mali_tile_split);
@@ -143,8 +141,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "test.c"
         binary = Path(tmp) / "test"
-        prelude = PRELUDE.replace("typedef struct { bool main_begun, upload_begun; } Sub;",
-                                  '#include "nvn/vulkan/flush_policy.h"\ntypedef struct { bool main_begun, upload_begun; } Sub;')
+        prelude = PRELUDE.replace("enum GpSplit {",
+                                  '#include "nvn/vulkan/flush_policy.h"\nenum GpSplit {')
         source.write_text(prelude + parser + policy + splitter + TEST)
         env = {key: value for key, value in os.environ.items() if not key.startswith("LARECOMP_")}
         subprocess.run(

@@ -22,11 +22,11 @@ typedef enum {
 
 // Smart coalescing defaults: keep 1 early kickoff at >=300 draws or >=5 passes, then record across
 // mid-frame passes/barriers inside the same VkCommandBuffer until present or the safety cap
-// (>=1800 draws or >=40 passes) to target ~2-4 total vkQueueSubmits/frame.
+// (>=4000 draws or >=200 passes) to target ~2-3 total vkQueueSubmits/frame.
 #define VK_COALESCE_KICK_DRAWS       300u
 #define VK_COALESCE_KICK_PASSES      5u
-#define VK_COALESCE_SAFETY_DRAWS     1800u
-#define VK_COALESCE_SAFETY_PASSES    40u
+#define VK_COALESCE_SAFETY_DRAWS     4000u
+#define VK_COALESCE_SAFETY_PASSES    200u
 
 typedef struct {
     bool enabled;
