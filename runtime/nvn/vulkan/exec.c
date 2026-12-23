@@ -112,6 +112,16 @@ static VkFlushPolicy g_flush_policy;
 static bool g_flush_policy_inited;
 static VkFlushCause g_next_flush_cause = VK_FL_OTHER;
 static bool g_list_has_sync;
+
+static inline void vk_flush_policy_ensure_init(void) {
+    if (g_flush_policy_inited) return;
+    bool coal_on = vk_flush_env_enabled(getenv("LARECOMP_VK_COALESCE_FLUSH"));
+    bool keep_bar = vk_flush_keep_bar_env(getenv("LARECOMP_VK_KEEP_BAR_SUBMIT"));
+    vk_flush_policy_init_ex(&g_flush_policy, coal_on, keep_bar);
+    g_flush_policy_inited = true;
+    LOG("[vk] smart mid-frame flush coalescing: %s (LARECOMP_VK_COALESCE_FLUSH), keep_bar_submit: %s (LARECOMP_VK_KEEP_BAR_SUBMIT)\n",
+        coal_on ? "ON" : "OFF", keep_bar ? "ON" : "OFF");
+}
 static VfxGpuWriteGuard g_vfx_guard;               // (render-thread only: in-flight GPU-written heap ranges)
 // LARECOMP_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
 // sets = descriptor sets incl. cbuf copies, vtx = index scan + vertex copies, submit = vkQueueSubmit2)
@@ -3616,30 +3626,60 @@ static void begin_pass(void) {
         }
         extern int vk_ab(const char *what);
         long ch = chunk > 0 && AB("chunk") == 1 ? 500 : chunk;
-        {   // LARECOMP_VK_FIRST_PART=<draws> (0 off, the default): the frame's first submission goes out at the first pass
-            // boundary after that many draws. BOTW waits for frame N's GPU before it submits N+1, so how soon the GPU
-            // starts on a frame is set by its first part; Peanuts Native cut its parts to 150 draws (Thor, BOTW field
-            // 47.6 -> 52.7 fps). Only at pass boundaries: a split inside a pass makes Turnip draw the larger parts in GMEM,
-            // and a pass reading its own attachment goes wrong (Peanuts 0e3f5d8f, shrine interiors). Under
-            // LARECOMP_AB=<n>:firstpart it is on (150 if unset) in the odd stretches only.
-            static long first = -1;
-            if (first < 0) {
+        {   // Early kickoff at a pass boundary so Adreno/Turnip starts shading while the CPU finishes recording.
+            // Explicit LARECOMP_VK_FIRST_PART=<draws> overrides (0 disables). Otherwise, when smart coalescing is
+            // active (!LARECOMP_VK_KEEP_BAR_SUBMIT), kick once per frame at >=VK_COALESCE_KICK_DRAWS or
+            // >=VK_COALESCE_KICK_PASSES. Only at pass boundaries (no mid-pass tiler reload).
+            vk_flush_policy_ensure_init();
+            static long first = -2;
+            static bool first_explicit;
+            if (first == -2) {
                 const char *e = getenv("LARECOMP_VK_FIRST_PART");
+                first_explicit = (e != NULL);
                 first = e ? atol(e) : 0;
             }
-            long f = first;
+            long f = first_explicit ? first : ((g_flush_policy.enabled && !g_flush_policy.keep_bar_submit) ? (long)VK_COALESCE_KICK_DRAWS : 0);
             int fab = AB("firstpart");
-            if (fab >= 0) f = fab == 1 ? (first > 0 ? first : 150) : 0;
-            if (f > 0 && !frame_part_done && frame_draws >= (unsigned)f && vk_async_on() && !no_chunks_now()) {
+            if (fab >= 0) f = fab == 1 ? (f > 0 ? f : 150) : 0;
+            bool pass_kick = !first_explicit && fab != 0 && g_flush_policy.enabled && !g_flush_policy.keep_bar_submit &&
+                             g_flush_policy.frame_passes >= VK_COALESCE_KICK_PASSES;
+            if ((f > 0 || pass_kick) && !frame_part_done && vk_async_on() && !no_chunks_now() &&
+                (frame_draws >= (unsigned)(f > 0 ? f : ~0u) || pass_kick)) {
                 static int logged;
-                if (!logged++) LOG("[vk] first part: submitted after %u draws (LARECOMP_VK_FIRST_PART=%ld)\n", frame_draws, f);
+                if (!logged++)
+                    LOG("[vk] first part: submitted after %u draws / %u passes (LARECOMP_VK_FIRST_PART=%ld)\n",
+                        frame_draws, g_flush_policy.frame_passes, f);
                 frame_part_done = true;
                 submit_profiled_split(GP_FIRST_PART);
                 ch = 0;
             }
         }
-        if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now())
-            submit_profiled_split(GP_PASS_CHUNK);
+        // Safety cap check at pass boundary when smart coalescing suppresses time-based VK_FL_BAR splits.
+        if (ch > 0 && g_flush_policy.enabled && !g_flush_policy.keep_bar_submit && vk_async_on() && !no_chunks_now() &&
+            vk_flush_policy_safety_cap_hit(&g_flush_policy)) {
+            Sub *cur_s = sub();
+            if (cur_s->main_begun || cur_s->upload_begun) {
+                g_next_flush_cause = VK_FL_CNT;
+                renderer_submit();
+            }
+            ch = 0;
+        }
+        if (ch > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)ch * 1000 && !no_chunks_now()) {
+            Sub *cur_s = sub();
+            bool pending = cur_s->main_begun || cur_s->upload_begun;
+            VkFlushCause bar_eff = VK_FL_BAR;
+            if (vk_flush_policy_decide_bar(&g_flush_policy, pending, false, &bar_eff)) {
+                if (bar_eff == VK_FL_KICK) {
+                    frame_part_done = true;
+                    submit_profiled_split(GP_FIRST_PART);
+                } else if (bar_eff == VK_FL_CNT) {
+                    g_next_flush_cause = VK_FL_CNT;
+                    renderer_submit();
+                } else {
+                    submit_profiled_split(GP_PASS_CHUNK);
+                }
+            }
+        }
     }
 #endif
     if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
@@ -3927,6 +3967,7 @@ static void begin_pass(void) {
     if (row) gp_attachments_begin(row, &ri, pass_color, pass_depth, pass_stencil, pass_samples, pass_dup_null, nlclear);
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
+    vk_flush_policy_note_work(&g_flush_policy, 0, 1, 0);
 }
 
 static void pass_size(int *w, int *h) {
@@ -13856,6 +13897,15 @@ static void split_long_pass(void) {
         atomic_fetch_add_explicit(&mali_tiles.deferrals, 1, memory_order_relaxed);
         return;
     }
+    vk_flush_policy_ensure_init();
+    if (!g_flush_policy.keep_bar_submit && g_flush_policy.enabled) {
+        Sub *cur_s = sub();
+        if (cur_s->main_begun || cur_s->upload_begun) {
+            VkFlushCause bar_eff = VK_FL_BAR;
+            (void)vk_flush_policy_decide_bar(&g_flush_policy, true, true, &bar_eff);
+        }
+        return;
+    }
     if (mali_tile_stats) {
         atomic_fetch_add_explicit(&mali_tiles.timed_splits, 1, memory_order_relaxed);
         if (mali_mrt_pass) atomic_fetch_add_explicit(&mali_tiles.mrt_splits, 1, memory_order_relaxed);
@@ -14065,8 +14115,8 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
-        case CMD_DRAW_ARRAYS: frame_draws++; draw(r, false); split_long_pass(); break;
-        case CMD_DRAW_ELEMENTS: frame_draws++; draw(r, true); split_long_pass(); break;
+        case CMD_DRAW_ARRAYS: frame_draws++; vk_flush_policy_note_work(&g_flush_policy, 1, 0, 0); draw(r, false); split_long_pass(); break;
+        case CMD_DRAW_ELEMENTS: frame_draws++; vk_flush_policy_note_work(&g_flush_policy, 1, 0, 0); draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
             uint64_t dst = r->x[0] + r->x[2], sz = r->x[3];
             if (ct_on()) LOG("[ct] ubo-update %llx + %llx size %llx%s\n", (unsigned long long)r->x[0], (unsigned long long)r->x[2],
@@ -14233,14 +14283,7 @@ void backend_execute(uint64_t handle) {
     if (prof) cum_exec += SDL_GetTicksNS() - prof_t0_;
     static int sync_submit = -1;
     if (sync_submit < 0) sync_submit = getenv("LARECOMP_SYNC_SUBMIT") ? 1 : 0;
-    if (!g_flush_policy_inited) {
-        bool coal_on = vk_flush_env_enabled(getenv("LARECOMP_VK_COALESCE_FLUSH"));
-        vk_flush_policy_init(&g_flush_policy, coal_on);
-        g_flush_policy_inited = true;
-        LOG("[vk] smart mid-frame flush coalescing: %s (LARECOMP_VK_COALESCE_FLUSH)\n", coal_on ? "ON" : "OFF");
-    }
-    vk_flush_policy_note_work(&g_flush_policy, (uint32_t)(stat_draws - ll_d),
-                              (uint32_t)(stat_passes - ll_p), (uint32_t)(stat_dispatches - ll_disp));
+    vk_flush_policy_ensure_init();
     if (sync_submit) renderer_flush();
     else {
         Sub *cur_s = sub();

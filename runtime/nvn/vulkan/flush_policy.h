@@ -1,6 +1,8 @@
 // Clean-room smart mid-frame flush coalescing policy & cause accounting.
 // Zero Vulkan/Android dependencies so host unit tests compile with clang -std=c11 -Werror.
-// Opt-out env guard: LARECOMP_VK_COALESCE_FLUSH=0 (default ON).
+// Opt-out env guards:
+//   LARECOMP_VK_COALESCE_FLUSH=0  (default ON)
+//   LARECOMP_VK_KEEP_BAR_SUBMIT=1 (default OFF: coalesce mid-frame pass/long-pass VK_FL_BAR splits into one CB)
 #pragma once
 
 #include <stdbool.h>
@@ -11,24 +13,24 @@
 typedef enum {
     VK_FL_PRESENT = 0, // end=: swapchain present submit
     VK_FL_KICK,        // kick=: early first-kickoff submit so the GPU starts shading mid-frame
-    VK_FL_CNT,         // cnt=: command-list end / chunk threshold submit
+    VK_FL_CNT,         // cnt=: command-list end / safety-cap submit
     VK_FL_SYNC,        // sync=: fence / QueueFinish / readback / ReportCounter / copy sync
     VK_FL_BAR,         // bar=: barrier / pass-chunk / long-pass / post-fx split
     VK_FL_OTHER,       // other=: any other explicit submit
     VK_FL_CAUSE_N
 } VkFlushCause;
 
-// Smart coalescing defaults: keep early kickoff at >=150 draws or >=2 passes, then coalesce tiny
-// back-to-back pure push-buffer lists until a meaningful chunk accumulates (targeting ~3-6 submits/frame).
-#define VK_COALESCE_KICK_DRAWS       150u
-#define VK_COALESCE_KICK_PASSES      2u
-#define VK_COALESCE_MIN_DRAWS        450u
-#define VK_COALESCE_MIN_PASSES       8u
-#define VK_COALESCE_MIN_DISPATCHES   16u
-#define VK_COALESCE_MAX_LISTS        6u
+// Smart coalescing defaults: keep 1 early kickoff at >=300 draws or >=5 passes, then record across
+// mid-frame passes/barriers inside the same VkCommandBuffer until present or the safety cap
+// (>=1800 draws or >=40 passes) to target ~2-4 total vkQueueSubmits/frame.
+#define VK_COALESCE_KICK_DRAWS       300u
+#define VK_COALESCE_KICK_PASSES      5u
+#define VK_COALESCE_SAFETY_DRAWS     1800u
+#define VK_COALESCE_SAFETY_PASSES    40u
 
 typedef struct {
     bool enabled;
+    bool keep_bar_submit;
     bool kick_sent;
     bool have_work;
     uint32_t draws_since_submit;
@@ -46,9 +48,19 @@ static inline bool vk_flush_env_enabled(const char *env_val) {
     return true;
 }
 
-static inline void vk_flush_policy_init(VkFlushPolicy *p, bool enabled) {
+static inline bool vk_flush_keep_bar_env(const char *env_val) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return false;
+}
+
+static inline void vk_flush_policy_init_ex(VkFlushPolicy *p, bool enabled, bool keep_bar_submit) {
     memset(p, 0, sizeof *p);
     p->enabled = enabled;
+    p->keep_bar_submit = keep_bar_submit;
+}
+
+static inline void vk_flush_policy_init(VkFlushPolicy *p, bool enabled) {
+    vk_flush_policy_init_ex(p, enabled, false);
 }
 
 static inline void vk_flush_policy_note_work(VkFlushPolicy *p, uint32_t draws, uint32_t passes, uint32_t dispatches) {
@@ -76,8 +88,19 @@ static inline void vk_flush_policy_on_submitted(VkFlushPolicy *p, VkFlushCause c
     }
 }
 
+static inline bool vk_flush_policy_safety_cap_hit(const VkFlushPolicy *p) {
+    return p->draws_since_submit >= VK_COALESCE_SAFETY_DRAWS ||
+           p->passes_since_submit >= VK_COALESCE_SAFETY_PASSES;
+}
+
+static inline bool vk_flush_policy_kick_ready(const VkFlushPolicy *p) {
+    return !p->kick_sent &&
+           (p->frame_draws >= VK_COALESCE_KICK_DRAWS || p->frame_passes >= VK_COALESCE_KICK_PASSES);
+}
+
 // Decide whether to submit right now for a command-list end (VK_FL_CNT) or forced cause.
-// When returning true, `*out_effective_cause` reports VK_FL_KICK if this was the frame's early kickoff.
+// When returning true, `*out_effective_cause` reports VK_FL_KICK for the frame's early kickoff,
+// or VK_FL_SYNC for sync/readback/counter lists.
 static inline bool vk_flush_policy_decide(VkFlushPolicy *p, VkFlushCause cause, bool list_has_sync_or_counter,
                                           bool has_pending_cmds, VkFlushCause *out_effective_cause) {
     if (out_effective_cause) *out_effective_cause = cause;
@@ -87,20 +110,39 @@ static inline bool vk_flush_policy_decide(VkFlushPolicy *p, VkFlushCause cause, 
         if (list_has_sync_or_counter && out_effective_cause) *out_effective_cause = VK_FL_SYNC;
         return true;
     }
-    // Always preserve the early first-kickoff submit so the GPU begins shading while the CPU records.
-    if (!p->kick_sent &&
-        (p->frame_draws >= VK_COALESCE_KICK_DRAWS || p->frame_passes >= VK_COALESCE_KICK_PASSES)) {
+    // Always preserve 1 early first-kickoff submit so the GPU begins shading while the CPU records.
+    if (vk_flush_policy_kick_ready(p)) {
         if (out_effective_cause) *out_effective_cause = VK_FL_KICK;
         return true;
     }
-    // Submit once a meaningful batch of draws/passes/dispatches or coalesced lists has accumulated.
-    if (p->draws_since_submit >= VK_COALESCE_MIN_DRAWS ||
-        p->passes_since_submit >= VK_COALESCE_MIN_PASSES ||
-        p->dispatches_since_submit >= VK_COALESCE_MIN_DISPATCHES ||
-        p->coalesced_lists >= VK_COALESCE_MAX_LISTS) {
+    // Submit mid-frame only on the generous safety cap to bound per-CB memory.
+    if (vk_flush_policy_safety_cap_hit(p)) {
         return true;
     }
     p->coalesced_lists++;
+    p->coalesced_total++;
+    return false;
+}
+
+// Decide whether a mid-frame time-based pass boundary (is_long_pass=false) or long-pass split
+// (is_long_pass=true) should actually end the VkCommandBuffer and call vkQueueSubmit.
+// By default (keep_bar_submit=false), ending a pass or emitting a barrier stays inside the same CB,
+// submitting only for the single early kickoff (VK_FL_KICK) or the safety cap (VK_FL_CNT) at pass boundaries.
+static inline bool vk_flush_policy_decide_bar(VkFlushPolicy *p, bool has_pending_cmds, bool is_long_pass,
+                                              VkFlushCause *out_effective_cause) {
+    if (out_effective_cause) *out_effective_cause = VK_FL_BAR;
+    if (!has_pending_cmds) return false;
+    if (p->keep_bar_submit || !p->enabled) return true;
+    if (!is_long_pass) {
+        if (vk_flush_policy_kick_ready(p)) {
+            if (out_effective_cause) *out_effective_cause = VK_FL_KICK;
+            return true;
+        }
+        if (vk_flush_policy_safety_cap_hit(p)) {
+            if (out_effective_cause) *out_effective_cause = VK_FL_CNT;
+            return true;
+        }
+    }
     p->coalesced_total++;
     return false;
 }

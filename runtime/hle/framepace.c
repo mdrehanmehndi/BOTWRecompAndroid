@@ -622,6 +622,21 @@ int rt_surf_jump_request(uint64_t controller) {
 static uint32_t g_vfr_iv = 2;
 uint32_t framepace_interval(void) { return g_vfr_iv; }
 
+bool framepace_allow_iv3(void) {
+    static int allow = -1;
+    if (allow < 0) allow = framepace_allow_iv3_env(getenv("LARECOMP_ALLOW_IV3")) ? 1 : 0;
+    return allow != 0;
+}
+
+bool framepace_in_event_or_movie(void) {
+    return in_event() || __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0;
+}
+
+bool framepace_block_iv3_now(void) {
+    return framepace_block_iv3(fps_mode_now(), framepace_target(),
+                               framepace_in_event_or_movie(), framepace_allow_iv3());
+}
+
 // The game is paused (the pause menu, the map). 1.8.2 and 1.9.0 have the state in a variable; for 1.6.0 (its variable
 // not found) the pause shows in the clock: a paused game updates it twice a frame, so a second update since the last
 // present, or two in the frame before, says so. Called once an update.
@@ -733,10 +748,11 @@ void rt_vfr_update(uint64_t vfr) {
     static int old_rules = -1;  // (LARECOMP_INTERVAL_OLD=1: 0.4.3's - no hitch check, no tries at 30; a test)
     if (old_rules < 0) old_rules = env_int("LARECOMP_INTERVAL_OLD", 0);
     bool hitch_only = !old_rules && w > 0 && w < 30.0;
+    bool block_iv3 = framepace_block_iv3_now();
     if (fps_mode_now() == 4) iv = 1, slow = ratio;
     else if (iv == 1 && slow > 0.85) iv = 2;
     else if (iv == 2 && slow < 0.7) iv = 1;
-    else if (iv == 2 && slow > 1.3 && !hitch_only) iv = 3;
+    else if (iv == 2 && slow > 1.3 && !hitch_only && !block_iv3) iv = 3;
     else if (iv == 3 && slow < 1.15) iv = 2;
     {   // Back from a slower interval once the work fits the faster one for 2 s. At interval 3 the game presents every
         // third refresh, so its ratio stays ~1.5 however light the frames get (at 2 in the 60 fps mode, 1): the rules
@@ -789,6 +805,7 @@ void rt_vfr_update(uint64_t vfr) {
         }
         if (!ev) told = false;
     }
+    if (block_iv3 && iv > 2) iv = 2;  // Never hold interval=3 (20 FPS trap) in high-FPS gameplay
     } // (!paused)
     VF(float, vfr, VFR_RATIO) = ratio;
     VF(float, vfr, VFR_NEW_RATIO) = ratio;

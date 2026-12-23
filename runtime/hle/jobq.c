@@ -88,13 +88,20 @@ void rt_jobq_pass(Cpu *c) {
     if (mode == 2) return;
     const volatile uint8_t *flag = (const volatile uint8_t *)(uintptr_t)(c->x[21] + 0x98);
     const volatile int32_t *cursor = (const volatile int32_t *)(uintptr_t)(c->x[21] + 0x94);
+    // Opt-out: LARECOMP_JOBQ_SPIN_US=2000 restores the legacy 2 ms busy-spin before sched_yield().
+    static uint64_t spin_ns = ~0ull;
+    if (spin_ns == ~0ull) {
+        const char *e = getenv("LARECOMP_JOBQ_SPIN_US");
+        long us = e && *e ? atol(e) : 250;
+        spin_ns = us > 0 ? (uint64_t)us * 1000ull : 0;
+    }
     bool released = false;
     for (unsigned i = 1; *flag && *cursor <= 0 && !g_rt_unwind; i++) {
-        if (i & 63) { spin_hint(); continue; }
+        if (i & 255) { spin_hint(); continue; }
         uint64_t d = plat_now_ns() - now;
-        if (d < 2000000) continue;
+        if (d < spin_ns) continue;
         if (!released && mode != 3 && kernel_turns_past_core0()) kernel_blocking_begin(), released = true;
-        if (d < 8000000) sched_yield();
+        if (d < 4000000) sched_yield();
         else { struct timespec ts = {0, 50000}; nanosleep(&ts, NULL); }
     }
     if (released) kernel_blocking_end();

@@ -4,12 +4,37 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+
+// Opt-out env guard for clamping gameplay present interval <= 2 in high-FPS modes (>30 FPS).
+// LARECOMP_ALLOW_IV3=1 restores legacy drops to interval=3 (20 FPS cap).
+static inline bool framepace_allow_iv3_env(const char *env_val) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return false;
+}
+
+// True when gameplay must stay at interval <= 2 (never snapping down to 20 FPS slow-mo pacing):
+// active whenever target FPS > 30 (or 0=unlimited), not in fixed 20/30 mode, not in a scripted
+// cutscene/event/movie, and LARECOMP_ALLOW_IV3 != 1.
+static inline bool framepace_block_iv3(int fps_mode, int target_fps, bool in_event_or_movie, bool allow_iv3) {
+    if (allow_iv3 || fps_mode == 3 || fps_mode == 1 || in_event_or_movie) return false;
+    return target_fps > 30 || target_fps == 0;
+}
 
 // Clamp ANY caller of nvnWindowSetPresentInterval to agree with the runtime VFR clock interval
 // so secondary callers (e.g. 1.9.0 lr 0x101281018) cannot fight the main frame loop (0x1011267c4)
 // between interval=2 and interval=3 every frame.
 static inline int framepace_clamp_present_interval(int raw_iv, uint32_t vfr_iv, int fps_mode) {
     if (vfr_iv == 3u) return 3;
+    if (fps_mode == 4) return 1;
+    if (raw_iv > 2) return 2;
+    return raw_iv < 1 ? 1 : raw_iv;
+}
+
+static inline int framepace_clamp_present_interval_ex(int raw_iv, uint32_t vfr_iv, int fps_mode,
+                                                      int target_fps, bool in_event_or_movie, bool allow_iv3) {
+    bool block3 = framepace_block_iv3(fps_mode, target_fps, in_event_or_movie, allow_iv3);
+    if (vfr_iv == 3u && !block3) return 3;
     if (fps_mode == 4) return 1;
     if (raw_iv > 2) return 2;
     return raw_iv < 1 ? 1 : raw_iv;

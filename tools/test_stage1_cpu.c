@@ -22,6 +22,7 @@
 
 #include "../runtime/platform/thread_name.h"
 #include "../runtime/services/audio_recovery.h"
+#include "../runtime/hle/framepace_policy.h"
 #include "../runtime/nvn/vulkan/cbuf_dedup.h"
 #include "../runtime/nvn/vulkan/flush_policy.h"
 #include "../runtime/nvn/vulkan/vfx_snap_guard.h"
@@ -98,28 +99,40 @@ static void test_audio_recovery(void) {
     assert(audio_recovery_env_disabled("0", "0"));
 }
 
-// ---- 3. Smart flush coalescing policy ----
+// ---- 3. Smart flush coalescing policy & VK_FL_BAR in-CB coalescing ----
 static void test_flush_policy(void) {
     assert(vk_flush_env_enabled(NULL) == true);
     assert(vk_flush_env_enabled("1") == true);
     assert(vk_flush_env_enabled("0") == false);
+    assert(vk_flush_keep_bar_env(NULL) == false);
+    assert(vk_flush_keep_bar_env("0") == false);
+    assert(vk_flush_keep_bar_env("1") == true);
 
     VkFlushPolicy p;
-    vk_flush_policy_init(&p, true);
+    vk_flush_policy_init_ex(&p, true, false);
     VkFlushCause eff = VK_FL_OTHER;
 
-    // Synthetic 16-list frame (~3,700 draws, similar to BOTW heavy scene):
-    // List 1: 180 draws, 2 passes -> MUST trigger immediate early kickoff (VK_FL_KICK)
-    vk_flush_policy_note_work(&p, 180, 2, 0);
-    assert(vk_flush_policy_decide(&p, VK_FL_CNT, false, true, &eff) == true);
-    assert(eff == VK_FL_KICK);
-    vk_flush_policy_on_submitted(&p, eff);
-
-    // Lists 2..15: 14 small/medium pure push-buffer lists totaling ~3,400 draws
-    uint32_t list_draws[14] = {120, 140, 160, 200, 150, 220, 180, 250, 300, 280, 310, 260, 420, 410};
-    uint32_t submits = 1; // kickoff
-    for (int i = 0; i < 14; i++) {
-        vk_flush_policy_note_work(&p, list_draws[i], 1, 0);
+    // Synthetic Korok-Forest frame: ~3,500 draws, ~60 passes, 12 mid-frame VK_FL_BAR pass splits
+    // + 2 long-pass splits across 16 lists -> MUST compress to 2-4 submits/frame with bar=0 and kick=1!
+    uint32_t submits = 0;
+    uint32_t bar_splits = 0;
+    for (int i = 0; i < 16; i++) {
+        uint32_t list_draws = (i == 0) ? 320u : 212u;
+        uint32_t list_passes = (i == 0) ? 5u : 3u;
+        vk_flush_policy_note_work(&p, list_draws, list_passes, 2);
+        // Simulate mid-frame GP_PASS_CHUNK (VK_FL_BAR) every pass list (12 times)
+        if (i < 12) {
+            bar_splits++;
+            if (vk_flush_policy_decide_bar(&p, true, false, &eff)) {
+                vk_flush_policy_on_submitted(&p, eff);
+                submits++;
+            }
+        }
+        // Simulate 2 mid-pass GP_LONG_PASS splits (must never split a tiler pass when !keep_bar_submit)
+        if (i == 3 || i == 9) {
+            assert(vk_flush_policy_decide_bar(&p, true, true, &eff) == false);
+        }
+        // End of command list
         if (vk_flush_policy_decide(&p, VK_FL_CNT, false, true, &eff)) {
             vk_flush_policy_on_submitted(&p, eff);
             submits++;
@@ -131,11 +144,12 @@ static void test_flush_policy(void) {
     vk_flush_policy_on_submitted(&p, eff);
     submits++;
 
-    // Target: ~3-6 well-paced submits/frame instead of 16!
-    assert(submits >= 3 && submits <= 8);
-    assert(p.coalesced_total > 0);
+    assert(bar_splits == 12);
+    assert(submits >= 2 && submits <= 4);
+    assert(p.causes[VK_FL_BAR] == 0);
     assert(p.causes[VK_FL_KICK] == 1);
     assert(p.causes[VK_FL_PRESENT] == 1);
+    assert(p.coalesced_total >= 12);
     assert(p.kick_sent == false); // reset after present
 
     // Sync/counter/fence list MUST flush immediately even with 1 draw
@@ -144,11 +158,61 @@ static void test_flush_policy(void) {
     assert(eff == VK_FL_SYNC);
     vk_flush_policy_on_submitted(&p, eff);
 
+    // Safety cap (>= 1800 draws or >= 40 passes) MUST trigger VK_FL_CNT submit mid-frame
+    vk_flush_policy_init_ex(&p, true, false);
+    vk_flush_policy_note_work(&p, VK_COALESCE_KICK_DRAWS, VK_COALESCE_KICK_PASSES, 0);
+    assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == true && eff == VK_FL_KICK);
+    vk_flush_policy_on_submitted(&p, eff);
+    vk_flush_policy_note_work(&p, VK_COALESCE_SAFETY_DRAWS - 1u, 1u, 0);
+    assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == false);
+    vk_flush_policy_note_work(&p, 1u, 0u, 0);
+    assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == true && eff == VK_FL_CNT);
+    vk_flush_policy_on_submitted(&p, eff);
+
+    // Opt-out LARECOMP_VK_KEEP_BAR_SUBMIT=1 restores legacy VK_FL_BAR pass & long-pass splits
+    vk_flush_policy_init_ex(&p, true, true);
+    vk_flush_policy_note_work(&p, 10, 1, 0);
+    assert(vk_flush_policy_decide_bar(&p, true, false, &eff) == true && eff == VK_FL_BAR);
+    assert(vk_flush_policy_decide_bar(&p, true, true, &eff) == true && eff == VK_FL_BAR);
+
     // Opt-out LARECOMP_VK_COALESCE_FLUSH=0 submits every non-empty list
     vk_flush_policy_init(&p, false);
     vk_flush_policy_note_work(&p, 1, 0, 0);
     assert(vk_flush_policy_decide(&p, VK_FL_CNT, false, true, &eff) == true);
     assert(eff == VK_FL_CNT);
+}
+
+// ---- 3b. Present interval=3 (20 FPS trap) clamp in high-FPS modes ----
+static void test_framepace_iv3_clamp(void) {
+    assert(framepace_allow_iv3_env(NULL) == false);
+    assert(framepace_allow_iv3_env("0") == false);
+    assert(framepace_allow_iv3_env("1") == true);
+
+    // Gameplay with target FPS > 30 (40/45, 60, 120, unlimited=0): NEVER drops to interval=3
+    assert(framepace_clamp_present_interval_ex(3, 3, 5, 120, false, false) == 2); // 120 fps
+    assert(framepace_clamp_present_interval_ex(3, 2, 5, 120, false, false) == 2); // 120 fps secondary caller
+    assert(framepace_clamp_present_interval_ex(3, 3, 2, 60, false, false) == 2);  // 60 fps
+    assert(framepace_clamp_present_interval_ex(3, 3, 4, 40, false, false) == 1);  // 40/45 fps stays iv=1
+    assert(framepace_clamp_present_interval_ex(3, 3, 0, 0, false, false) == 2);   // unlimited
+    assert(framepace_clamp_present_interval_ex(1, 1, 5, 120, false, false) == 1); // fast frame stays iv=1
+
+    // Opt-out LARECOMP_ALLOW_IV3=1 allows legacy interval=3
+    assert(framepace_clamp_present_interval_ex(3, 3, 5, 120, false, true) == 3);
+    assert(framepace_clamp_present_interval_ex(2, 3, 2, 60, false, true) == 3);
+
+    // Cutscene / event / movie preserves locked interval=3
+    assert(framepace_clamp_present_interval_ex(2, 3, 5, 120, true, false) == 3);
+    assert(framepace_block_iv3(5, 120, true, false) == false);
+
+    // Explicit 20 FPS mode (fps_mode=3) and 30 FPS mode (fps_mode=1 / target=30) keep legacy rules
+    assert(framepace_block_iv3(3, 20, false, false) == false);
+    assert(framepace_clamp_present_interval_ex(2, 3, 3, 20, false, false) == 3);
+    assert(framepace_block_iv3(1, 30, false, false) == false);
+    assert(framepace_clamp_present_interval_ex(2, 3, 1, 30, false, false) == 3);
+    // Thermal cap dropping target from 120 -> 30 stops blocking iv=3
+    assert(framepace_block_iv3(5, 30, false, false) == false);
+    // Legacy 3-arg helper remains unchanged for compatibility
+    assert(framepace_clamp_present_interval(2, 3, 2) == 3);
 }
 
 // ---- 4. Hot micro-cache, ubo_direct memo, and chunked big-UBO dirty diff ----
@@ -267,9 +331,10 @@ int main(void) {
     test_thread_names();
     test_audio_recovery();
     test_flush_policy();
+    test_framepace_iv3_clamp();
     test_cbuf_caches_and_big_diff();
     test_vfx_guard();
     test_tegra_gob_bands();
-    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, cbuf_hot/big_diff, vfx_guard, tegra_bands)");
+    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands)");
     return 0;
 }

@@ -37,6 +37,17 @@ static bool vk_driver_is_qualcomm(void) { return qualcomm; }
 static bool no_chunks_now(void) { return chunks_off; }
 static uint64_t SDL_GetTicksNS(void) { return now_ns; }
 static void renderer_submit(void) { submits++; }
+typedef struct { bool main_begun, upload_begun; } Sub;
+static Sub g_test_sub = { true, false };
+static Sub *sub(void) { return &g_test_sub; }
+enum GpSplit { GP_FIRST_PART = 1, GP_PASS_CHUNK, GP_LONG_PASS };
+static VkFlushPolicy g_flush_policy;
+static void vk_flush_policy_ensure_init(void) {
+    vk_flush_policy_init_ex(&g_flush_policy,
+                            vk_flush_env_enabled(getenv("LARECOMP_VK_COALESCE_FLUSH")),
+                            vk_flush_keep_bar_env(getenv("LARECOMP_VK_KEEP_BAR_SUBMIT")));
+}
+static void submit_profiled_split(enum GpSplit reason) { (void)reason; renderer_submit(); }
 """
 
 TEST = r"""
@@ -95,6 +106,10 @@ int main(int argc, char **argv) {
         assert(mali_tile_stats == !qualcomm);
         assert(!mali_tile_split);
         check(6100000, 0, 0);
+    } else if (!strcmp(scenario, "coalesced")) {
+        assert(mali_tile_stats && mali_tile_split);
+        check(6100000, 0, 0);
+        assert(g_flush_policy.coalesced_total == 1);
     } else {
         assert(mali_tile_stats == (!strcmp(scenario, "baseline")));
         assert(!mali_tile_split);
@@ -116,21 +131,24 @@ def main():
     splitter = src[src.index("static void split_long_pass(void) {"):src.index("static void exec_list(uint64_t handle, int depth) {")]
     compiler = shlex.split(os.getenv("CC", "cc"))
     scenarios = {
-        "unset": {},
-        "invalid": {"LARECOMP_MALI_TILE_SPLIT": "invalid"},
-        "baseline": {"LARECOMP_MALI_TILE_SPLIT": "0"},
-        "defer": {"LARECOMP_MALI_TILE_SPLIT": "1"},
-        "explicit": {"LARECOMP_MALI_TILE_SPLIT": "1", "LARECOMP_VK_SPLIT_US": "4000"},
-        "qualcomm": {"LARECOMP_MALI_TILE_SPLIT": "1"},
-        "sync": {"LARECOMP_MALI_TILE_SPLIT": "1"},
+        "unset": {"LARECOMP_VK_KEEP_BAR_SUBMIT": "1"},
+        "invalid": {"LARECOMP_MALI_TILE_SPLIT": "invalid", "LARECOMP_VK_KEEP_BAR_SUBMIT": "1"},
+        "baseline": {"LARECOMP_MALI_TILE_SPLIT": "0", "LARECOMP_VK_KEEP_BAR_SUBMIT": "1"},
+        "defer": {"LARECOMP_MALI_TILE_SPLIT": "1", "LARECOMP_VK_KEEP_BAR_SUBMIT": "1"},
+        "explicit": {"LARECOMP_MALI_TILE_SPLIT": "1", "LARECOMP_VK_SPLIT_US": "4000", "LARECOMP_VK_KEEP_BAR_SUBMIT": "1"},
+        "coalesced": {"LARECOMP_MALI_TILE_SPLIT": "1"},
+        "qualcomm": {"LARECOMP_MALI_TILE_SPLIT": "1", "LARECOMP_VK_KEEP_BAR_SUBMIT": "1"},
+        "sync": {"LARECOMP_MALI_TILE_SPLIT": "1", "LARECOMP_VK_KEEP_BAR_SUBMIT": "1"},
     }
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "test.c"
         binary = Path(tmp) / "test"
-        source.write_text(PRELUDE + parser + policy + splitter + TEST)
+        prelude = PRELUDE.replace("typedef struct { bool main_begun, upload_begun; } Sub;",
+                                  '#include "nvn/vulkan/flush_policy.h"\ntypedef struct { bool main_begun, upload_begun; } Sub;')
+        source.write_text(prelude + parser + policy + splitter + TEST)
         env = {key: value for key, value in os.environ.items() if not key.startswith("LARECOMP_")}
         subprocess.run(
-            [*compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+            [*compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'runtime'}", str(source), "-o", str(binary)],
             check=True,
         )
         for scenario, options in scenarios.items():

@@ -1548,13 +1548,19 @@ NVN(nvnWindowSetPresentInterval) {
     if (framepace_on() && force <= 0) {
         // Phase 4.1b: clamp ALL callers (not just main loop lr 0x11267c4) so secondary callers
         // (e.g. BOTW 1.9.0 lr 0x101281018) cannot fight 2<->3 every frame.
-        bool twenty = framepace_interval() == 3;
+        extern bool framepace_allow_iv3(void);
+        extern bool framepace_in_event_or_movie(void);
+        extern bool framepace_block_iv3_now(void);
+        extern int framepace_target(void);
+        bool twenty = framepace_interval() == 3 && !framepace_block_iv3_now();
         if (c->x[30] == GUEST_LO + (g_game_version == 190 ? 0x11267c4ull
                                   : g_game_version == 160 ? 0x1614924ull : 0x1012a34ull)) {
             uint32_t *max_iv = (uint32_t *)(uintptr_t)(c->x[19] + (g_game_version == 160 ? 0x22c : 0x234)), top = twenty ? 3 : 2;
             if (*max_iv > top) *max_iv = top;
         }
-        c->x[1] = (uint64_t)framepace_clamp_present_interval((int)c->x[1], framepace_interval(), fps_mode_now());
+        c->x[1] = (uint64_t)framepace_clamp_present_interval_ex((int)c->x[1], framepace_interval(), fps_mode_now(),
+                                                                framepace_target(), framepace_in_event_or_movie(),
+                                                                framepace_allow_iv3());
     }
     if ((int)A(1) != g_present_interval)
         LOG("[pace] the game sets its present interval to %d (lr %llx, x19 %llx [+0x240] %lld)\n", (int)A(1),
