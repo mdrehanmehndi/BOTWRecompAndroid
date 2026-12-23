@@ -76,6 +76,7 @@ typedef VkSpan CbwinSpan;
 #include "flush_policy.h"
 #include "cpu_split.h"
 #include "draw_opt.h"
+#include "sets_opt.h"
 #include "push_desc_cache.h"
 #ifdef __ANDROID__
 #include "device_compat.h"
@@ -124,6 +125,28 @@ static inline bool draw_opt_on(void) {
     }
     return draw_opt_flag != 0;
 }
+static int sets_opt_flag = -1;
+static inline bool sets_opt_on(void) {
+    if (sets_opt_flag < 0) {
+        sets_opt_flag = sets_opt_env_enabled(getenv("LARECOMP_VK_SETS_OPT")) ? 1 : 0;
+        LOG("[vk] Pass 3 pre/sets/cbuf fast-skip memo: %s (LARECOMP_VK_SETS_OPT)\n",
+            sets_opt_flag ? "ON" : "OFF");
+    }
+    return sets_opt_flag != 0;
+}
+static uint64_t st_rt_gen = 1;
+static uint64_t st_dsw_gen = 1;
+static uint64_t st_pool_gen = 1;
+static uint64_t st_tex_gen[6] = {1, 1, 1, 1, 1, 1};
+static uint64_t st_ubuf_gen[6] = {1, 1, 1, 1, 1, 1};
+static uint64_t g_snap_gen = 1;
+static PreFbMemo g_pre_fb_memo;
+static StageFastMemo g_stage_memo;
+static const void *g_fii_memo_pr;
+static uint64_t g_fii_memo_tex_gen, g_fii_memo_ubuf_gen, g_fii_memo_pool_gen;
+static uint64_t g_fii_memo_snap_gen, g_fii_memo_view_gen, g_fii_memo_rt_gen;
+static bool g_fii_memo_valid, g_fii_memo_bindless;
+
 static uint32_t st_dyn_dirty = DYN_ALL;
 static uint64_t st_sbuf_gen[6];
 static DrawScissorCache g_sc_cache;
@@ -3092,7 +3115,18 @@ static void st_defaults(void) {
     pass_rt0_grp = 0;
     pass_rt0_valid = false;
     st_vp_valid = false;
-    for (int i = 0; i < 6; i++) st_sbuf_gen[i]++;
+    for (int i = 0; i < 6; i++) {
+        st_sbuf_gen[i]++;
+        st_tex_gen[i]++;
+        st_ubuf_gen[i]++;
+    }
+    st_rt_gen++;
+    st_dsw_gen++;
+    st_pool_gen++;
+    g_snap_gen++;
+    pre_fb_memo_invalidate(&g_pre_fb_memo);
+    stage_fast_memo_invalidate_all(&g_stage_memo);
+    g_fii_memo_valid = false;
     for (int i = 0; i < 16; i++) {
         st.viewport[i][2] = 1280; st.viewport[i][3] = 720;
         st.scissor[i][2] = 16384; st.scissor[i][3] = 16384;
@@ -3220,6 +3254,18 @@ static void ss_forget(void) {
     ss.set_valid_mask = 0;
     st_dyn_dirty = DYN_ALL;
     draw_scissor_cache_invalidate(&g_sc_cache);
+    pre_fb_memo_invalidate(&g_pre_fb_memo);
+    stage_fast_memo_invalidate_all(&g_stage_memo);
+    g_fii_memo_valid = false;
+    for (int i = 0; i < 6; i++) {
+        st_sbuf_gen[i]++;
+        st_tex_gen[i]++;
+        st_ubuf_gen[i]++;
+    }
+    st_rt_gen++;
+    st_dsw_gen++;
+    st_pool_gen++;
+    g_snap_gen++;
     st_vp_valid = false;
     push_desc_cache_invalidate(&ss.push_cache);
     vtx_bind_cache_reset(&ss.vtx_cache);
@@ -3588,6 +3634,8 @@ static void vk_end_pass_at(int line) {
     in_pass = false;
     pass_rt0_grp = 0;
     pass_rt0_valid = false;
+    g_snap_gen++;
+    pre_fb_memo_invalidate(&g_pre_fb_memo);
     if (cs_ep_t0_) g_csplit.pass_ticks += vk_cpu_split_ticks() - cs_ep_t0_;
     if (nfg_composite == 2) nfg_composite = 0, vk_nfg_scene(nfg_final);
     {   extern TexBackend *g_dump_sampled;
@@ -3812,6 +3860,8 @@ static void begin_pass_inner(void) {
     }
     pass_rt0_grp = (st.rt.ncolor && st.rt.color[0]) ? vk_texture_scale_group(st.rt.color[0]) : 0;
     pass_rt0_valid = true;
+    g_snap_gen++;
+    pre_fb_memo_invalidate(&g_pre_fb_memo);
     VkRenderingAttachmentInfo ca[8], da = {0}, sa = {0};
     uint32_t w = 0, minw = UINT32_MAX, minh = UINT32_MAX;  // w: first attachment seen
     pass_ncolor = (uint32_t)st.rt.ncolor;
@@ -6068,6 +6118,7 @@ static int vfx_fb_opt_mode(void) {
     return mode;
 }
 static void snapshots_invalidate(NvnTexture *t) {
+    bool chg = false;
     for (int i = 0; i < 8; i++)
         if ((!t || snap_tex[i] == t) && snap_ok[i]) {
             snap_ok[i] = false;
@@ -6075,33 +6126,42 @@ static void snapshots_invalidate(NvnTexture *t) {
             snap_coalesce[i] = false;
             snap_barrier_seen[i] = false;
             snap_why[i] = snap_reason;
+            chg = true;
         }
+    if (chg) g_snap_gen++;
 }
 static void snapshots_invalidate_for(NvnTexture *t, const char *why) {
     snap_reason = why;
     snapshots_invalidate(t);
 }
 static void snapshots_mark_fb_dirty(NvnTexture *t) {
-    for (int i = 0; i < 8; i++) if (snap_tex[i] == t && snap_ok[i]) snap_fb_dirty[i] = true;
+    bool chg = false;
+    for (int i = 0; i < 8; i++) if (snap_tex[i] == t && snap_ok[i] && !snap_fb_dirty[i]) { snap_fb_dirty[i] = true; chg = true; }
+    if (chg) g_snap_gen++;
 }
 static void snapshots_clear_coalesce(NvnTexture *t) {
-    for (int i = 0; i < 8; i++) if (snap_tex[i] == t && snap_ok[i]) snap_coalesce[i] = false;
+    bool chg = false;
+    for (int i = 0; i < 8; i++) if (snap_tex[i] == t && snap_ok[i] && snap_coalesce[i]) { snap_coalesce[i] = false; chg = true; }
+    if (chg) g_snap_gen++;
 }
 static void snapshots_flush_fb_dirty(const char *why) {
     bool is_barrier = (why && why[0] == 'b' && !strcmp(why, "barrier"));
+    bool chg = false;
     for (int i = 0; i < 8; i++) {
         if (!snap_fb_dirty[i]) continue;
         if (is_barrier && fb_barrier_preserve_snap(vfx_fb_opt_mode(), snap_coalesce[i])) {
             // Keep pre-VFX / read-only-depth snapshot valid across CMD_BARRIER for non-depth-writing draws.
             // A depth-writing draw arriving later will see snap_barrier_seen[i] and force a fresh copy (#129 safe).
             snap_barrier_seen[i] = true;
+            chg = true;
             continue;
         }
         snap_fb_dirty[i] = false;
         snap_coalesce[i] = false;
         snap_barrier_seen[i] = false;
-        if (snap_ok[i]) { snap_ok[i] = false; snap_why[i] = why; }
+        if (snap_ok[i]) { snap_ok[i] = false; snap_why[i] = why; chg = true; }
     }
+    if (chg) g_snap_gen++;
 }
 
 typedef struct { NvnTexture *key; TexBackend copy; } Snap;
@@ -6415,12 +6475,14 @@ void vk_alias_texture_destroyed(NvnTexture *t) {
         if (snap_tex[i] == t) { snap_tex[i] = NULL; snap_ok[i] = false; snap_fb_dirty[i] = false; snap_coalesce[i] = false; snap_barrier_seen[i] = false; }
     for (int i = 0; i < nsnaps; i++) if (snaps[i].key == t) snaps[i].key = NULL;
     for (int i = 0; i < ninplace; i++) if (inplace_tex[i] == t) inplace_tex[i] = NULL;
+    g_snap_gen++;
 }
 void vk_alias_reset(void) {
     naliases = 0;
     ninplace = 0;
     for (int i = 0; i < 8; i++) { snap_tex[i] = NULL; snap_ok[i] = false; snap_fb_dirty[i] = false; snap_coalesce[i] = false; snap_barrier_seen[i] = false; }
     for (int i = 0; i < nsnaps; i++) snaps[i].key = NULL;
+    g_snap_gen++;
 }  // (reboot: every texture goes)
 
 // (renderer_stats, once per stats interval) copies made aliases / renamed / partly or fully copied later
@@ -6613,6 +6675,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                         if (si < 0) { static int rr; si = rr++ & 7; snap_tex[si] = t; }
                         snap_ok[si] = true;
                         snap_fb_dirty[si] = false;
+                        g_snap_gen++;
                     }
                     if (ninplace < 4) inplace_tex[ninplace++] = t;
                     stat_feedback_reads++;
@@ -6701,6 +6764,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                 snap_ok[si] = true;
                 snap_fb_dirty[si] = false;
                 snap_coalesce[si] = can_coalesce;
+                g_snap_gen++;
                 snap_barrier_seen[si] = false;
             }
             if (in_pass && !st.rt_dirty) prof_dirty[1]++;
@@ -7229,8 +7293,7 @@ static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, 
         }
         bool _ui_axis_ok = (f[1] == 0 && f[2] == 0) ||
                            (f[15] > 1.0f && f[2] == 0 && fabsf(f[1]) <= fabsf(f[0]) * 1.5f && fabsf(f[4]) <= fabsf(f[5]) * 1.5f);
-        if (t0 && vk_texture_scale_group(t0) == RS_OUT && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && _ui_axis_ok &&
-            f[0] > 0) {
+        if (t0 && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && _ui_axis_ok && f[0] > 0 && vk_texture_scale_group(t0) == RS_OUT) {
             // The minimap group up top with the on-screen controls (widescreen.c widescreen_hud_top): a pane's y (f[23],
             // layout units) and a text's origin (its rows 1 plus a share of row 3: 360 layout units an NDC unit) - and
             // the widescreen move out to the edge below, done here too
@@ -7495,8 +7558,8 @@ static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, 
         }
         bool _ui_axis_ok_w = (f[1] == 0 && f[2] == 0) ||
                              (f[15] > 1.0f && f[2] == 0 && fabsf(f[1]) <= fabsf(f[0]) * 1.5f && fabsf(f[4]) <= fabsf(f[5]) * 1.5f);
-        if (widescreen_ui_centred() && widescreen_factor() > 1.001f && t0 && vk_texture_scale_group(t0) == RS_OUT &&
-            f[12] == 0 && f[13] == 0 && f[14] == -1.0f && _ui_axis_ok_w) {
+        if (t0 && f[12] == 0 && f[13] == 0 && f[14] == -1.0f && _ui_axis_ok_w && vk_texture_scale_group(t0) == RS_OUT &&
+            widescreen_ui_centred() && widescreen_factor() > 1.001f) {
             float g = widescreen_factor();
             float a = f[0] != 0.0f ? fabsf(f[5] / f[0]) : 0.0f;  // (the layout camera's aspect: a text's is y-flipped)
             extern bool framepace_in_menu(void), widescreen_in_menu(void), widescreen_is_real_loading(void);
@@ -10242,10 +10305,29 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
                                       const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, uint32_t *ndyn) {
     static int cache_off = -1;
     if (cache_off < 0) cache_off = getenv("LARECOMP_NO_SET_CACHE") != NULL;
+    int sg = stage == 1 ? 1 : 0;
+    bool stage_memo_ok = sets_opt_on() && !cache_off && (stage == 0 || stage == 1) &&
+                         !si->uses_gmem_map && up_fix.sx <= 0.0f && naliases == 0 &&
+                         (!tint || (tint[0] == 0 && tint[1] == 0 && tint[2] == 0 && tint[3] == 0 &&
+                                    tint[4] == 0 && tint[5] == 0 && tint[6] == 0 && tint[7] == 0));
+    uint64_t sm_seq = 0;
+    uint32_t sm_umg = 0;
+    if (stage_memo_ok) {
+        sm_seq = vk_pending_seq();
+        sm_umg = atomic_load_explicit(&ubo_marks.gen, memory_order_acquire);
+        uint64_t sm_ds = 0;
+        if (stage_fast_set_lookup(&g_stage_memo, sg, p, set, sm_seq,
+                                  st_tex_gen[stage], st_ubuf_gen[stage], st_sbuf_gen[stage],
+                                  st_pool_gen, g_snap_gen, vk_view_gen, sm_umg,
+                                  rscale_row0, g_mirror_w, &sm_ds, dyn, ndyn)) {
+            prof_set_hits++;
+            return (VkDescriptorSet)(uintptr_t)sm_ds;
+        }
+    }
     const DescriptorPlan *plan = &p->descriptor_plans[set];
     StageVal val[MAX_BIND];
     uint32_t dyn_bind[MAX_BIND], nd = 0;
-    int n = 0, sg = stage == 1 ? 1 : 0;
+    int n = 0;
     uint64_t h1 = (uint64_t)(uintptr_t)layout * 0x9E3779B97F4A7C15ull;
     uint64_t h2 = (uint64_t)(uintptr_t)layout ^ 0xC2B2AE3D27D4EB4Full;
 #define DS_MIX(v) do { uint64_t v_ = (uint64_t)(v); h1 = (h1 ^ v_) * 0x100000001B3ull; h1 ^= h1 >> 29; \
@@ -10342,11 +10424,23 @@ static VkDescriptorSet stage_set_fast(Prog *p, VkDescriptorSetLayout layout, uin
     if (ndyn) *ndyn = nd;
     uint64_t seq = vk_pending_seq();
     uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & 4095;
+    VkDescriptorSet out_ds;
     if (!cache_off && ds_set_cache[slot].seq == seq && ds_set_cache[slot].h1 == h1 && ds_set_cache[slot].h2 == h2) {
         prof_set_hits++;
-        return ds_set_cache[slot].ds;
+        out_ds = ds_set_cache[slot].ds;
+    } else {
+        out_ds = stage_set_miss(layout, p, plan, val, n, seq, h1, h2, slot);
     }
-    return stage_set_miss(layout, p, plan, val, n, seq, h1, h2, slot);
+    if (stage_memo_ok && nd <= STAGE_FAST_MAX_DYN) {
+        bool cbw_active = false;
+        for (int i = 0; i < 4; i++) cbw_active |= cbw_patch[sg].m[i] != 0;
+        if (!cbw_active)
+            stage_fast_set_store(&g_stage_memo, sg, p, set, sm_seq,
+                                 st_tex_gen[stage], st_ubuf_gen[stage], st_sbuf_gen[stage],
+                                 st_pool_gen, g_snap_gen, vk_view_gen, sm_umg,
+                                 rscale_row0, g_mirror_w, (uint64_t)(uintptr_t)out_ds, dyn, nd);
+    }
+    return out_ds;
 }
 #endif
 
@@ -10565,13 +10659,31 @@ static void stage_push_descriptors(VkCommandBuffer cb, Prog *p, uint32_t set, in
 static void stage_push_descriptors_inner(VkCommandBuffer cb, Prog *p, uint32_t set, int stage, ShaderInfo *si,
                                          const float *rscale_row0, const float tint[8],
                                          const VkDescriptorImageInfo *pre_ii) {
+    int sg = stage == 1 ? 1 : 0;
+    bool push_memo_ok = sets_opt_on() && ss_on && ss.layout == p->layout &&
+                        (stage == 0 || stage == 1) &&
+                        !si->uses_gmem_map && up_fix.sx <= 0.0f && naliases == 0 &&
+                        (!tint || (tint[0] == 0 && tint[1] == 0 && tint[2] == 0 && tint[3] == 0 &&
+                                   tint[4] == 0 && tint[5] == 0 && tint[6] == 0 && tint[7] == 0));
+    uint64_t pm_seq = 0;
+    uint32_t pm_umg = 0;
+    if (push_memo_ok) {
+        pm_seq = vk_pending_seq();
+        pm_umg = atomic_load_explicit(&ubo_marks.gen, memory_order_acquire);
+        if (stage_fast_push_lookup(&g_stage_memo, sg, p, set, pm_seq,
+                                   st_tex_gen[stage], st_ubuf_gen[stage], st_sbuf_gen[stage],
+                                   st_pool_gen, g_snap_gen, vk_view_gen, pm_umg,
+                                   rscale_row0, g_mirror_w)) {
+            prof_set_hits++;
+            return;
+        }
+    }
     const DescriptorPlan *plan = &p->descriptor_plans[set];
     StageVal val[PUSH_DESC_MAX_SLOTS];
     PushDescSlot slots[PUSH_DESC_MAX_SLOTS];
     uint32_t bindings[PUSH_DESC_MAX_SLOTS];
     VkDescriptorType types[PUSH_DESC_MAX_SLOTS];
     uint32_t n = 0;
-    int sg = stage == 1 ? 1 : 0;
 
     for (int i = 0; i < plan->nregular && n < PUSH_DESC_MAX_SLOTS; i++) {
         const VkBindingInfo *b = &p->binds[plan->regular[i]];
@@ -10678,6 +10790,15 @@ static void stage_push_descriptors_inner(VkCommandBuffer cb, Prog *p, uint32_t s
     stat_desc_skips += skipped;
     if (!dirty_n) {
         prof_set_hits++;
+        if (push_memo_ok) {
+            bool cbw_active = false;
+            for (int i = 0; i < 4; i++) cbw_active |= cbw_patch[sg].m[i] != 0;
+            if (!cbw_active)
+                stage_fast_push_store(&g_stage_memo, sg, p, set, pm_seq,
+                                      st_tex_gen[stage], st_ubuf_gen[stage], st_sbuf_gen[stage],
+                                      st_pool_gen, g_snap_gen, vk_view_gen, pm_umg,
+                                      rscale_row0, g_mirror_w);
+        }
         return;
     }
     VkWriteDescriptorSet w[PUSH_DESC_MAX_SLOTS];
@@ -10700,6 +10821,15 @@ static void stage_push_descriptors_inner(VkCommandBuffer cb, Prog *p, uint32_t s
     }
     stat_push_calls++;
     prof_set_miss++;
+    if (push_memo_ok) {
+        bool cbw_active = false;
+        for (int i = 0; i < 4; i++) cbw_active |= cbw_patch[sg].m[i] != 0;
+        if (!cbw_active)
+            stage_fast_push_store(&g_stage_memo, sg, p, set, pm_seq,
+                                  st_tex_gen[stage], st_ubuf_gen[stage], st_sbuf_gen[stage],
+                                  st_pool_gen, g_snap_gen, vk_view_gen, pm_umg,
+                                  rscale_row0, g_mirror_w);
+    }
 }
 #endif
 
@@ -12009,35 +12139,94 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     if (ct_on()) ct_draw(pr, "draw");
-    alias_draw_check();
-    // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
-    // computations of it were ~8% of the render thread on the POCO F7 Ultra)
-    const uint32_t draw_w = draw_writes(pr);
-    fb_draw_count = (uint32_t)r->x[2];
-    resolve_feedback(&pr, draw_w);  // (pr: possibly the input attachment variant)
-    if (nfg_composite) vk_end_pass(), nfg_composite = 0;  // (S2NFG copies the final image between the composite and what is drawn after it)
-    scene_upscale(pr, r);
-    snap_reason = "draw-depthwrite";
-    if (st.rt.depth && st.ds[0] && st.ds[1]) {
-        bool fb = false;
-        for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.depth;
-        for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.depth;
-        if (fb) snapshots_mark_fb_dirty(st.rt.depth);
-        else snapshots_invalidate(st.rt.depth);
+    uint32_t draw_w = 0;
+    bool cur_dwrite = false;
+    bool pre_hit = false;
+    static int pre_snap_large_env = -1, pre_fb_off_env = -1, pre_fb_always_env = -1;
+    if (pre_snap_large_env < 0) {
+        const char *e = getenv("LARECOMP_FEEDBACK_SNAP_LARGE");
+        pre_snap_large_env = e && atoi(e) != 0;
+        pre_fb_off_env = getenv("LARECOMP_NO_FEEDBACK") != NULL;
+        pre_fb_always_env = getenv("LARECOMP_FEEDBACK_ALWAYS") != NULL;
     }
-    if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;  // (writes a slot begin_pass left unbound)
-    bool cur_dwrite = (st.rt.depth && st.ds[0] && st.ds[1]);
-    snap_reason = "draw-colorwrite";
-    for (int i = 0; i < st.rt.ncolor; i++) {
-        if ((draw_w >> i) & 1) {
+    bool pre_memo_ok = sets_opt_on() && !g_debug_frame && !ct_on() && g_inplace_copy >= 0 &&
+                       !pre_snap_large_env && !pre_fb_off_env && !pre_fb_always_env &&
+                       naliases == 0 && !nfg_composite;
+    if (pre_memo_ok) {
+        pre_hit = pre_fb_memo_lookup(&g_pre_fb_memo, pr,
+                                     st_rt_gen, st_dsw_gen,
+                                     st_tex_gen[0], st_tex_gen[1],
+                                     st_ubuf_gen[0], st_ubuf_gen[1],
+                                     g_snap_gen, vk_view_gen,
+                                     pass_written, pass_dup_null,
+                                     in_pass, st.rt_dirty, naliases,
+                                     &draw_w, &cur_dwrite);
+    }
+    if (pre_hit) {
+        nfeedback = 0;
+        ninplace = 0;
+        fetch_base = NULL;
+        inplace_att_due = false;
+        inplace_bar_due = false;
+        fb_draw_count = (uint32_t)r->x[2];
+        scene_upscale(pr, r);
+        if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;
+        // Only touch snapshot arrays if any slot is currently live.
+        bool any_snap = false;
+        for (int k = 0; k < 8; k++) any_snap |= snap_ok[k];
+        if (any_snap) {
+            snap_reason = "draw-depthwrite";
+            if (cur_dwrite) snapshots_invalidate(st.rt.depth);
+            snap_reason = "draw-colorwrite";
+            for (int i = 0; i < st.rt.ncolor; i++)
+                if ((draw_w >> i) & 1) snapshots_invalidate(st.rt.color[i]);
+        }
+    } else {
+        alias_draw_check();
+        // (the attachments this draw writes: once a draw - the targets and masks don't change before it is recorded; three
+        // computations of it were ~8% of the render thread on the POCO F7 Ultra)
+        draw_w = draw_writes(pr);
+        fb_draw_count = (uint32_t)r->x[2];
+        const Prog *pr_before_fb = pr;
+        resolve_feedback(&pr, draw_w);  // (pr: possibly the input attachment variant)
+        if (nfg_composite) vk_end_pass(), nfg_composite = 0;  // (S2NFG copies the final image between the composite and what is drawn after it)
+        scene_upscale(pr, r);
+        snap_reason = "draw-depthwrite";
+        if (st.rt.depth && st.ds[0] && st.ds[1]) {
             bool fb = false;
-            for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.color[i];
-            for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.color[i];
-            if (fb) {
-                snapshots_mark_fb_dirty(st.rt.color[i]);
-                if (cur_dwrite) snapshots_clear_coalesce(st.rt.color[i]);
+            for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.depth;
+            for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.depth;
+            if (fb) snapshots_mark_fb_dirty(st.rt.depth);
+            else snapshots_invalidate(st.rt.depth);
+        }
+        if (in_pass && (draw_w & pass_dup_null)) st.rt_dirty = true, prof_dirty[2]++;  // (writes a slot begin_pass left unbound)
+        cur_dwrite = (st.rt.depth && st.ds[0] && st.ds[1]);
+        snap_reason = "draw-colorwrite";
+        for (int i = 0; i < st.rt.ncolor; i++) {
+            if ((draw_w >> i) & 1) {
+                bool fb = false;
+                for (int k = 0; k < nfeedback; k++) fb |= feedback_tex[k] == st.rt.color[i];
+                for (int k = 0; k < ninplace; k++) fb |= inplace_tex[k] == st.rt.color[i];
+                if (fb) {
+                    snapshots_mark_fb_dirty(st.rt.color[i]);
+                    if (cur_dwrite) snapshots_clear_coalesce(st.rt.color[i]);
+                }
+                else snapshots_invalidate(st.rt.color[i]);
             }
-            else snapshots_invalidate(st.rt.color[i]);
+        }
+        if (pre_memo_ok && pr == pr_before_fb && nfeedback == 0 && ninplace == 0 &&
+            fetch_base == NULL && !inplace_att_due && !inplace_bar_due && naliases == 0) {
+            bool has_bl = false;
+            for (int i = 0; i < pr->vi->ntex; i++) has_bl |= pr->vi->tex[i].bindless != 0;
+            for (int i = 0; i < pr->fi->ntex; i++) has_bl |= pr->fi->tex[i].bindless != 0;
+            pre_fb_memo_store(&g_pre_fb_memo, pr, has_bl,
+                              st_rt_gen, st_dsw_gen,
+                              st_tex_gen[0], st_tex_gen[1],
+                              st_ubuf_gen[0], st_ubuf_gen[1],
+                              g_snap_gen, vk_view_gen,
+                              pass_written, pass_dup_null,
+                              in_pass, st.rt_dirty, naliases,
+                              draw_w, cur_dwrite);
         }
     }
 #ifdef __ANDROID__
@@ -12459,30 +12648,59 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
-    for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
-        float sc[2]; uint32_t wh[2];
-        texture_info(1, pr->fi, i, &fii[i], sc, wh);
-        tex_sc[1][i][0] = sc[0]; tex_sc[1][i][1] = sc[1]; tex_wh[1][i][0] = wh[0]; tex_wh[1][i][1] = wh[1];
-    }
-    up_fix.sx = 0;
-    {   // a scaled scene's half-size buffers brought back by nearest depth: the texel grid and step scaled (up_fix)
-        static int off = -1;
-        if (off < 0) off = getenv("LARECOMP_NO_UPSAMPLE_FIX") != NULL;
-        bool scaled = !off && st.rt.ncolor && st.rt.color[0] && (pass_sx > 1.001f || pass_sy > 1.001f);
-        int gs = scaled ? pr->fs_gather - 2 : -1;
-        NvnTexture *gt = gs >= 0 && fabsf(tex_sc[1][gs][0] - pass_sx) < 0.01f * pass_sx &&
-                         fabsf(tex_sc[1][gs][1] - pass_sy) < 0.01f * pass_sy ? shader_texture_object(1, &pr->fi->tex[gs]) : NULL;
-        TexBackend *gb = gt ? gt->backend : NULL;
-        if (gb && gt->width && gt->height) {
-            up_fix.gw = st.rt.color[0]->width, up_fix.gh = st.rt.color[0]->height;
-            up_fix.sx = (float)gb->width / (float)gt->width, up_fix.sy = (float)gb->height / (float)gt->height;
-            up_fix.tw = gt->width, up_fix.th = gt->height, up_fix.aw = gb->width, up_fix.ah = gb->height;
-            ndv = 0;  // (the vertex set again, with its constants patched)
-            memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);
-            memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
-            if (push_set != 0)
-                vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
+    bool fii_skip = sets_opt_on() && g_fii_memo_valid && g_fii_memo_pr == pr &&
+                    g_fii_memo_tex_gen == st_tex_gen[1] &&
+                    (!g_fii_memo_bindless || g_fii_memo_ubuf_gen == st_ubuf_gen[1]) &&
+                    g_fii_memo_pool_gen == st_pool_gen &&
+                    g_fii_memo_snap_gen == g_snap_gen &&
+                    g_fii_memo_view_gen == vk_view_gen &&
+                    g_fii_memo_rt_gen == st_rt_gen &&
+                    naliases == 0 && up_fix.sx <= 0.0f &&
+                    (!(pass_sx > 1.001f || pass_sy > 1.001f) || pr->fs_gather < 2);
+    if (!fii_skip) {
+        for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+            float sc[2]; uint32_t wh[2];
+            texture_info(1, pr->fi, i, &fii[i], sc, wh);
+            tex_sc[1][i][0] = sc[0]; tex_sc[1][i][1] = sc[1]; tex_wh[1][i][0] = wh[0]; tex_wh[1][i][1] = wh[1];
         }
+        up_fix.sx = 0;
+        {   // a scaled scene's half-size buffers brought back by nearest depth: the texel grid and step scaled (up_fix)
+            static int off = -1;
+            if (off < 0) off = getenv("LARECOMP_NO_UPSAMPLE_FIX") != NULL;
+            bool scaled = !off && st.rt.ncolor && st.rt.color[0] && (pass_sx > 1.001f || pass_sy > 1.001f);
+            int gs = scaled ? pr->fs_gather - 2 : -1;
+            NvnTexture *gt = gs >= 0 && fabsf(tex_sc[1][gs][0] - pass_sx) < 0.01f * pass_sx &&
+                             fabsf(tex_sc[1][gs][1] - pass_sy) < 0.01f * pass_sy ? shader_texture_object(1, &pr->fi->tex[gs]) : NULL;
+            TexBackend *gb = gt ? gt->backend : NULL;
+            if (gb && gt->width && gt->height) {
+                up_fix.gw = st.rt.color[0]->width, up_fix.gh = st.rt.color[0]->height;
+                up_fix.sx = (float)gb->width / (float)gt->width, up_fix.sy = (float)gb->height / (float)gt->height;
+                up_fix.tw = gt->width, up_fix.th = gt->height, up_fix.aw = gb->width, up_fix.ah = gb->height;
+                ndv = 0;  // (the vertex set again, with its constants patched)
+                memset(cbw_patch[0].m, 0, sizeof cbw_patch[0].m);
+                memset(cbw_patch[1].m, 0, sizeof cbw_patch[1].m);
+                if (push_set != 0)
+                    vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
+            }
+        }
+        // Only mark fii[] skippable when the FS descriptor set/push memo will also hit on the next matching draw.
+        if (sets_opt_on() && naliases == 0 && up_fix.sx <= 0.0f) {
+            bool bl = false;
+            for (int i = 0; i < pr->fi->ntex && i < 64; i++) bl |= pr->fi->tex[i].bindless != 0;
+            g_fii_memo_valid = true;
+            g_fii_memo_pr = pr;
+            g_fii_memo_bindless = bl;
+            g_fii_memo_tex_gen = st_tex_gen[1];
+            g_fii_memo_ubuf_gen = st_ubuf_gen[1];
+            g_fii_memo_pool_gen = st_pool_gen;
+            g_fii_memo_snap_gen = g_snap_gen;
+            g_fii_memo_view_gen = vk_view_gen;
+            g_fii_memo_rt_gen = st_rt_gen;
+        } else {
+            g_fii_memo_valid = false;
+        }
+    } else {
+        up_fix.sx = 0;
     }
     if (prof) prof_tex += SDL_GetTicksNS() - prof_tx_;
     if (cs_dsub_t0_) {
@@ -14227,9 +14445,15 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_BIND_PROGRAM: st.program = (NvnProgram *)(uintptr_t)r->x[0]; break;
         case CMD_BIND_BLEND: { uint8_t *b = x; pipeline_dirty |= memcmp(st.blend[b[0] & 7], b, 8) != 0; memcpy(st.blend[b[0] & 7], b, 8); break; }
-        case CMD_BIND_CHANNEL_MASK: pipeline_dirty |= memcmp(&st.channel_mask, x, 4) != 0; memcpy(&st.channel_mask, x, 4); break;
+        case CMD_BIND_CHANNEL_MASK: {
+            bool chg = memcmp(&st.channel_mask, x, 4) != 0;
+            pipeline_dirty |= chg;
+            if (chg) st_dsw_gen++;
+            memcpy(&st.channel_mask, x, 4);
+            break;
+        }
         case CMD_BIND_COLOR: pipeline_dirty |= memcmp(st.color_state, x, 4) != 0; memcpy(st.color_state, x, 4); break;
-        case CMD_BIND_DEPTH_STENCIL: st_dyn_dirty |= DYN_DS | DYN_STEN; memcpy(st.ds, x, 8); break;
+        case CMD_BIND_DEPTH_STENCIL: st_dyn_dirty |= DYN_DS | DYN_STEN; if (memcmp(st.ds, x, 8) != 0) st_dsw_gen++; memcpy(st.ds, x, 8); break;
         case CMD_BIND_MULTISAMPLE: pipeline_dirty |= st.ms[0xC] != ((uint8_t *)x)[0xC]; memcpy(st.ms, x, 0x18); break;
         case CMD_BIND_POLYGON: st_dyn_dirty |= DYN_POLY | DYN_POFF; pipeline_dirty |= st.poly[2] != ((uint8_t *)x)[2]; memcpy(st.poly, x, 4); break;
         case CMD_BIND_VERTEX_ATTRIB: {
@@ -14253,31 +14477,90 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_BIND_VERTEX_BUFFERS:
             for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(&st.vbuf[r->x[0] + i], (uint8_t *)x + i * 16, 16);
             break;
-        case CMD_BIND_UNIFORM_BUFFERS:
-            if (r->x[0] == 5) st_sbuf_gen[5]++;
-            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 18 && r->x[0] < 6; i++)
-                memcpy(&st.ubuf[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 16, 16);
+        case CMD_BIND_UNIFORM_BUFFERS: {
+            uint64_t sg = r->x[0];
+            bool chg = false;
+            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 18 && sg < 6; i++) {
+                const uint8_t *src = (uint8_t *)x + i * 16;
+                if (memcmp(&st.ubuf[sg][r->x[1] + i], src, 16) != 0) {
+                    memcpy(&st.ubuf[sg][r->x[1] + i], src, 16);
+                    chg = true;
+                }
+            }
+            if (chg && sg < 6) {
+                st_ubuf_gen[sg]++;
+                if (sg == 5) st_sbuf_gen[5]++;
+            }
             break;
-        case CMD_BIND_STORAGE_BUFFERS:
-            if (r->x[0] < 6) st_sbuf_gen[r->x[0]]++;
-            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 16 && r->x[0] < 6; i++)
-                memcpy(&st.sbuf[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 16, 16);
+        }
+        case CMD_BIND_STORAGE_BUFFERS: {
+            uint64_t sg = r->x[0];
+            bool chg = false;
+            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 16 && sg < 6; i++) {
+                const uint8_t *src = (uint8_t *)x + i * 16;
+                if (memcmp(&st.sbuf[sg][r->x[1] + i], src, 16) != 0) {
+                    memcpy(&st.sbuf[sg][r->x[1] + i], src, 16);
+                    chg = true;
+                }
+            }
+            if (chg && sg < 6) st_sbuf_gen[sg]++;
             break;
-        case CMD_BIND_TEXTURES:
-            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && r->x[0] < 6; i++)
-                memcpy(&st.tex[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 8, 8);
+        }
+        case CMD_BIND_TEXTURES: {
+            uint64_t sg = r->x[0];
+            bool chg = false;
+            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && sg < 6; i++) {
+                const uint8_t *src = (uint8_t *)x + i * 8;
+                if (memcmp(&st.tex[sg][r->x[1] + i], src, 8) != 0) {
+                    memcpy(&st.tex[sg][r->x[1] + i], src, 8);
+                    chg = true;
+                }
+            }
+            if (chg && sg < 6) st_tex_gen[sg]++;
             break;
-        case CMD_BIND_TEXTURES_DEFERRED:  // (stage, first, count, handles): the handles as they are now
-            if (r->x[3] >= GUEST_LO && r->x[3] + r->x[2] * 8 <= GUEST_HI)
-                for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && r->x[0] < 6; i++)
-                    memcpy(&st.tex[r->x[0]][r->x[1] + i], (const uint8_t *)(uintptr_t)r->x[3] + i * 8, 8);
+        }
+        case CMD_BIND_TEXTURES_DEFERRED: {  // (stage, first, count, handles): the handles as they are now
+            uint64_t sg = r->x[0];
+            if (r->x[3] >= GUEST_LO && r->x[3] + r->x[2] * 8 <= GUEST_HI) {
+                bool chg = false;
+                for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && sg < 6; i++) {
+                    const uint8_t *src = (const uint8_t *)(uintptr_t)r->x[3] + i * 8;
+                    if (memcmp(&st.tex[sg][r->x[1] + i], src, 8) != 0) {
+                        memcpy(&st.tex[sg][r->x[1] + i], src, 8);
+                        chg = true;
+                    }
+                }
+                if (chg && sg < 6) st_tex_gen[sg]++;
+            }
             break;
-        case CMD_BIND_IMAGES:
-            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 8 && r->x[0] < 6; i++)
-                memcpy(&st.img[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 8, 8);
+        }
+        case CMD_BIND_IMAGES: {
+            uint64_t sg = r->x[0];
+            bool chg = false;
+            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 8 && sg < 6; i++) {
+                const uint8_t *src = (uint8_t *)x + i * 8;
+                if (memcmp(&st.img[sg][r->x[1] + i], src, 8) != 0) {
+                    memcpy(&st.img[sg][r->x[1] + i], src, 8);
+                    chg = true;
+                }
+            }
+            if (chg && sg < 6) st_tex_gen[sg]++;
             break;
-        case CMD_SET_TEXTURE_POOL: st.tpool = (NvnDescPool *)(uintptr_t)r->x[0]; break;
-        case CMD_SET_SAMPLER_POOL: st.spool = (NvnDescPool *)(uintptr_t)r->x[0]; break;
+        }
+        case CMD_SET_TEXTURE_POOL:
+            if (st.tpool != (NvnDescPool *)(uintptr_t)r->x[0]) {
+                st.tpool = (NvnDescPool *)(uintptr_t)r->x[0];
+                st_pool_gen++;
+                for (int i = 0; i < 6; i++) st_tex_gen[i]++;
+            }
+            break;
+        case CMD_SET_SAMPLER_POOL:
+            if (st.spool != (NvnDescPool *)(uintptr_t)r->x[0]) {
+                st.spool = (NvnDescPool *)(uintptr_t)r->x[0];
+                st_pool_gen++;
+                for (int i = 0; i < 6; i++) st_tex_gen[i]++;
+            }
+            break;
         case CMD_SET_RENDER_TARGETS: {
             const struct { uint64_t tex[8]; NvnTextureView views[8]; uint8_t has_view[8]; uint64_t depth;
                            NvnTextureView dview; uint8_t has_dview; } *rt = x;
@@ -14297,6 +14580,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (always || memcmp(&prev, &st.rt, sizeof prev)) {
                 if (in_pass && !st.rt_dirty) prof_dirty[3]++;
                 st.rt_dirty = true;
+                st_rt_gen++;
                 snapshots_flush_fb_dirty("rt-change");
             }
             break;
@@ -14316,6 +14600,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_SET_BLEND_COLOR: st_dyn_dirty |= DYN_BC; memcpy(st.blend_color, x, 16); break;
         case CMD_SET_STENCIL: {
             st_dyn_dirty |= DYN_STEN;
+            st_dsw_gen++;
             int face = (int)r->x[0];
             for (int f = 0; f < 2; f++) {
                 if (!(face & (1 << f))) continue;
@@ -14378,6 +14663,7 @@ static void exec_list(uint64_t handle, int depth) {
             st.rt = saved;
             memcpy(st.scissor[0], sc, sizeof sc);
             st_dyn_dirty |= DYN_SC;
+            st_rt_gen++;
             st.rt_dirty = true;
             break;
         }
@@ -14421,6 +14707,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (sz && memcmp((const void *)(uintptr_t)dst, x, sz)) {
                 memcpy((void *)(uintptr_t)dst, x, sz);
                 guest_copy_invalidate(dst, dst + sz);
+                for (int i = 0; i < 6; i++) st_ubuf_gen[i]++;
 #ifdef __ANDROID__
                 if (cbwin_wanted())
                     cbwin_invalidate_outside(&g_cbwin_cache,

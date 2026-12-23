@@ -27,6 +27,7 @@
 #include "../runtime/nvn/vulkan/flush_policy.h"
 #include "../runtime/nvn/vulkan/cpu_split.h"
 #include "../runtime/nvn/vulkan/draw_opt.h"
+#include "../runtime/nvn/vulkan/sets_opt.h"
 #include "../runtime/nvn/vulkan/vfx_snap_guard.h"
 #include "../runtime/nvn/tegra.h"
 
@@ -445,6 +446,81 @@ static void test_draw_opt(void) {
     assert(!cbuf_drv_hot_lookup(&hm, 0, 10, 1, 0x800, &seq, &buf, &off));
 }
 
+// ---- 9. Pass 3 pre/sets/cbuf fast-skip memos (RT/tex/UBO/snapshot/ss_forget invalidation) ----
+static void test_sets_opt(void) {
+    assert(sets_opt_env_enabled(NULL) == true);
+    assert(sets_opt_env_enabled("") == true);
+    assert(sets_opt_env_enabled("1") == true);
+    assert(sets_opt_env_enabled("0") == false);
+
+    // PreFbMemo tests
+    PreFbMemo pm;
+    memset(&pm, 0, sizeof pm);
+    uint32_t dw = 0;
+    bool cdw = false;
+    const void *prog_a = (const void *)(uintptr_t)0x1000;
+    const void *prog_b = (const void *)(uintptr_t)0x2000;
+
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, true, false, 0, &dw, &cdw));
+    pre_fb_memo_store(&pm, prog_a, false, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, true, false, 0, 0x103u, true);
+    // Exact hit + non-bindless ignores ubuf_gen change
+    assert(pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 99, 88, 1, 1, 0, 0, true, false, 0, &dw, &cdw));
+    assert(dw == 0x103u && cdw == true);
+    // Mutations miss cleanly: prog, RT, dsw, tex, snap, view, pass_written, rt_dirty, naliases
+    assert(!pre_fb_memo_lookup(&pm, prog_b, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, true, false, 0, &dw, &cdw));
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 2, 1, 1, 1, 1, 1, 1, 1, 0, 0, true, false, 0, &dw, &cdw)); // RT change
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 2, 1, 1, 1, 1, 1, 1, 0, 0, true, false, 0, &dw, &cdw)); // dsw change
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 2, 1, 1, 1, 1, 1, 0, 0, true, false, 0, &dw, &cdw)); // VS tex change
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 2, 1, 1, 1, 1, 0, 0, true, false, 0, &dw, &cdw)); // FS tex change
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 1, 1, 2, 1, 0, 0, true, false, 0, &dw, &cdw)); // snapshot change
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 1, 1, 1, 2, 0, 0, true, false, 0, &dw, &cdw)); // view change
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, true, false, 0, &dw, &cdw)); // pass_written change
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, true, true, 0, &dw, &cdw));  // rt_dirty
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, true, false, 1, &dw, &cdw)); // naliases
+    // Bindless DOES miss on ubuf_gen change
+    pre_fb_memo_store(&pm, prog_a, true, 1, 1, 1, 1, 5, 6, 1, 1, 0, 0, true, false, 0, 0x1u, false);
+    assert(pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 5, 6, 1, 1, 0, 0, true, false, 0, &dw, &cdw));
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 7, 6, 1, 1, 0, 0, true, false, 0, &dw, &cdw));
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 5, 8, 1, 1, 0, 0, true, false, 0, &dw, &cdw));
+    pre_fb_memo_invalidate(&pm); // ss_forget()
+    assert(!pre_fb_memo_lookup(&pm, prog_a, 1, 1, 1, 1, 5, 6, 1, 1, 0, 0, true, false, 0, &dw, &cdw));
+
+    // StageFastMemo tests (set & push)
+    StageFastMemo sm;
+    memset(&sm, 0, sizeof sm);
+    uint32_t dyn_in[3] = {256, 512, 1024};
+    uint32_t dyn_out[3] = {0, 0, 0};
+    uint64_t ds_out = 0;
+    uint32_t ndyn_out = 0;
+    float rs0[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    float rs1[4] = {1.5f, 1.0f, 0.0f, 0.0f};
+
+    stage_fast_set_store(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 7, rs0, 0.0f, 0xCAFEull, dyn_in, 3);
+    assert(stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out));
+    assert(ds_out == 0xCAFEull && ndyn_out == 3 && dyn_out[0] == 256 && dyn_out[2] == 1024);
+    // Any mutation misses cleanly
+    assert(!stage_fast_set_lookup(&sm, 0, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // wrong stage
+    assert(!stage_fast_set_lookup(&sm, 1, prog_b, 1, 10, 1, 2, 3, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // prog
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 11, 1, 2, 3, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // seq
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 9, 2, 3, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // tex_gen
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 9, 3, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // ubuf_gen
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 9, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // sbuf_gen
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 9, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // pool_gen
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 9, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // snap_gen
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 9, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // view_gen
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 9, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out)); // ubo_marks_gen
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 7, rs1, 0.0f, &ds_out, dyn_out, &ndyn_out)); // rscale
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 7, NULL, 0.0f, &ds_out, dyn_out, &ndyn_out)); // rscale null
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 7, rs0, 1.0f, &ds_out, dyn_out, &ndyn_out)); // mirror_w
+
+    stage_fast_push_store(&sm, 0, prog_a, 0, 10, 1, 2, 3, 4, 5, 6, 7, NULL, 0.0f);
+    assert(stage_fast_push_lookup(&sm, 0, prog_a, 0, 10, 1, 2, 3, 4, 5, 6, 7, NULL, 0.0f));
+    assert(!stage_fast_push_lookup(&sm, 0, prog_a, 0, 10, 2, 2, 3, 4, 5, 6, 7, NULL, 0.0f));
+    stage_fast_memo_invalidate_all(&sm); // ss_forget()
+    assert(!stage_fast_set_lookup(&sm, 1, prog_a, 1, 10, 1, 2, 3, 4, 5, 6, 7, rs0, 0.0f, &ds_out, dyn_out, &ndyn_out));
+    assert(!stage_fast_push_lookup(&sm, 0, prog_a, 0, 10, 1, 2, 3, 4, 5, 6, 7, NULL, 0.0f));
+}
+
 int main(void) {
     test_thread_names();
     test_audio_recovery();
@@ -455,6 +531,7 @@ int main(void) {
     test_tegra_gob_bands();
     test_cpu_split();
     test_draw_opt();
-    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands, cpu_split, draw_opt)");
+    test_sets_opt();
+    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands, cpu_split, draw_opt, sets_opt)");
     return 0;
 }
