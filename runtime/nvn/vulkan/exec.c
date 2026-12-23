@@ -4092,39 +4092,62 @@ static VkRect2D scissor_rect(void) {
     if (!w) return (VkRect2D){{0, 0}, {pass_w, pass_h}};
     int x = st.scissor[0][0], y = st.scissor[0][1], sw = st.scissor[0][2], sh = st.scissor[0][3];
     float sx = vp_sx, sy = vp_sy, ox = vp_ox, oy = vp_oy;
-    NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
-    uint8_t t0_grp = rt0_scale_group(t0);
-    bool full_sc = !t0 || (x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height);
-    // RS_OUT (HUD/pause/map/inventory/album/shortcut) NEVER hits the scissor cache.
-    bool use_cache = draw_opt_on() && (t0_grp != RS_OUT);
-    if (use_cache) {
+    NvnTexture *sc_t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+    uint8_t sc_grp = rt0_scale_group(sc_t0);
+    // RS_OUT (HUD/pause/map/inventory/album/shortcut) NEVER hits the scissor cache and runs the verbatim block below.
+    if (draw_opt_on() && sc_grp != RS_OUT) {
         int32_t cx, cy;
         uint32_t cw, ch;
-        if (draw_scissor_cache_lookup(&g_sc_cache, x, y, sw, sh, w, h, sx, sy, ox, oy, t0_grp, &cx, &cy, &cw, &ch))
+        if (draw_scissor_cache_lookup(&g_sc_cache, x, y, sw, sh, w, h, sx, sy, ox, oy, sc_grp, &cx, &cy, &cw, &ch))
             return (VkRect2D){{cx, cy}, {cw, ch}};
+        if (sx != 1 || sy != 1 || ox != 0 || oy != 0) {
+            double x0 = floor(x * (double)sx + ox), y0 = floor(y * (double)sy + oy);
+            double x1 = ceil(((double)x + sw) * sx + ox), y1 = ceil(((double)y + sh) * sy + oy);
+            if (sw >= 16384) x1 = 1e9;
+            if (sh >= 16384) y1 = 1e9;
+            if (x1 > 1e9) x1 = 1e9;
+            if (y1 > 1e9) y1 = 1e9;
+            x = (int)x0; y = (int)y0; sw = (int)(x1 - x0); sh = (int)(y1 - y0);
+        }
+        if (x < 0) { sw += x; x = 0; }
+        if (y < 0) { sh += y; y = 0; }
+        if (w > (int)pass_w) w = (int)pass_w;
+        if (h > (int)pass_h) h = (int)pass_h;
+        if (x >= w || y >= h) { x = y = 0; sw = sh = 0; }
+        if (x + sw > w) sw = w - x;
+        if (y + sh > h) sh = h - y;
+        if (sw < 0) sw = 0;
+        if (sh < 0) sh = 0;
+        draw_scissor_cache_store(&g_sc_cache, st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3],
+                                 w, h, vp_sx, vp_sy, vp_ox, vp_oy, sc_grp, x, y, (uint32_t)sw, (uint32_t)sh);
+        return (VkRect2D){{x, y}, {(uint32_t)sw, (uint32_t)sh}};
     }
     bool has_orig_l = false;
     float orig_lx = 0.0f, orig_ly = 0.0f;
-    if (t0 && t0_grp == RS_OUT && !full_sc && sw < 16384 && sh < 16384) {
-        // The minimap group up top (widescreen.c widescreen_hud_top) and narrow world HUD edge anchors
+    {   // The minimap group up top (widescreen.c widescreen_hud_top) and narrow world HUD edge anchors
         // (widescreen_hud_anchor): move scissors alongside their panes in guest target coordinates before scaling.
         extern float widescreen_hud_top(float x, float y);
         extern float widescreen_hud_top_dx(float x, float y);
         extern float widescreen_hud_anchor(float x, float y);
-        float k = t0->height / 720.0f;  // (target pixels a layout unit)
-        float lx = (x + sw * 0.5f - t0->width * 0.5f) / k, ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;
-        has_orig_l = true; orig_lx = lx; orig_ly = ly;
-        float dy = widescreen_hud_top(lx, ly) + widescreen_hud_anchor(lx, ly);
-        float dx = widescreen_hud_top_dx(lx, ly);
-        if (dy != 0) y -= (int)lroundf(dy * k);
-        if (dx != 0) x += (int)lroundf(dx * k);
+        NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+        if (t0 && vk_texture_scale_group(t0) == RS_OUT && sw < 16384 && sh < 16384 &&
+            !(x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height)) {
+            float k = t0->height / 720.0f;  // (target pixels a layout unit)
+            float lx = (x + sw * 0.5f - t0->width * 0.5f) / k, ly = (t0->height * 0.5f - (y + sh * 0.5f)) / k;
+            has_orig_l = true; orig_lx = lx; orig_ly = ly;
+            float dy = widescreen_hud_top(lx, ly) + widescreen_hud_anchor(lx, ly);
+            float dx = widescreen_hud_top_dx(lx, ly);
+            if (dy != 0) y -= (int)lroundf(dy * k);
+            if (dx != 0) x += (int)lroundf(dx * k);
+        }
     }
-    if (t0 && t0_grp == RS_OUT && !full_sc && !ox && !oy && fabsf(sx - sy) > 0.01f * sy) {
-        // Widescreen (1.8.2): the HUD's camera widens with the scene's (widescreen.c rt_persp_update), which puts the 16:9
+    {   // Widescreen (1.8.2): the HUD's camera widens with the scene's (widescreen.c rt_persp_update), which puts the 16:9
         // layout in the centred 16:9 part of the wide final image - a scissor of part of that image (the minimap's) goes
         // there too: scaled straight across, it cut the minimap's left half off
         extern bool widescreen_ui_centred(void);
-        if (widescreen_ui_centred()) {
+        NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+        if (t0 && !ox && !oy && fabsf(sx - sy) > 0.01f * sy && !(x <= 0 && y <= 0 && x + sw >= (int)t0->width && y + sh >= (int)t0->height) &&
+            widescreen_ui_centred() && vk_texture_scale_group(t0) == RS_OUT) {
             // (and moves with the HUD's panes out to the edge: widescreen_hud_shift, in 1280-wide layout units)
             extern float widescreen_hud_shift(float x, float y);
             extern float widescreen_factor(void);
@@ -4162,9 +4185,10 @@ static VkRect2D scissor_rect(void) {
     if (y < 0) { sh += y; y = 0; }
     if (w > (int)pass_w) w = (int)pass_w;
     if (h > (int)pass_h) h = (int)pass_h;
-    if (t0 && t0_grp == RS_OUT) {   // ... and in the menus (pause, map) their layouts' panes and text stay in the 16:9 screen's part
+    {   // ... and in the menus (pause, map) their layouts' panes and text stay in the 16:9 screen's part
         extern bool widescreen_ui_centred(void), widescreen_in_menu(void);
-        if (widescreen_ui_centred() && widescreen_in_menu()) {
+        NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+        if (t0 && vk_texture_scale_group(t0) == RS_OUT && widescreen_ui_centred() && widescreen_in_menu()) {
             extern bool widescreen_cropped(void);
             extern bool widescreen_is_title_active(void), widescreen_is_real_loading(void), widescreen_is_inventory_tab(void);
             extern bool framepace_paused(void), framepace_screen_visible_190(int), framepace_screen_active_190(int), native_pause_tab_settled(void);
@@ -4233,9 +4257,6 @@ static VkRect2D scissor_rect(void) {
     if (y + sh > h) sh = h - y;
     if (sw < 0) sw = 0;
     if (sh < 0) sh = 0;
-    if (use_cache)
-        draw_scissor_cache_store(&g_sc_cache, st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3],
-                                 w, h, vp_sx, vp_sy, vp_ox, vp_oy, t0_grp, x, y, (uint32_t)sw, (uint32_t)sh);
     return (VkRect2D){{x, y}, {(uint32_t)sw, (uint32_t)sh}};
 }
 
@@ -11788,9 +11809,8 @@ static void draw_(CmdRec *r, bool indexed) {
             extern bool widescreen_ui_centred(void);
             g_wide_backdrop = false;
             NvnTexture *rt = st.rt.ncolor ? st.rt.color[0] : NULL, *t;
-            uint8_t rt_grp = rt0_scale_group(rt);
             float sx, sy;
-            if (rt && rt_grp == RS_OUT && widescreen_ui_centred() && pr->fi && pr->fi->ntex) {
+            if (rt && vk_texture_scale_group(rt) == RS_OUT && widescreen_ui_centred() && pr->fi && pr->fi->ntex) {
                 for (int ti = 0; ti < pr->fi->ntex; ti++) {
                     t = shader_texture_object(1, &pr->fi->tex[ti]);
                     if (t && t->target == 1) {
@@ -11806,7 +11826,7 @@ static void draw_(CmdRec *r, bool indexed) {
             // the page layer slides off the middle with the page (its next page showed past the screen's side)
             g_off_layout = false;
             const Range *u = &st.ubuf[0][0];
-            if (rt && rt_grp == RS_OUT && widescreen_ui_centred() && u->addr && u->size >= 64) {
+            if (rt && vk_texture_scale_group(rt) == RS_OUT && widescreen_ui_centred() && u->addr && u->size >= 64) {
                 // (text: one matrix, its constants shorter than a pane's - the labels, not clipped, slid past the sides)
                 const float *f = (const float *)(uintptr_t)u->addr;
                 bool layout = f[12] == 0 && f[13] == 0 && f[14] == -1.0f;
@@ -12508,36 +12528,38 @@ static void draw_(CmdRec *r, bool indexed) {
             vp_oy = (ph - st.rt.color[0]->height * u) * 0.5f;
         }
     }
-    if (!draw_opt_on() || !ss_on || (st_dyn_dirty & DYN_VP) || !(ss.known & SS_VP) ||
-        !st_vp_valid || !st_vp_lscale_ok ||
-        st_vp_lsx != vp_sx || st_vp_lsy != vp_sy || st_vp_lox != vp_ox || st_vp_loy != vp_oy ||
-        st_vp_lx != vp[0] || st_vp_ly != vp[1] || st_vp_lw != vp[2] || st_vp_lh != vp[3] ||
-        st_vp_lzn != zn || st_vp_lzf != zf) {
-        extern float widescreen_effect_stretch(uint64_t fs_hash);
-        float k = widescreen_effect_stretch(g_cur_fs_hash);
-        float vx = vp[0] * vp_sx + vp_ox, vw = vp[2] * vp_sx;
-        if (k > 1.0f) { vx -= vw * (k - 1) / 2; vw *= k; }
-        set_viewport(vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, zn, zf);
-        if (ss_on) {
-            st_dyn_dirty &= ~DYN_VP;
-            st_vp_valid = true;
-            st_vp_lscale_ok = (k <= 1.0f);
-            st_vp_lsx = vp_sx; st_vp_lsy = vp_sy; st_vp_lox = vp_ox; st_vp_loy = vp_oy;
-            st_vp_lx = vp[0]; st_vp_ly = vp[1]; st_vp_lw = vp[2]; st_vp_lh = vp[3];
-            st_vp_lzn = zn; st_vp_lzf = zf;
-        }
-        if (g_debug_frame) {
+    {   // camera-attached effects sized for 16:9 are widened with the view (runtime/hle/widescreen.c)
+        if (!draw_opt_on() || !ss_on || (st_dyn_dirty & DYN_VP) || !(ss.known & SS_VP) ||
+            !st_vp_valid || !st_vp_lscale_ok ||
+            st_vp_lsx != vp_sx || st_vp_lsy != vp_sy || st_vp_lox != vp_ox || st_vp_loy != vp_oy ||
+            st_vp_lx != vp[0] || st_vp_ly != vp[1] || st_vp_lw != vp[2] || st_vp_lh != vp[3] ||
+            st_vp_lzn != zn || st_vp_lzf != zf) {
+            extern float widescreen_effect_stretch(uint64_t fs_hash);
+            float k = widescreen_effect_stretch(g_cur_fs_hash);
+            float vx = vp[0] * vp_sx + vp_ox, vw = vp[2] * vp_sx;
+            if (k > 1.0f) { vx -= vw * (k - 1) / 2; vw *= k; }
+            set_viewport(vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, zn, zf);
+            if (ss_on) {
+                st_dyn_dirty &= ~DYN_VP;
+                st_vp_valid = true;
+                st_vp_lscale_ok = (k <= 1.0f);
+                st_vp_lsx = vp_sx; st_vp_lsy = vp_sy; st_vp_lox = vp_ox; st_vp_loy = vp_oy;
+                st_vp_lx = vp[0]; st_vp_ly = vp[1]; st_vp_lw = vp[2]; st_vp_lh = vp[3];
+                st_vp_lzn = zn; st_vp_lzf = zf;
+            }
+            if (g_debug_frame) {
+                VkRect2D sr = scissor_rect();
+                LOG("[draw]   vp %.2f %.2f %.2f %.2f (stretch %.3f, fs hash %016llx) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",
+                    vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, k, (unsigned long long)g_cur_fs_hash, sr.offset.x, sr.offset.y,
+                    sr.extent.width, sr.extent.height, st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3], pass_w, pass_h,
+                    vp_sx, vp_sy);
+            }
+        } else if (g_debug_frame) {
             VkRect2D sr = scissor_rect();
-            LOG("[draw]   vp %.2f %.2f %.2f %.2f (stretch %.3f, fs hash %016llx) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",
-                vx, vp[1] * vp_sy + vp_oy, vw, vp[3] * vp_sy, k, (unsigned long long)g_cur_fs_hash, sr.offset.x, sr.offset.y,
-                sr.extent.width, sr.extent.height, st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3], pass_w, pass_h,
-                vp_sx, vp_sy);
+            LOG("[draw]   vp (cached) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",
+                sr.offset.x, sr.offset.y, sr.extent.width, sr.extent.height,
+                st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3], pass_w, pass_h, vp_sx, vp_sy);
         }
-    } else if (g_debug_frame) {
-        VkRect2D sr = scissor_rect();
-        LOG("[draw]   vp (cached) scissor %d %d %u %u | guest sc %d %d %d %d | pass %ux%u s %.4f %.4f\n",
-            sr.offset.x, sr.offset.y, sr.extent.width, sr.extent.height,
-            st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3], pass_w, pass_h, vp_sx, vp_sy);
     }
     apply_scissor();
     st_dyn_dirty &= ~DYN_SC;
