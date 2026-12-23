@@ -337,42 +337,71 @@ static void test_tegra_gob_bands(void) {
     free(orig);
 }
 
-// ---- 7. Zero-drag 1-in-16 sampled CPU breakdown averaging math ----
+// ---- 7. Zero-drag cntvct 1-in-16 draw-sampled CPU breakdown math ----
 static void test_cpu_split(void) {
     assert(vk_cpu_split_env_enabled(NULL) == true);
     assert(vk_cpu_split_env_enabled("") == true);
     assert(vk_cpu_split_env_enabled("1") == true);
     assert(vk_cpu_split_env_enabled("0") == false);
 
+    // Hardware counter frequency & tick conversion (including non-GHz ARM cntfrq_el0 = 19.2 MHz / 24 MHz)
+    uint64_t freq = vk_cpu_split_freq();
+    assert(freq > 0);
+    assert(vk_cpu_split_ticks_to_ns(19200000ull, 19200000ull) == 1000000000ull);
+    assert(vk_cpu_split_ticks_to_ns(24000ull, 24000000ull) == 1000000ull);
+    assert(vk_cpu_split_ticks_to_ns(5000000ull, 1000000000ull) == 5000000ull);
+    assert(vk_cpu_split_ticks_to_ns(0, 19200000ull) == 0);
+    assert(vk_cpu_split_ticks_to_ns(100, 0) == 0);
+
+    // Live tick monotonicity smoke check
+    uint64_t t0 = vk_cpu_split_ticks();
+    uint64_t t1 = vk_cpu_split_ticks();
+    assert(t1 >= t0);
+
     VkCpuSplit cs;
     vk_cpu_split_init(&cs, true);
-    assert(cs.sampled_frames == 0);
-    assert(vk_cpu_split_ms(12345678ull, cs.sampled_frames) == 0.0); // no divide-by-zero
+    cs.freq = 19200000ull; // 19.2 MHz (typical Qualcomm Adreno/Snapdragon cntfrq_el0)
+    assert(cs.sampled_draws == 0);
+    assert(vk_cpu_split_ms(123456ull, cs.freq, 0) == 0.0); // no divide-by-zero
 
-    // Simulate 32 frames (frames 0..31): only frames 0 and 16 should be sampled
-    for (uint64_t f = 0; f < 32; f++) {
-        if (vk_cpu_split_should_sample(&cs, f)) {
-            vk_cpu_split_note_frame(&cs, f);
-            vk_cpu_split_note_frame(&cs, f); // duplicate command list in same frame counts once!
-            cs.exec_ns += 12000000ull; // 12 ms per sampled frame
-            cs.draw_ns += 9500000ull;  // 9.5 ms per sampled frame
+    // Simulate 4 frames x 160 draws = 640 draws: exactly 40 draws (1-in-16) should be sampled.
+    // Suppose each draw takes 96 ticks (= 5.0 us @ 19.2 MHz), so 160 draws/frame = 0.80 ms/frame.
+    uint64_t sampled = 0;
+    for (uint64_t d = 0; d < 640; d++) {
+        if (vk_cpu_split_should_sample_draw(&cs)) {
+            sampled++;
+            cs.draw_ticks += 96ull * 16u;
+            cs.pre_ticks  += 24ull * 16u;
+            cs.pipe_ticks += 16ull * 16u;
+            cs.dyn_ticks  += 12ull * 16u;
+            cs.sets_ticks += 20ull * 16u;
+            cs.img_ticks  += 10ull * 16u;
+            cs.vtx_ticks  += 8ull * 16u;
+            cs.call_ticks += 6ull * 16u;
         }
     }
-    assert(cs.sampled_frames == 2);
-    double exec_ms = vk_cpu_split_ms(cs.exec_ns, cs.sampled_frames);
-    double draw_ms = vk_cpu_split_ms(cs.draw_ns, cs.sampled_frames);
-    assert(exec_ms > 11.999 && exec_ms < 12.001);
-    assert(draw_ms > 9.499 && draw_ms < 9.501);
+    assert(sampled == 40 && cs.sampled_draws == 40);
+    double draw_ms = vk_cpu_split_ms(cs.draw_ticks, cs.freq, 4);
+    double sum_ms = vk_cpu_split_ms(cs.pre_ticks + cs.pipe_ticks + cs.dyn_ticks + cs.sets_ticks +
+                                    cs.img_ticks + cs.vtx_ticks + cs.call_ticks, cs.freq, 4);
+    assert(draw_ms > 0.799 && draw_ms < 0.801);
+    assert(sum_ms > 0.799 && sum_ms < 0.801);
 
-    // Reset keeps enabled flag and last_sampled_frame, zeroes accumulators
+    // Frame-level (1x) exec bucket: 192000 ticks/frame @ 19.2 MHz = 10.0 ms/frame
+    cs.exec_ticks = 192000ull * 4;
+    double exec_ms = vk_cpu_split_ms(cs.exec_ticks, cs.freq, 4);
+    assert(exec_ms > 9.999 && exec_ms < 10.001);
+
+    // Reset keeps enabled flag, freq, and rolling draw_idx; zeroes accumulators
+    uint64_t prev_idx = cs.draw_idx;
     vk_cpu_split_reset(&cs);
-    assert(cs.enabled == true);
-    assert(cs.sampled_frames == 0 && cs.exec_ns == 0 && cs.draw_ns == 0);
+    assert(cs.enabled == true && cs.freq == 19200000ull && cs.draw_idx == prev_idx);
+    assert(cs.sampled_draws == 0 && cs.exec_ticks == 0 && cs.draw_ticks == 0 && cs.pre_ticks == 0);
 
-    // Opt-out LARECOMP_VK_CPU_SPLIT=0 never samples any frame
+    // Opt-out LARECOMP_VK_CPU_SPLIT=0 never samples any draw
     vk_cpu_split_init(&cs, vk_cpu_split_env_enabled("0"));
-    for (uint64_t f = 0; f < 64; f++) {
-        assert(!vk_cpu_split_should_sample(&cs, f));
+    for (uint64_t d = 0; d < 64; d++) {
+        assert(!vk_cpu_split_should_sample_draw(&cs));
     }
 }
 

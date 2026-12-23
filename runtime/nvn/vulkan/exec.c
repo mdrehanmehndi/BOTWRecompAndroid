@@ -116,24 +116,20 @@ static bool g_list_has_sync;
 
 static VkCpuSplit g_csplit;
 static bool g_csplit_inited;
-static bool g_csplit_now;
+static bool g_csplit_draw_now;
 static bool g_csplit_in_begin_pass;
 static inline void vk_cpu_split_ensure_init(void) {
     if (g_csplit_inited) return;
     bool on = vk_cpu_split_env_enabled(getenv("LARECOMP_VK_CPU_SPLIT"));
     vk_cpu_split_init(&g_csplit, on);
     g_csplit_inited = true;
-    LOG("[vk] 1-in-16 sampled cpu_ms breakdown: %s (LARECOMP_VK_CPU_SPLIT)\n", on ? "ON" : "OFF");
+    LOG("[vk] cntvct 1-in-16 draw-sampled cpu_ms breakdown: %s (freq=%llu Hz, LARECOMP_VK_CPU_SPLIT)\n",
+        on ? "ON" : "OFF", (unsigned long long)g_csplit.freq);
 }
-static inline void vk_cpu_split_refresh(void) {
-    extern uint64_t vk_frame_counter(void);
-    vk_cpu_split_ensure_init();
-    uint64_t fc = vk_frame_counter();
-    g_csplit_now = vk_cpu_split_should_sample(&g_csplit, fc);
-    if (g_csplit_now) vk_cpu_split_note_frame(&g_csplit, fc);
-}
-#define CSPLIT_T0() uint64_t cs_t0_ = g_csplit_now ? plat_now_ns() : 0
-#define CSPLIT_ADD(field) do { if (cs_t0_) g_csplit.field += plat_now_ns() - cs_t0_; } while (0)
+#define CSPLIT_FRAME_T0() uint64_t cs_ft0_ = g_csplit.enabled ? vk_cpu_split_ticks() : 0
+#define CSPLIT_FRAME_ADD(field) do { if (cs_ft0_) g_csplit.field += vk_cpu_split_ticks() - cs_ft0_; } while (0)
+#define CSPLIT_DRAW_T0() uint64_t cs_t0_ = g_csplit_draw_now ? vk_cpu_split_ticks() : 0
+#define CSPLIT_DRAW_ADD(field) do { if (cs_t0_) g_csplit.field += (vk_cpu_split_ticks() - cs_t0_) * 16u; } while (0)
 
 static inline void vk_flush_policy_ensure_init(void) {
     if (g_flush_policy_inited) return;
@@ -1428,8 +1424,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     }
 #endif
     if (s->ts) vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prof_qp, (uint32_t)cur_sub * 2 + 1);
-    vk_cpu_split_refresh();
-    uint64_t cs_sub_t0_ = g_csplit_now ? plat_now_ns() : 0;
+    vk_cpu_split_ensure_init();
+    uint64_t cs_sub_t0_ = g_csplit.enabled ? vk_cpu_split_ticks() : 0;
     VK_CHECK(vkEndCommandBuffer(s->main));
     cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->main};
     VkSemaphoreSubmitInfo sig[2] = {{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_vk.timeline,
@@ -1471,7 +1467,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         vk_queue_lock(true);
         VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, sf);
         vk_queue_lock(false);
-        if (cs_sub_t0_) g_csplit.sub_ns += plat_now_ns() - cs_sub_t0_;
+        if (cs_sub_t0_) g_csplit.sub_ticks += vk_cpu_split_ticks() - cs_sub_t0_;
 #ifdef __ANDROID__
         vk_wd_leave(wd_mark);
         tl_add((int64_t)plat_now_ns(), wait || signal ? "render: submitted (present)" : "render: submitted", submit_seq + 1, 0);
@@ -2904,19 +2900,23 @@ const char *renderer_stats(void) {
         (unsigned long long)g_flush_policy.causes[VK_FL_BAR],
         (unsigned long long)g_flush_policy.causes[VK_FL_OTHER],
         (unsigned long long)g_flush_policy.coalesced_total);
-    if (g_csplit.sampled_frames > 0) {
-        uint64_t sf = g_csplit.sampled_frames;
-        LOG(" | cpu_ms: exec=%.2f draw=%.2f pass=%.2f sets=%.2f dsw=%.2f img=%.2f cbuf=%.2f vtx=%.2f fb=%.2f sub=%.2f\n",
-            vk_cpu_split_ms(g_csplit.exec_ns, sf),
-            vk_cpu_split_ms(g_csplit.draw_ns, sf),
-            vk_cpu_split_ms(g_csplit.pass_ns, sf),
-            vk_cpu_split_ms(g_csplit.sets_ns, sf),
-            vk_cpu_split_ms(g_csplit.dsw_ns, sf),
-            vk_cpu_split_ms(g_csplit.img_ns, sf),
-            vk_cpu_split_ms(g_csplit.cbuf_ns, sf),
-            vk_cpu_split_ms(g_csplit.vtx_ns, sf),
-            vk_cpu_split_ms(g_csplit.fb_ns, sf),
-            vk_cpu_split_ms(g_csplit.sub_ns, sf));
+    if (g_csplit.enabled) {
+        uint64_t fq = g_csplit.freq;
+        LOG(" | cpu_ms: exec=%.2f draw=%.2f pass=%.2f sets=%.2f dsw=%.2f img=%.2f cbuf=%.2f vtx=%.2f fb=%.2f sub=%.2f | dsub: pre=%.2f pipe=%.2f dyn=%.2f call=%.2f\n",
+            vk_cpu_split_ms(g_csplit.exec_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.draw_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.pass_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.sets_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.dsw_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.img_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.cbuf_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.vtx_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.fb_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.sub_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.pre_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.pipe_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.dyn_ticks, fq, df),
+            vk_cpu_split_ms(g_csplit.call_ticks, fq, df));
     } else {
         LOG("\n");
     }
@@ -3226,8 +3226,8 @@ static uint64_t wb_max(void) {  // (LARECOMP_WRITEBACK_MAX=<bytes>: a larger lim
 // slots of 512 KB each - all of them sized for a terrain tile - were full every frame once its previous one was still
 // on the GPU: the CPU waited for the GPU ~12 times a second, and the game stuttered (2026-10-27, 8,700 waits in 20
 // minutes). Now four frames of small ones fit, in about as much memory as before.
-#define WB_SMALL 128
-#define WB_BIG 32
+#define WB_SMALL 256
+#define WB_BIG 64
 #define WB_SLOTS (WB_SMALL + WB_BIG)
 typedef struct { uint64_t seq, addr, pitch, off, order; uint32_t wb, hb, bpb, bh, fmt, size; bool busy; } WbEntry;  // (pitch: linear rows, 0: block-linear; off, size: its slot in wb_buf; order: when queued)
 static WbEntry wb_ent[WB_SLOTS];
@@ -3312,7 +3312,8 @@ static void wb_queue(NvnTexture *t) {
         stat_wb_dropped++;
         static int nlog;
         if (nlog++ < 40 || !(stat_wb_dropped & 255))
-            LOG("[vk] write-back slots full (%llu so far): %s the GPU (submission %llu)\n", (unsigned long long)stat_wb_dropped,
+            LOG("[vk] write-back slots full (%s, %llu so far): %s the GPU (submission %llu)\n",
+                small ? "small" : "big", (unsigned long long)stat_wb_dropped,
                 drop ? "dropped, not waiting for" : "waiting for", (unsigned long long)e->seq);
         if (drop) { pthread_mutex_unlock(&wb_lock); return; }
         uint64_t seq = e->seq;
@@ -3545,12 +3546,12 @@ static int nfg_composite;  // S2NFG: 1 the draw being recorded is the scene's co
 static TexBackend *nfg_final;  // (2) the image it draws into
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
-    uint64_t cs_ep_t0_ = (g_csplit_now && !g_csplit_in_begin_pass) ? plat_now_ns() : 0;
+    uint64_t cs_ep_t0_ = (g_csplit.enabled && !g_csplit_in_begin_pass) ? vk_cpu_split_ticks() : 0;
     if (prof && line < 4096) prof_end_line[line]++;
     gp_current = NULL;
     vk_end_rendering(vk_cmd());
     in_pass = false;
-    if (cs_ep_t0_) g_csplit.pass_ns += plat_now_ns() - cs_ep_t0_;
+    if (cs_ep_t0_) g_csplit.pass_ticks += vk_cpu_split_ticks() - cs_ep_t0_;
     if (nfg_composite == 2) nfg_composite = 0, vk_nfg_scene(nfg_final);
     {   extern TexBackend *g_dump_sampled;
         if (g_dump_sampled) { TexBackend *db = g_dump_sampled; g_dump_sampled = NULL; dump_layers_raw(db); }
@@ -3642,11 +3643,11 @@ static bool no_chunks_now(void) {
 static void begin_pass_inner(void);
 static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
-    CSPLIT_T0();
+    CSPLIT_FRAME_T0();
     g_csplit_in_begin_pass = true;
     begin_pass_inner();
     g_csplit_in_begin_pass = false;
-    CSPLIT_ADD(pass_ns);
+    CSPLIT_FRAME_ADD(pass_ticks);
 }
 static void begin_pass_inner(void) {
     pipeline_dirty = true;
@@ -6258,9 +6259,9 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     gp_mark(cb, "copy texture (deferred, %s%s) %ux%u", why, aspects == d->aspect ? "" : ", stencil only", a->dst->width, a->dst->height);
     VkImageCopy c = {.srcSubresource = {aspects, 0, 0, 1}, .dstSubresource = {aspects, 0, 0, 1}, .extent = {d->width, d->height, 1}};
     {
-        CSPLIT_T0();
+        CSPLIT_FRAME_T0();
         vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_GENERAL, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-        CSPLIT_ADD(fb_ns);
+        CSPLIT_FRAME_ADD(fb_ticks);
     }
     if (aspects == d->aspect) stat_alias_copied++; else stat_alias_partial++;
     if (ct_on()) LOG("[ct] alias copy %p -> %p aspects %#x (%s)\n", (void *)a->src, (void *)a->dst, aspects, why);
@@ -6599,7 +6600,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
             stat_feedback_copies++;
             if (ct_on()) LOG("[ct] snapshot %p %ux%u (was %s, si %d)\n", (void *)t, src->width, src->height, si >= 0 ? snap_why[si] : "new", si);
             vk_end_pass();
-            uint64_t cs_fb_t0_ = g_csplit_now ? plat_now_ns() : 0;
+            uint64_t cs_fb_t0_ = g_csplit.enabled ? vk_cpu_split_ticks() : 0;
             TexBackend *dst = snapshot_image(t, src);
             VkCommandBuffer cb = vk_cmd();
             vk_barrier_fb_copy_pre(cb);
@@ -6610,7 +6611,7 @@ static void resolve_feedback(Prog **ppr, uint32_t draw_written) {
                                   .extent = {w ? w : 1, h ? h : 1, 1}};
                 vkCmdCopyImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
             }
-            if (cs_fb_t0_) g_csplit.fb_ns += plat_now_ns() - cs_fb_t0_;
+            if (cs_fb_t0_) g_csplit.fb_ticks += vk_cpu_split_ticks() - cs_fb_t0_;
             if (g_debug_frame && (src->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) {
                 static int nd;
                 char path[128];
@@ -6808,12 +6809,12 @@ static void panefix_log(const char *why, const float *f) {
 
 static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz);
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
-    CSPLIT_T0();
+    CSPLIT_DRAW_T0();
     int prev_b = g_up_bucket;
     g_up_bucket = (k == 0) ? UP_CBUF_K0 : UP_CBUF_GAME;
     VkDescriptorBufferInfo info = cbuf_info_inner(stage, si, k, gx, gy, gz);
     g_up_bucket = prev_b;
-    CSPLIT_ADD(cbuf_ns);
+    CSPLIT_DRAW_ADD(cbuf_ticks);
     return info;
 }
 static VkDescriptorBufferInfo cbuf_info_inner(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -9987,9 +9988,7 @@ static void stage_fill_soft_linear(int stage, const ShaderInfo *si, ShaderKey *k
 
 static void texture_info_inner(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo *out, float sc[2], uint32_t wh[2]);
 static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo *out, float sc[2], uint32_t wh[2]) {
-    CSPLIT_T0();
     texture_info_inner(stage, si, i, out, sc, wh);
-    CSPLIT_ADD(img_ns);
 }
 static void texture_info_inner(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo *out, float sc[2], uint32_t wh[2]) {
     ShaderTexture *st_ = &si->tex[i];
@@ -10117,7 +10116,7 @@ __attribute__((noinline)) static VkDescriptorSet stage_set_miss(VkDescriptorSetL
                                                                 const DescriptorPlan *plan, const StageVal *val, int n,
                                                                 uint64_t seq, uint64_t h1, uint64_t h2, uint32_t slot) {
     prof_set_miss++;
-    uint64_t tw_ = (prof > 0 || g_csplit_now) ? plat_now_ns() : 0;
+    uint64_t tw_ = (prof > 0 || g_csplit_draw_now) ? vk_cpu_split_ticks() : 0;
     VkDescriptorSet ds = vk_alloc_set(layout);
     VkWriteDescriptorSet w[MAX_BIND];
     int k = 0;
@@ -10135,9 +10134,9 @@ __attribute__((noinline)) static VkDescriptorSet stage_set_miss(VkDescriptorSetL
     }
     if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
     if (tw_) {
-        uint64_t dsw_dt_ = plat_now_ns() - tw_;
-        if (prof > 0) prof_dsw += dsw_dt_;
-        if (g_csplit_now) g_csplit.dsw_ns += dsw_dt_;
+        uint64_t dsw_dt_ = vk_cpu_split_ticks() - tw_;
+        if (prof > 0) prof_dsw += vk_cpu_split_ticks_to_ns(dsw_dt_, g_csplit.freq ? g_csplit.freq : vk_cpu_split_freq());
+        if (g_csplit_draw_now) g_csplit.dsw_ticks += dsw_dt_ * 16u;
     }
     ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
     return ds;
@@ -10266,10 +10265,7 @@ static VkDescriptorSet stage_set_inner(Prog *p, VkDescriptorSetLayout layout, ui
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
-    CSPLIT_T0();
-    VkDescriptorSet r = stage_set_inner(p, layout, set, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
-    CSPLIT_ADD(sets_ns);
-    return r;
+    return stage_set_inner(p, layout, set, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
 }
 static VkDescriptorSet stage_set_inner(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                        const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
@@ -10444,14 +10440,14 @@ static VkDescriptorSet stage_set_inner(Prog *p, VkDescriptorSetLayout layout, ui
             return ds_set_cache[slot].ds;
         }
         prof_set_miss++;
-        uint64_t tw_ = (prof > 0 || g_csplit_now) ? plat_now_ns() : 0;
+        uint64_t tw_ = (prof > 0 || g_csplit_draw_now) ? vk_cpu_split_ticks() : 0;
         ds = vk_alloc_set(layout);
         for (int i = 0; i < n; i++) w[i].dstSet = ds;
         if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
         if (tw_) {
-            uint64_t dsw_dt_ = plat_now_ns() - tw_;
-            if (prof > 0) prof_dsw += dsw_dt_;
-            if (g_csplit_now) g_csplit.dsw_ns += dsw_dt_;
+            uint64_t dsw_dt_ = vk_cpu_split_ticks() - tw_;
+            if (prof > 0) prof_dsw += vk_cpu_split_ticks_to_ns(dsw_dt_, g_csplit.freq ? g_csplit.freq : vk_cpu_split_freq());
+            if (g_csplit_draw_now) g_csplit.dsw_ticks += dsw_dt_ * 16u;
         }
         ds_set_cache[slot].seq = seq, ds_set_cache[slot].h1 = h1, ds_set_cache[slot].h2 = h2, ds_set_cache[slot].ds = ds;
         return ds;
@@ -10472,9 +10468,7 @@ static void stage_push_descriptors_inner(VkCommandBuffer cb, Prog *p, uint32_t s
 static void stage_push_descriptors(VkCommandBuffer cb, Prog *p, uint32_t set, int stage, ShaderInfo *si,
                                    const float *rscale_row0, const float tint[8],
                                    const VkDescriptorImageInfo *pre_ii) {
-    CSPLIT_T0();
     stage_push_descriptors_inner(cb, p, set, stage, si, rscale_row0, tint, pre_ii);
-    CSPLIT_ADD(sets_ns);
 }
 static void stage_push_descriptors_inner(VkCommandBuffer cb, Prog *p, uint32_t set, int stage, ShaderInfo *si,
                                          const float *rscale_row0, const float tint[8],
@@ -10605,12 +10599,12 @@ static void stage_push_descriptors_inner(VkCommandBuffer cb, Prog *p, uint32_t s
         if (ds_is_img(types[k])) w[i].pImageInfo = &val[k].i;
         else w[i].pBufferInfo = &val[k].b;
     }
-    uint64_t tw_ = (prof > 0 || g_csplit_now) ? plat_now_ns() : 0;
+    uint64_t tw_ = (prof > 0 || g_csplit_draw_now) ? vk_cpu_split_ticks() : 0;
     g_vk.cmd_push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, set, dirty_n, w);
     if (tw_) {
-        uint64_t dsw_dt_ = plat_now_ns() - tw_;
-        if (prof > 0) prof_dsw += dsw_dt_;
-        if (g_csplit_now) g_csplit.dsw_ns += dsw_dt_;
+        uint64_t dsw_dt_ = vk_cpu_split_ticks() - tw_;
+        if (prof > 0) prof_dsw += vk_cpu_split_ticks_to_ns(dsw_dt_, g_csplit.freq ? g_csplit.freq : vk_cpu_split_freq());
+        if (g_csplit_draw_now) g_csplit.dsw_ticks += dsw_dt_ * 16u;
     }
     stat_push_calls++;
     prof_set_miss++;
@@ -11438,20 +11432,28 @@ void vk_pick_report(void) {
 static void draw(CmdRec *r, bool indexed) {
     if (prof) {
         uint64_t t0_ = SDL_GetTicksNS();
+        g_csplit_draw_now = vk_cpu_split_should_sample_draw(&g_csplit);
+        uint64_t ct0_ = g_csplit_draw_now ? vk_cpu_split_ticks() : 0;
         draw_(r, indexed);
+        if (ct0_) g_csplit.draw_ticks += (vk_cpu_split_ticks() - ct0_) * 16u;
+        g_csplit_draw_now = false;
         uint64_t dt_ = SDL_GetTicksNS() - t0_;
         stat_draw_ns += dt_;
         prof_draw += dt_;
-        if (g_csplit_now) g_csplit.draw_ns += dt_;
         return;
     }
-    if (g_csplit_now) {
-        uint64_t t0_ = plat_now_ns();
+    if (g_csplit.enabled) {
+        if (vk_cpu_split_should_sample_draw(&g_csplit)) {
+            g_csplit_draw_now = true;
+            uint64_t ct0_ = vk_cpu_split_ticks();
+            draw_(r, indexed);
+            uint64_t cdt_ = (vk_cpu_split_ticks() - ct0_) * 16u;
+            g_csplit_draw_now = false;
+            g_csplit.draw_ticks += cdt_;
+            stat_draw_ns += vk_cpu_split_ticks_to_ns(cdt_, g_csplit.freq);
+            return;
+        }
         draw_(r, indexed);
-        uint64_t dt_ = plat_now_ns() - t0_;
-        g_csplit.draw_ns += dt_;
-        if ((stat_draw_sample_tick++ & 15u) == 0)
-            stat_draw_ns += dt_ * 16u;
         return;
     }
     if ((stat_draw_sample_tick++ & 15u) == 0) {
@@ -11479,6 +11481,7 @@ static uint8_t trsw_perf(void) {
     return AB("trsw") == 0 ? 0 : (uint8_t)m;
 }
 static void draw_(CmdRec *r, bool indexed) {
+    uint64_t cs_dsub_t0_ = g_csplit_draw_now ? vk_cpu_split_ticks() : 0;
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
     ShaderKey vkey = {0}, fkey = {0};
@@ -12011,6 +12014,11 @@ static void draw_(CmdRec *r, bool indexed) {
 
     uint64_t prof_tk_ = prof ? SDL_GetTicksNS() : 0;
     if (prof) prof_pre += prof_tk_ - prof_tp_;
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.pre_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
     // ---- depth / stencil and rasterizer state: set dynamically below, or (no extended dynamic state) baked into the
     // pipeline (PipeKey.fx)
     static int nodt = -1;
@@ -12231,6 +12239,11 @@ static void draw_(CmdRec *r, bool indexed) {
     pp->used_s = g_exec_s, pp->seq = vk_pending_seq();  // (pipe_evict)
     uint64_t prof_td_ = prof ? SDL_GetTicksNS() : 0;
     if (prof) prof_key += prof_td_ - prof_tk_;
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.pipe_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
 
     // ---- depth / stencil (dynamic; without extended dynamic state the calls but the masks' do nothing - device.c - and
     // the pipeline has them, PipeKey.fx)
@@ -12291,6 +12304,11 @@ static void draw_(CmdRec *r, bool indexed) {
     // fragment textures are bound before deciding the viewport (tex_sc / tex_wh), rscale depends on the decision:
     // build the vertex set now and the fragment set after the decision (stage_set fills tex_sc for stage 1).
     if (prof) prof_dyn += SDL_GetTicksNS() - prof_td_;
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.dyn_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
     PROF_T0();
 #ifdef __ANDROID__
     if (atomic_load_explicit(&gcopy_mode, memory_order_relaxed) && (pr->vi->uses_gmem_map || pr->fi->uses_gmem_map))  // (the table both stages' sets use)
@@ -12315,6 +12333,11 @@ static void draw_(CmdRec *r, bool indexed) {
     if (push_set != 0)
         vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndv);
     PROF_ADD(prof_sets);
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.sets_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
     for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
@@ -12343,6 +12366,11 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     if (prof) prof_tex += SDL_GetTicksNS() - prof_tx_;
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.img_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
     if (fabsf(pass_sx - pass_sy) > 0.01f * pass_sy && st.rt.ncolor && renderer_texture_presented(st.rt.color[0])) {
         // Draws into the swapchain image (see renderer.m): composites fill the window, UI goes in a centred 16:9 box.
         bool reads_scene = false;
@@ -12396,6 +12424,11 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     apply_scissor();
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.dyn_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
     float rs0[4] = {vp_sx, vp_sy, vp_ox, vp_oy};
     uint64_t prof_t1_ = prof ? SDL_GetTicksNS() : 0;
 #ifdef __ANDROID__
@@ -12461,7 +12494,11 @@ static void draw_(CmdRec *r, bool indexed) {
     if (pr->fi->uses_gmem_store) vc_mark_sbufs(1), note_gmem_store(1);
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
-    uint64_t cs_vtx_t0_ = g_csplit_now ? plat_now_ns() : 0;
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.sets_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
     // ---- indices (copied; the largest index bounds the vertex data copied below)
     uint32_t first = 0, count = (uint32_t)r->x[2], inst, base_inst, max_index = 0;
     int32_t base_vertex = 0;
@@ -12636,7 +12673,11 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
-    if (cs_vtx_t0_) g_csplit.vtx_ns += plat_now_ns() - cs_vtx_t0_;
+    if (cs_dsub_t0_) {
+        uint64_t now_ = vk_cpu_split_ticks();
+        g_csplit.vtx_ticks += (now_ - cs_dsub_t0_) * 16u;
+        cs_dsub_t0_ = now_;
+    }
     if (g_gpuprof_frame && gp_n) {
 #ifdef __ANDROID__
         static int per_draw = -1;
@@ -12663,6 +12704,7 @@ static void draw_(CmdRec *r, bool indexed) {
     wfg_hud_capture_after_scene(cb);
     stat_draws++;
     cum_draws++;
+    if (cs_dsub_t0_) g_csplit.call_ticks += (vk_cpu_split_ticks() - cs_dsub_t0_) * 16u;
 }
 
 static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
@@ -14375,8 +14417,8 @@ void backend_execute(uint64_t handle) {
     if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
 #endif
-    vk_cpu_split_refresh();
-    uint64_t cs_exec_t0_ = g_csplit_now ? plat_now_ns() : 0;
+    vk_cpu_split_ensure_init();
+    uint64_t cs_exec_t0_ = g_csplit.enabled ? vk_cpu_split_ticks() : 0;
     PROF_T0();
 #ifdef __ANDROID__
     game_pending = true;  // (renderer_fence_seq)
@@ -14405,7 +14447,7 @@ void backend_execute(uint64_t handle) {
             renderer_submit();
         }
     }
-    if (cs_exec_t0_) g_csplit.exec_ns += plat_now_ns() - cs_exec_t0_;
+    if (cs_exec_t0_) g_csplit.exec_ticks += vk_cpu_split_ticks() - cs_exec_t0_;
 #ifdef __ANDROID__
     game_pending = false;
     if (prewarm_enabled()) prewarm_tick();
