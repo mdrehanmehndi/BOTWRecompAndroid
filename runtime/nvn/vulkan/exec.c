@@ -1855,6 +1855,9 @@ static bool vk_transient_pin_cached(VkBuffer buf, uint32_t *chunk_idx_io, uint64
     }
     return false;
 }
+static bool vk_transient_pin(VkBuffer buf, uint64_t *done_io, uint64_t pending) {
+    return vk_transient_pin_cached(buf, NULL, done_io, pending);
+}
 static uint32_t vk_transient_chunk_idx(VkBuffer buf) {
     if (active >= 0 && chunks[active].buf == buf) return (uint32_t)active;
     for (int i = 0; i < nchunks; i++)
