@@ -151,3 +151,45 @@ static inline void vk_flush_policy_reset_stats(VkFlushPolicy *p) {
     memset(p->causes, 0, sizeof p->causes);
     p->coalesced_total = 0;
 }
+
+// Tracks the last submission containing game commands (work_seq) across smart flush coalescing.
+// Before coalescing, vk_execute_now() always submitted before clearing game_pending, so REQ_FENCE
+// could safely return work_seq (avoiding the swapchain present submit's compositor latency).
+// With coalescing, vk_execute_now() leaves passes 6..end (including nn::vfx draws) unsubmitted
+// when clearing game_pending. When REQ_FENCE later calls renderer_submit_if_pending(), game_pending
+// is already false, so without game_dirty work_seq stayed stuck at the early kickoff submission
+// (passes 1..5) and nvnSyncWait() returned while the GPU was still reading 2-slot guest-RAM buffers.
+// Opt-out env guard: LARECOMP_VK_FENCE_WORK_SEQ=0 (default ON).
+typedef struct {
+    uint64_t submit_seq;
+    uint64_t work_seq;
+    bool game_pending;
+    bool game_dirty;
+    bool fence_present;
+    bool fix_on;
+} VkFenceWorkState;
+
+static inline bool vk_fence_work_env_enabled(const char *env_val) {
+    if (env_val && *env_val) return atoi(env_val) != 0;
+    return true;
+}
+
+static inline void vk_fence_work_on_exec_end(VkFenceWorkState *s, bool has_pending_cmds) {
+    if (s->fix_on && has_pending_cmds) s->game_dirty = true;
+    s->game_pending = false;
+}
+
+static inline void vk_fence_work_on_submitted(VkFenceWorkState *s, uint64_t new_submit_seq) {
+    s->submit_seq = new_submit_seq;
+    if (s->game_pending || (s->fix_on && s->game_dirty)) {
+        s->work_seq = new_submit_seq;
+        s->game_dirty = false;
+    }
+}
+
+static inline uint64_t vk_fence_work_query_seq(const VkFenceWorkState *s, bool has_pending_cmds) {
+    uint64_t q = s->submit_seq + (has_pending_cmds ? 1 : 0);
+    if (!s->game_pending && s->work_seq && !s->fence_present && !(s->fix_on && s->game_dirty))
+        q = s->work_seq;
+    return q;
+}

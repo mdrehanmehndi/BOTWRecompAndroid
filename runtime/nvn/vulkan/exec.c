@@ -268,12 +268,21 @@ static int cur_sub;
 static void ss_forget(void);
 static uint64_t submit_seq;  // last submitted
 #ifdef __ANDROID__
-// The last submission with the game's commands in it (backend_execute's), and whether some are not submitted yet.
+// The last submission with the game's commands in it (backend_execute's, plus any coalesced tail flushed later by
+// REQ_FENCE / renderer_submit_if_pending), and whether some are not submitted yet.
 // The game's fences (nvnQueueFenceSync) right after its submission went to the next one - the window's present,
 // which waits for a window image: its waits followed the compositor (SyncWait 8-17 ms a frame) rather than its own
 // GPU work, all of which is ahead of the present in the queue. LARECOMP_FENCE_PRESENT=1: as before.
-static uint64_t work_seq;
-static bool game_pending;
+// LARECOMP_VK_FENCE_WORK_SEQ=0: disable tracking coalesced game work across REQ_FENCE (A/B repro only).
+static VkFenceWorkState g_fence_work;
+static bool g_fence_work_inited;
+static void vk_fence_work_ensure_init_locked(void) {
+    if (g_fence_work_inited) return;
+    bool on = vk_fence_work_env_enabled(getenv("LARECOMP_VK_FENCE_WORK_SEQ"));
+    g_fence_work.fix_on = on;
+    g_fence_work_inited = true;
+    LOG("[vk] fence work_seq tracking across coalesced submits: %s (LARECOMP_VK_FENCE_WORK_SEQ)\n", on ? "ON" : "OFF");
+}
 static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
 // LARECOMP_VK_FIRST_PART: the draws recorded since the last present, and whether a submission already went out in this
 // frame (any: the first part is then no longer the one the GPU waits for)
@@ -1532,7 +1541,8 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     last_submit_ns = SDL_GetTicksNS();
     if (wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE) frame_draws = 0, frame_part_done = false;  // (the present: a new frame)
     else frame_part_done = true;
-    if (game_pending) work_seq = submit_seq;  // (cleared when backend_execute is done: flushes inside it come first)
+    vk_fence_work_ensure_init_locked();
+    vk_fence_work_on_submitted(&g_fence_work, submit_seq);  // (includes coalesced tail flushed by REQ_FENCE)
 #endif
     pthread_mutex_unlock(&seq_lock);
     {
@@ -1595,16 +1605,20 @@ void renderer_sync(void) {
 
 uint64_t renderer_fence_seq(void) {
     pthread_mutex_lock(&seq_lock);
-    uint64_t q = submit_seq + (subs[cur_sub].main_begun || subs[cur_sub].upload_begun ? 1 : 0);
+    bool pending = subs[cur_sub].seq == submit_seq + 1 && (subs[cur_sub].main_begun || subs[cur_sub].upload_begun);
+    uint64_t q = submit_seq + (pending ? 1 : 0);
 #ifdef __ANDROID__
+    vk_fence_work_ensure_init_locked();
     static int fence_present = -1;
     if (fence_present < 0) fence_present = getenv("LARECOMP_FENCE_PRESENT") != NULL;
-    if (!game_pending && work_seq && !fence_present) q = work_seq;
+    g_fence_work.submit_seq = submit_seq;
+    g_fence_work.fence_present = fence_present != 0;
+    q = vk_fence_work_query_seq(&g_fence_work, pending);
     static int log = -1;
     if (log < 0) log = getenv("LARECOMP_LOG_SYNCSEQ") != NULL;
-    if (log) LOG("[syncseq] t %.2f fence -> seq %llu (submitted %llu, work %llu, begun %d/%d, tid %d)\n", SDL_GetTicksNS() / 1e6,
-                 (unsigned long long)q, (unsigned long long)submit_seq, (unsigned long long)work_seq, subs[cur_sub].main_begun,
-                 subs[cur_sub].upload_begun, (int)pthread_gettid_np(pthread_self()));
+    if (log) LOG("[syncseq] t %.2f fence -> seq %llu (submitted %llu, work %llu, dirty %d, begun %d/%d, tid %d)\n", SDL_GetTicksNS() / 1e6,
+                 (unsigned long long)q, (unsigned long long)submit_seq, (unsigned long long)g_fence_work.work_seq,
+                 g_fence_work.game_dirty, subs[cur_sub].main_begun, subs[cur_sub].upload_begun, (int)pthread_gettid_np(pthread_self()));
 #endif
     pthread_mutex_unlock(&seq_lock);
     return q;
@@ -14875,7 +14889,10 @@ void backend_execute(uint64_t handle) {
     uint64_t cs_exec_t0_ = g_csplit.enabled ? vk_cpu_split_ticks() : 0;
     PROF_T0();
 #ifdef __ANDROID__
-    game_pending = true;  // (renderer_fence_seq)
+    pthread_mutex_lock(&seq_lock);
+    vk_fence_work_ensure_init_locked();
+    g_fence_work.game_pending = true;  // (renderer_fence_seq)
+    pthread_mutex_unlock(&seq_lock);
 #endif
     static int log_lists = -1;  // LARECOMP_LOG_LISTS=1: the command lists of one frame in 120 (draws, passes, time)
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
@@ -14890,6 +14907,7 @@ void backend_execute(uint64_t handle) {
     if (prof) cum_exec += SDL_GetTicksNS() - prof_t0_;
     static int sync_submit = -1;
     if (sync_submit < 0) sync_submit = getenv("LARECOMP_SYNC_SUBMIT") ? 1 : 0;
+    bool end_pending = false;
     vk_flush_policy_ensure_init();
     if (sync_submit) renderer_flush();
     else {
@@ -14899,13 +14917,19 @@ void backend_execute(uint64_t handle) {
         if (vk_flush_policy_decide(&g_flush_policy, VK_FL_CNT, g_list_has_sync, pending_cmds, &eff)) {
             g_next_flush_cause = eff;
             renderer_submit();
+        } else {
+            end_pending = pending_cmds;
         }
     }
     if (cs_exec_t0_) g_csplit.exec_ticks += vk_cpu_split_ticks() - cs_exec_t0_;
 #ifdef __ANDROID__
-    game_pending = false;
+    pthread_mutex_lock(&seq_lock);
+    vk_fence_work_on_exec_end(&g_fence_work, end_pending);
+    pthread_mutex_unlock(&seq_lock);
     if (prewarm_enabled()) prewarm_tick();
     compute_warm_tick();
+#else
+    (void)end_pending;
 #endif
 }
 

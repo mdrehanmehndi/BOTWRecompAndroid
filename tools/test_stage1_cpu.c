@@ -521,6 +521,72 @@ static void test_sets_opt(void) {
     assert(!stage_fast_push_lookup(&sm, 0, prog_a, 0, 10, 1, 2, 3, 4, 5, 6, 7, NULL, 0.0f));
 }
 
+// ---- 11. Async fence work_seq tracking across coalesced submits (nn::vfx 2-slot buffer safety) ----
+static void test_fence_work_seq(void) {
+    assert(vk_fence_work_env_enabled(NULL) == true);
+    assert(vk_fence_work_env_enabled("1") == true);
+    assert(vk_fence_work_env_enabled("0") == false);
+
+    // Repro: with fix_on=false, REQ_FENCE flushing a coalesced tail leaves work_seq at the early kick (seq 101),
+    // letting nvnSyncWait() return while the GPU is still executing seq 102 (passes 6..50, nn::vfx slot N%2).
+    VkFenceWorkState old_s = {.submit_seq = 100, .work_seq = 99, .fix_on = false};
+    old_s.game_pending = true;
+    vk_fence_work_on_submitted(&old_s, 101);     // early kick (passes 1..5)
+    vk_fence_work_on_exec_end(&old_s, true);     // passes 6..50 coalesced
+    vk_fence_work_on_submitted(&old_s, 102);     // REQ_FENCE renderer_submit_if_pending()
+    assert(vk_fence_work_query_seq(&old_s, false) == 101); // reproduces the bug!
+
+    // With fix_on=true across 10 consecutive GPU-bound frames with 2-slot buffer reuse:
+    // fence[N] MUST cover the coalesced VK_FL_SYNC submit (passes 6..50) and strictly exclude present.
+    VkFenceWorkState s = {.submit_seq = 100, .work_seq = 99, .fix_on = true};
+    uint64_t fence_seq[10] = {0}, vfx_submit[10] = {0}, present_submit[10] = {0};
+    for (int f = 0; f < 10; f++) {
+        s.game_pending = true;
+        vk_fence_work_on_submitted(&s, ++s.submit_seq);    // early kick (passes 1..5)
+        vk_fence_work_on_exec_end(&s, true);               // passes 6..50 coalesced (nn::vfx slot f%2)
+        // Even before REQ_FENCE submits, querying directly returns submit_seq + 1, never stale kick.
+        assert(vk_fence_work_query_seq(&s, true) == s.submit_seq + 1);
+        uint64_t tail_seq = ++s.submit_seq;
+        vk_fence_work_on_submitted(&s, tail_seq);          // REQ_FENCE flushes coalesced tail
+        vfx_submit[f] = tail_seq;
+        fence_seq[f] = vk_fence_work_query_seq(&s, false);
+        assert(fence_seq[f] == vfx_submit[f]);
+        uint64_t pres_seq = ++s.submit_seq;
+        vk_fence_work_on_submitted(&s, pres_seq);          // REQ_PRESENT (no game_dirty)
+        present_submit[f] = pres_seq;
+        assert(s.work_seq == vfx_submit[f]);               // compositor present never stalls fences
+        assert(vk_fence_work_query_seq(&s, false) == vfx_submit[f]);
+        if (f >= 2) {
+            assert(fence_seq[f - 2] >= vfx_submit[f - 2]); // 2-slot buffer idle before CPU writes f
+            assert(fence_seq[f - 2] < present_submit[f - 2]);
+        }
+    }
+
+    // Small frame with no early kick: coalesced tail flushed by REQ_FENCE must advance past previous frame.
+    uint64_t prev_work = s.work_seq;
+    s.game_pending = true;
+    vk_fence_work_on_exec_end(&s, true);
+    uint64_t small_tail = ++s.submit_seq;
+    vk_fence_work_on_submitted(&s, small_tail);
+    assert(s.work_seq == small_tail && s.work_seq > prev_work);
+    assert(vk_fence_work_query_seq(&s, false) == small_tail);
+
+    // Coalesced EXEC followed directly by PRESENT (no REQ_FENCE in between): present carries game work.
+    s.game_pending = true;
+    vk_fence_work_on_exec_end(&s, true);
+    uint64_t fused_pres = ++s.submit_seq;
+    vk_fence_work_on_submitted(&s, fused_pres);
+    assert(!s.game_dirty && s.work_seq == fused_pres);
+
+    // CMD_FENCE_SYNC inside exec_list (game_pending == true): returns submit_seq + 1 and commits on submit.
+    s.game_pending = true;
+    assert(vk_fence_work_query_seq(&s, true) == s.submit_seq + 1);
+    uint64_t sync_list = ++s.submit_seq;
+    vk_fence_work_on_submitted(&s, sync_list);
+    vk_fence_work_on_exec_end(&s, false);
+    assert(!s.game_dirty && s.work_seq == sync_list);
+}
+
 int main(void) {
     test_thread_names();
     test_audio_recovery();
@@ -532,6 +598,7 @@ int main(void) {
     test_cpu_split();
     test_draw_opt();
     test_sets_opt();
-    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands, cpu_split, draw_opt, sets_opt)");
+    test_fence_work_seq();
+    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands, cpu_split, draw_opt, sets_opt, fence_work_seq)");
     return 0;
 }
