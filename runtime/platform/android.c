@@ -1354,7 +1354,7 @@ typedef struct AWorkDuration AWorkDuration;
 static int loaded;  // 0 untried, 1 on, -1 off, -2 disabled
 static int s_split = -1;
 static int s_errors, s_last_error, s_recreated;
-static int32_t s_presenting_tid, s_render_tid, s_enc_tid;
+static int32_t s_presenting_tid, s_render_tid;
 static int s_session_threads;
 static float s_target_ms, s_work_ms, s_game_ms, s_render_ms;
 static int s_game_cpu = -1, s_render_cpu = -1;
@@ -1451,11 +1451,10 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
         if (!session[0]) {
             if (create_fails >= 3 || plat_now_ns() < create_retry_ns) return;
             if (slot == 0) pin_to_fastest_cores();
-            int32_t tids[3];
+            int32_t tids[2];
             int ntids = 0;
             if (s_presenting_tid > 0) tids[ntids++] = s_presenting_tid;
             if (s_render_tid > 0) tids[ntids++] = s_render_tid;
-            if (s_enc_tid > 0) tids[ntids++] = s_enc_tid;
             if (ntids > 0) {
                 session[0] = create(m, tids, (size_t)ntids, (int64_t)target_ns);
                 if (session[0]) {
@@ -1472,33 +1471,27 @@ static void adpf_work_locked(int slot, uint64_t work_ns, uint64_t target_ns, uin
                         ++create_fails >= 3 ? ": not asked for again" : ": again in 10 s");
                 }
             }
-        } else {
-            int32_t tids[3];
-            int want_n = 0;
-            if (s_presenting_tid > 0) tids[want_n++] = s_presenting_tid;
-            if (s_render_tid > 0) tids[want_n++] = s_render_tid;
-            if (s_enc_tid > 0) tids[want_n++] = s_enc_tid;
-            if (s_session_threads < want_n) {
-                // Add newly started vk-render / vk-enc threads to the active session
-                int ok = 0;
-                if (set_threads) {
-                    int r = set_threads(session[0], tids, (size_t)want_n);
-                    if (r == 0) { ok = 1; s_session_threads = want_n; }
-                    else { s_errors++; s_last_error = r; }
-                }
-                if (!ok) {
-                    if (close_session) close_session(session[0]);
-                    session[0] = create(m, tids, (size_t)want_n, (int64_t)target_ns);
-                    if (session[0]) {
-                        s_session_threads = want_n;
-                        s_recreated++;
-                        LOG("[android] performance hint session recreated with %d threads: on\n", want_n);
-                    } else {  // (the old one closed: the branch above asks again, with its waits)
-                        s_errors++;
-                        s_last_error = errno;
-                        create_retry_ns = plat_now_ns() + 10000000000ull;
-                        ++create_fails;
-                    }
+        } else if (s_session_threads < 2 && s_presenting_tid > 0 && s_render_tid > 0) {
+            // Add the second thread to the active session
+            int32_t tids[2] = {s_presenting_tid, s_render_tid};
+            int ok = 0;
+            if (set_threads) {
+                int r = set_threads(session[0], tids, 2);
+                if (r == 0) { ok = 1; s_session_threads = 2; }
+                else { s_errors++; s_last_error = r; }
+            }
+            if (!ok) {
+                if (close_session) close_session(session[0]);
+                session[0] = create(m, tids, 2, (int64_t)target_ns);
+                if (session[0]) {
+                    s_session_threads = 2;
+                    s_recreated++;
+                    LOG("[android] performance hint session recreated with 2 threads: on\n");
+                } else {  // (the old one closed: the branch above asks again, with its waits)
+                    s_errors++;
+                    s_last_error = errno;
+                    create_retry_ns = plat_now_ns() + 10000000000ull;
+                    ++create_fails;
                 }
             }
         }
@@ -1582,12 +1575,6 @@ void plat_frame_work_gpu(uint64_t cpu_ns, uint64_t gpu_ns, uint64_t target_ns, u
     adpf_work(0, cpu_ns, target_ns, gpu_ns, game_ns);
 }
 void plat_render_work(uint64_t work_ns, uint64_t target_ns) { adpf_work(1, work_ns, target_ns, 0, 0); }
-void plat_enc_thread_tid(int32_t tid) {
-    if (tid <= 0) return;
-    pthread_mutex_lock(&adpf_lock);
-    s_enc_tid = tid;
-    pthread_mutex_unlock(&adpf_lock);
-}
 
 // The GPU's clock now and the system's cap on it, MHz, from the kernel (Adreno: kgsl-3d0 gpuclk and max_gpuclk, in Hz),
 // for the log - where the frame rate drops to 20 fps and the tries at 30 fail, whether the clock sat low (#557, #367;

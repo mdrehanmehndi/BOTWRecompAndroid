@@ -25,6 +25,7 @@
 #include "../runtime/hle/framepace_policy.h"
 #include "../runtime/nvn/vulkan/cbuf_dedup.h"
 #include "../runtime/nvn/vulkan/flush_policy.h"
+#include "../runtime/nvn/vulkan/cpu_split.h"
 #include "../runtime/nvn/vulkan/vfx_snap_guard.h"
 #include "../runtime/nvn/tegra.h"
 
@@ -336,6 +337,45 @@ static void test_tegra_gob_bands(void) {
     free(orig);
 }
 
+// ---- 7. Zero-drag 1-in-16 sampled CPU breakdown averaging math ----
+static void test_cpu_split(void) {
+    assert(vk_cpu_split_env_enabled(NULL) == true);
+    assert(vk_cpu_split_env_enabled("") == true);
+    assert(vk_cpu_split_env_enabled("1") == true);
+    assert(vk_cpu_split_env_enabled("0") == false);
+
+    VkCpuSplit cs;
+    vk_cpu_split_init(&cs, true);
+    assert(cs.sampled_frames == 0);
+    assert(vk_cpu_split_ms(12345678ull, cs.sampled_frames) == 0.0); // no divide-by-zero
+
+    // Simulate 32 frames (frames 0..31): only frames 0 and 16 should be sampled
+    for (uint64_t f = 0; f < 32; f++) {
+        if (vk_cpu_split_should_sample(&cs, f)) {
+            vk_cpu_split_note_frame(&cs, f);
+            vk_cpu_split_note_frame(&cs, f); // duplicate command list in same frame counts once!
+            cs.exec_ns += 12000000ull; // 12 ms per sampled frame
+            cs.draw_ns += 9500000ull;  // 9.5 ms per sampled frame
+        }
+    }
+    assert(cs.sampled_frames == 2);
+    double exec_ms = vk_cpu_split_ms(cs.exec_ns, cs.sampled_frames);
+    double draw_ms = vk_cpu_split_ms(cs.draw_ns, cs.sampled_frames);
+    assert(exec_ms > 11.999 && exec_ms < 12.001);
+    assert(draw_ms > 9.499 && draw_ms < 9.501);
+
+    // Reset keeps enabled flag and last_sampled_frame, zeroes accumulators
+    vk_cpu_split_reset(&cs);
+    assert(cs.enabled == true);
+    assert(cs.sampled_frames == 0 && cs.exec_ns == 0 && cs.draw_ns == 0);
+
+    // Opt-out LARECOMP_VK_CPU_SPLIT=0 never samples any frame
+    vk_cpu_split_init(&cs, vk_cpu_split_env_enabled("0"));
+    for (uint64_t f = 0; f < 64; f++) {
+        assert(!vk_cpu_split_should_sample(&cs, f));
+    }
+}
+
 int main(void) {
     test_thread_names();
     test_audio_recovery();
@@ -344,6 +384,7 @@ int main(void) {
     test_cbuf_caches_and_big_diff();
     test_vfx_guard();
     test_tegra_gob_bands();
-    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands)");
+    test_cpu_split();
+    puts("PASS: test_stage1_cpu (thread_name, audio_recovery, flush_policy, framepace_iv3, cbuf_hot/big_diff, vfx_guard, tegra_bands, cpu_split)");
     return 0;
 }
